@@ -1,4 +1,6 @@
-package sysmgr
+// 文件职责：系统后台 RBAC 权限越权守卫与管理员头像白名单校验。
+// 并发安全：无可变全局状态，所有校验均基于传入的 ctx / 事务或连接对象与请求认证上下文执行。
+package utils
 
 import (
 	"context"
@@ -9,7 +11,6 @@ import (
 	"strings"
 
 	"github.com/pony5551/PnWind/core/pncontext"
-	"github.com/pony5551/PnWind/syscore/utils"
 	"github.com/pony5551/PnWind/sysmgr/models"
 
 	"github.com/jmoiron/sqlx"
@@ -17,9 +18,10 @@ import (
 )
 
 const (
-	superAdminUserID   = "superadmin"
-	superAdminRoleCode = "r_AdminSuper"
-	maxAvatarLength    = 204800
+	// SuperAdminRoleCode 超级管理员角色编码，非超管严禁分配、编辑或删除。
+	SuperAdminRoleCode = "r_AdminSuper"
+	// MaxAvatarLength 头像数据最大字节长度（200KB）。
+	MaxAvatarLength = 204800
 )
 
 var (
@@ -29,29 +31,32 @@ var (
 	avatarStaticPathPattern = regexp.MustCompile(`^/[a-zA-Z0-9._/-]+\.(png|jpe?g|webp|gif)$`)
 )
 
-// rbacQuerier 同时兼容 *sqlx.DB 与 *sqlx.Tx，供事务内外的 RBAC 守卫共用。
-type rbacQuerier interface {
+// RbacQuerier 同时兼容 *sqlx.DB 与 *sqlx.Tx，供事务内外的 RBAC 守卫共用。
+type RbacQuerier interface {
 	GetContext(ctx context.Context, dest any, query string, args ...any) error
 	SelectContext(ctx context.Context, dest any, query string, args ...any) error
 }
 
 var (
-	_ rbacQuerier = (*sqlx.DB)(nil)
-	_ rbacQuerier = (*sqlx.Tx)(nil)
+	_ RbacQuerier = (*sqlx.DB)(nil)
+	_ RbacQuerier = (*sqlx.Tx)(nil)
 )
 
-func isSuperAdmin(pnctx *pncontext.PnContext) bool {
-	return pnctx != nil && pnctx.TokenList != nil && pnctx.TokenList.GetUserId() == superAdminUserID
+// IsSuperAdmin 判断当前请求操作者是否为超级管理员（user_id == SuperAdminUserID）。
+func IsSuperAdmin(pnctx *pncontext.PnContext) bool {
+	return pnctx != nil && pnctx.TokenList != nil && pnctx.TokenList.GetUserId() == SuperAdminUserID
 }
 
-func callerUserID(pnctx *pncontext.PnContext) string {
+// CallerUserID 提取当前操作者的 user_id。
+func CallerUserID(pnctx *pncontext.PnContext) string {
 	if pnctx == nil || pnctx.TokenList == nil {
 		return ""
 	}
 	return pnctx.TokenList.GetUserId()
 }
 
-func callerMenuSet(pnctx *pncontext.PnContext) map[string]bool {
+// CallerMenuSet 提取当前操作者令牌快照中的权限键集合。
+func CallerMenuSet(pnctx *pncontext.PnContext) map[string]bool {
 	res := map[string]bool{}
 	if pnctx == nil || pnctx.TokenList == nil {
 		return res
@@ -64,11 +69,12 @@ func callerMenuSet(pnctx *pncontext.PnContext) map[string]bool {
 	return res
 }
 
-func callerHasPerm(pnctx *pncontext.PnContext, perm string) bool {
-	if isSuperAdmin(pnctx) {
+// CallerHasPerm 判断当前操作者是否具备指定权限键（superadmin 放行）。
+func CallerHasPerm(pnctx *pncontext.PnContext, perm string) bool {
+	if IsSuperAdmin(pnctx) {
 		return true
 	}
-	return callerMenuSet(pnctx)[perm]
+	return CallerMenuSet(pnctx)[perm]
 }
 
 // ValidateAvatar 校验管理员头像字段（允许空串、<=200KB 位图 base64 Data URI 或安全站内图片路径），阻断 SVG/javascript 存储型 XSS。
@@ -76,8 +82,8 @@ func ValidateAvatar(avatar string) error {
 	if avatar == "" {
 		return nil
 	}
-	if len(avatar) > maxAvatarLength {
-		return pncontext.NewError(utils.Resp_code_paramParsel20002, "头像大小不能超过 200KB")
+	if len(avatar) > MaxAvatarLength {
+		return pncontext.NewError(Resp_code_paramParsel20002, "头像大小不能超过 200KB")
 	}
 	if avatarDataURIPattern.MatchString(avatar) {
 		return nil
@@ -85,12 +91,12 @@ func ValidateAvatar(avatar string) error {
 	if avatarStaticPathPattern.MatchString(avatar) && !strings.Contains(avatar, "..") {
 		return nil
 	}
-	return pncontext.NewError(utils.Resp_code_paramParsel20002, "头像仅支持 PNG/JPEG/WEBP/GIF 图片或合法站内图片路径")
+	return pncontext.NewError(Resp_code_paramParsel20002, "头像仅支持 PNG/JPEG/WEBP/GIF 图片或合法站内图片路径")
 }
 
-// ensureNotProtectedAdmin 保护 superadmin 账号以及权限高于操作者自身范围的管理员不被非超管接管、重置密码、停用、删除或改角。
+// EnsureNotProtectedAdmin 保护 superadmin 账号以及权限高于操作者自身范围的管理员不被非超管接管、重置密码、停用、删除或改角。
 // allowSelf 为 true 时允许本人修改自身资料、头像或重置密码；删除/停用/改角色一律传 false。
-func ensureNotProtectedAdmin(ctx context.Context, q rbacQuerier, pnctx *pncontext.PnContext, targetIDs []int64, allowSelf bool) error {
+func EnsureNotProtectedAdmin(ctx context.Context, q RbacQuerier, pnctx *pncontext.PnContext, targetIDs []int64, allowSelf bool) error {
 	if len(targetIDs) == 0 {
 		return nil
 	}
@@ -102,17 +108,17 @@ func ensureNotProtectedAdmin(ctx context.Context, q rbacQuerier, pnctx *pncontex
 	if err := q.SelectContext(ctx, &targets, "SELECT user_id, roles FROM db_sys_admin WHERE id = ANY($1)", pg.Array(targetIDs)); err != nil {
 		return err
 	}
-	callerUID := callerUserID(pnctx)
-	superCaller := isSuperAdmin(pnctx)
+	callerUID := CallerUserID(pnctx)
+	superCaller := IsSuperAdmin(pnctx)
 
 	// 收集非超管操作时需要核验权限边界的目标角色编码
 	checkRoleSet := map[string]bool{}
 	for _, t := range targets {
-		if t.UserId == superAdminUserID {
+		if t.UserId == SuperAdminUserID {
 			if allowSelf && superCaller {
 				continue
 			}
-			return pncontext.NewError(utils.Resp_code_authFail30002, "超级管理员账号受保护，无权执行此操作")
+			return pncontext.NewError(Resp_code_authFail30002, "超级管理员账号受保护，无权执行此操作")
 		}
 		if superCaller {
 			continue
@@ -121,8 +127,8 @@ func ensureNotProtectedAdmin(ctx context.Context, q rbacQuerier, pnctx *pncontex
 			continue
 		}
 		for _, rc := range t.Roles {
-			if rc == superAdminRoleCode {
-				return pncontext.NewError(utils.Resp_code_authFail30002, "无权操作持有超级管理员角色的账号")
+			if rc == SuperAdminRoleCode {
+				return pncontext.NewError(Resp_code_authFail30002, "无权操作持有超级管理员角色的账号")
 			}
 			checkRoleSet[rc] = true
 		}
@@ -139,27 +145,27 @@ func ensureNotProtectedAdmin(ctx context.Context, q rbacQuerier, pnctx *pncontex
 	if err := q.SelectContext(ctx, &menuSets, "SELECT menuset FROM db_sys_role WHERE code = ANY($1)", pg.Array(codes)); err != nil {
 		return err
 	}
-	myMenus := callerMenuSet(pnctx)
+	myMenus := CallerMenuSet(pnctx)
 	for _, ms := range menuSets {
 		for _, perm := range ms {
 			if !myMenus[perm] {
-				return pncontext.NewError(utils.Resp_code_authFail30002, "无权操作权限高于自身范围的管理员账号")
+				return pncontext.NewError(Resp_code_authFail30002, "无权操作权限高于自身范围的管理员账号")
 			}
 		}
 	}
 	return nil
 }
 
-// ensureRolesAssignable 校验当前操作者是否有权把 roleCodes 分配给目标管理员（防 RBAC 垂直越权与自我提权）：
+// EnsureRolesAssignable 校验当前操作者是否有权把 roleCodes 分配给目标管理员（防 RBAC 垂直越权与自我提权）：
 //  1. 非 superadmin 不得修改自己的角色；
 //  2. 非 superadmin 不得分配 r_AdminSuper；
 //  3. 所分配的每个角色都必须在 db_sys_role 中存在且启用（status = 1）；
 //  4. 非 superadmin 分配角色所含全部权限键必须是操作者自身权限集合（UserMenuSet）的子集。
-func ensureRolesAssignable(ctx context.Context, q rbacQuerier, pnctx *pncontext.PnContext, targetAdminID int64, roleCodes []string) error {
-	if isSuperAdmin(pnctx) {
+func EnsureRolesAssignable(ctx context.Context, q RbacQuerier, pnctx *pncontext.PnContext, targetAdminID int64, roleCodes []string) error {
+	if IsSuperAdmin(pnctx) {
 		return nil
 	}
-	uid := callerUserID(pnctx)
+	uid := CallerUserID(pnctx)
 	if targetAdminID > 0 {
 		var selfID int64
 		err := q.GetContext(ctx, &selfID, "SELECT id FROM db_sys_admin WHERE user_id = $1 AND deleted_at IS NULL", uid)
@@ -167,7 +173,7 @@ func ensureRolesAssignable(ctx context.Context, q rbacQuerier, pnctx *pncontext.
 			return err
 		}
 		if selfID == targetAdminID {
-			return pncontext.NewError(utils.Resp_code_authFail30002, "不能修改自己的角色")
+			return pncontext.NewError(Resp_code_authFail30002, "不能修改自己的角色")
 		}
 	}
 	if len(roleCodes) == 0 {
@@ -178,8 +184,8 @@ func ensureRolesAssignable(ctx context.Context, q rbacQuerier, pnctx *pncontext.
 	uniq := make([]string, 0, len(roleCodes))
 	seen := make(map[string]bool, len(roleCodes))
 	for _, code := range roleCodes {
-		if code == superAdminRoleCode {
-			return pncontext.NewError(utils.Resp_code_authFail30002, "无权分配超级管理员角色")
+		if code == SuperAdminRoleCode {
+			return pncontext.NewError(Resp_code_authFail30002, "无权分配超级管理员角色")
 		}
 		if !seen[code] {
 			seen[code] = true
@@ -196,24 +202,24 @@ func ensureRolesAssignable(ctx context.Context, q rbacQuerier, pnctx *pncontext.
 		return err
 	}
 	if len(rows) != len(uniq) {
-		return pncontext.NewError(utils.Resp_code_paramParsel20002, "包含不存在或已停用的角色编码")
+		return pncontext.NewError(Resp_code_paramParsel20002, "包含不存在或已停用的角色编码")
 	}
 
-	myMenus := callerMenuSet(pnctx)
+	myMenus := CallerMenuSet(pnctx)
 	for _, r := range rows {
 		for _, perm := range r.MenuSet {
 			if !myMenus[perm] {
-				return pncontext.NewError(utils.Resp_code_authFail30002, "无权分配超出自身权限范围的角色")
+				return pncontext.NewError(Resp_code_authFail30002, "无权分配超出自身权限范围的角色")
 			}
 		}
 	}
 	return nil
 }
 
-// ensureRoleEditable 校验当前操作者是否有权编辑或删除指定角色 ID 集合：
+// EnsureRoleEditable 校验当前操作者是否有权编辑或删除指定角色 ID 集合：
 // 非 superadmin 不得修改/删除 r_AdminSuper、自身当前持有的角色，或原有权限超出自身范围的角色。
-func ensureRoleEditable(ctx context.Context, q rbacQuerier, pnctx *pncontext.PnContext, roleIDs ...int64) error {
-	if isSuperAdmin(pnctx) || len(roleIDs) == 0 {
+func EnsureRoleEditable(ctx context.Context, q RbacQuerier, pnctx *pncontext.PnContext, roleIDs ...int64) error {
+	if IsSuperAdmin(pnctx) || len(roleIDs) == 0 {
 		return nil
 	}
 	type rolePermSnap struct {
@@ -228,34 +234,34 @@ func ensureRoleEditable(ctx context.Context, q rbacQuerier, pnctx *pncontext.PnC
 	if pnctx != nil && pnctx.TokenList != nil {
 		myRoles = pnctx.TokenList.GetRoles()
 	}
-	myMenus := callerMenuSet(pnctx)
+	myMenus := CallerMenuSet(pnctx)
 	for _, r := range rows {
-		if r.Code == superAdminRoleCode {
-			return pncontext.NewError(utils.Resp_code_authFail30002, "无权修改或删除超级管理员角色")
+		if r.Code == SuperAdminRoleCode {
+			return pncontext.NewError(Resp_code_authFail30002, "无权修改或删除超级管理员角色")
 		}
 		if slices.Contains(myRoles, r.Code) {
-			return pncontext.NewError(utils.Resp_code_authFail30002, "不能修改或删除自身所属的角色")
+			return pncontext.NewError(Resp_code_authFail30002, "不能修改或删除自身所属的角色")
 		}
 		for _, perm := range r.MenuSet {
 			if !myMenus[perm] {
-				return pncontext.NewError(utils.Resp_code_authFail30002, "无权修改或删除权限超出自身范围的角色")
+				return pncontext.NewError(Resp_code_authFail30002, "无权修改或删除权限超出自身范围的角色")
 			}
 		}
 	}
 	return nil
 }
 
-// ensureUserRolesValid 校验分配给普通用户（db_sys_users）的角色编码：
+// EnsureUserRolesValid 校验分配给普通用户（db_sys_users）的角色编码：
 // 禁止分配超级管理员角色，且所分配角色须真实存在于 db_sys_role 且处于启用状态。
-func ensureUserRolesValid(ctx context.Context, q rbacQuerier, roleCodes []string) error {
+func EnsureUserRolesValid(ctx context.Context, q RbacQuerier, roleCodes []string) error {
 	if len(roleCodes) == 0 {
 		return nil
 	}
 	uniq := make([]string, 0, len(roleCodes))
 	seen := make(map[string]bool, len(roleCodes))
 	for _, code := range roleCodes {
-		if code == superAdminRoleCode {
-			return pncontext.NewError(utils.Resp_code_authFail30002, "普通用户不能分配超级管理员角色")
+		if code == SuperAdminRoleCode {
+			return pncontext.NewError(Resp_code_authFail30002, "普通用户不能分配超级管理员角色")
 		}
 		if !seen[code] {
 			seen[code] = true
@@ -267,17 +273,17 @@ func ensureUserRolesValid(ctx context.Context, q rbacQuerier, roleCodes []string
 		return err
 	}
 	if len(validCodes) != len(uniq) {
-		return pncontext.NewError(utils.Resp_code_paramParsel20002, "包含不存在或已停用的角色编码")
+		return pncontext.NewError(Resp_code_paramParsel20002, "包含不存在或已停用的角色编码")
 	}
 	return nil
 }
 
-// ensureRoleMenuAssignable 校验角色权限保存请求的合法性：
+// EnsureRoleMenuAssignable 校验角色权限保存请求的合法性：
 //  1. 校验目标角色允许被当前操作者编辑（非超管禁改 r_AdminSuper 与自身所属角色）；
 //  2. 非 superadmin 所授权限键必须全部在自身权限集合（UserMenuSet）内；
 //  3. 所有非空权限键必须真实存在于 db_sys_menus.name，禁止写入伪造脏键。
-func ensureRoleMenuAssignable(ctx context.Context, q rbacQuerier, pnctx *pncontext.PnContext, roleID int64, requestedMenus []string) error {
-	if err := ensureRoleEditable(ctx, q, pnctx, roleID); err != nil {
+func EnsureRoleMenuAssignable(ctx context.Context, q RbacQuerier, pnctx *pncontext.PnContext, roleID int64, requestedMenus []string) error {
+	if err := EnsureRoleEditable(ctx, q, pnctx, roleID); err != nil {
 		return err
 	}
 	if len(requestedMenus) == 0 {
@@ -293,11 +299,11 @@ func ensureRoleMenuAssignable(ctx context.Context, q rbacQuerier, pnctx *pnconte
 		}
 	}
 
-	if !isSuperAdmin(pnctx) {
-		myMenus := callerMenuSet(pnctx)
+	if !IsSuperAdmin(pnctx) {
+		myMenus := CallerMenuSet(pnctx)
 		for _, k := range uniq {
 			if !myMenus[k] {
-				return pncontext.NewError(utils.Resp_code_authFail30002, "无权授予超出自身范围的权限")
+				return pncontext.NewError(Resp_code_authFail30002, "无权授予超出自身范围的权限")
 			}
 		}
 	}
@@ -307,13 +313,13 @@ func ensureRoleMenuAssignable(ctx context.Context, q rbacQuerier, pnctx *pnconte
 		return err
 	}
 	if len(validNames) != len(uniq) {
-		return pncontext.NewError(utils.Resp_code_paramParsel20002, "权限列表包含不存在的菜单或按钮标识")
+		return pncontext.NewError(Resp_code_paramParsel20002, "权限列表包含不存在的菜单或按钮标识")
 	}
 	return nil
 }
 
-// sameStringSet 比较两个角色编码集合是否内容一致（忽略顺序与重复项），用于判断 edit 请求是否真正改动了角色。
-func sameStringSet(a, b []string) bool {
+// SameStringSet 比较两个角色编码集合是否内容一致（忽略顺序与重复项），用于判断 edit 请求是否真正改动了角色。
+func SameStringSet(a, b []string) bool {
 	sa := slices.Clone(a)
 	sb := slices.Clone(b)
 	slices.Sort(sa)

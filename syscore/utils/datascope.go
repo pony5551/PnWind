@@ -12,7 +12,8 @@ import (
 	pg "github.com/lib/pq"
 )
 
-const superAdminUserID = "superadmin"
+// SuperAdminUserID 系统超级管理员保留 user_id 常量。
+const SuperAdminUserID = "superadmin"
 
 // DataScope 描述当前已认证操作者在无 ORM 场景下的服务端可信数据可见范围。
 // 所有字段均源自服务端认证上下文与数据库实时查询，绝不信任客户端入参。
@@ -45,7 +46,7 @@ func ResolveAdminScope(ctx context.Context, q scopeQuerier, pnctx *pncontext.PnC
 		UserId:       uid,
 		UserType:     pnctx.TokenList.GetUserType(),
 		Roles:        slices.Clone(pnctx.TokenList.GetRoles()),
-		IsSuperAdmin: uid == superAdminUserID,
+		IsSuperAdmin: uid == SuperAdminUserID,
 	}
 	if scope.IsSuperAdmin {
 		scope.Unrestricted = true

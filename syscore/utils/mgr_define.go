@@ -1,6 +1,21 @@
 package utils
 
+import "sync"
+
 type RespCodeEnum int
+
+var (
+	extRespCodeMu   sync.RWMutex
+	extRespCodeMsgs = map[int]string{}
+)
+
+// RegisterRespCode 供上层应用在独立扩展文件（如 mgr_define_ext.go 的 init()）登记业务响应码及默认文案，
+// 避免直接修改底座 mgr_define.go。并发安全（读多写少场景由 sync.RWMutex 保护）。
+func RegisterRespCode(code int, msg string) {
+	extRespCodeMu.Lock()
+	extRespCodeMsgs[code] = msg
+	extRespCodeMu.Unlock()
+}
 
 const (
 	Resp_code_loginFail10001 = -10001 //验证码未通过
@@ -82,6 +97,12 @@ func (c RespCodeEnum) CodeParse() (msg string) {
 		return "未知的请求"
 
 	default:
+		extRespCodeMu.RLock()
+		extMsg, ok := extRespCodeMsgs[int(c)]
+		extRespCodeMu.RUnlock()
+		if ok {
+			return extMsg
+		}
 		return "UnKnow"
 	}
 }

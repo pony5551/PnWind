@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/pony5551/PnWind/core"
 	"github.com/pony5551/PnWind/core/pageservice"
 	"github.com/pony5551/PnWind/core/pncontext"
 	"github.com/pony5551/PnWind/core/util"
@@ -126,7 +127,7 @@ func (c *SysUsersService) Insert(pnctx *pncontext.PnContext, dataForm *models.Sy
 	}
 	ctx, cancel := pnctx.DBContext()
 	defer cancel()
-	if err := ensureUserRolesValid(ctx, pnctx.DB, []string(dataForm.Roles)); err != nil {
+	if err := utils.EnsureUserRolesValid(ctx, pnctx.DB, []string(dataForm.Roles)); err != nil {
 		return err
 	}
 	sqlStr := `INSERT INTO db_sys_users
@@ -139,7 +140,8 @@ VALUES (:name, :type, :status, :email, :phone, :roles, :password, :config, :rema
 }
 
 // Update 修改用户基本信息（不修改密码、余额和实名信息）。
-// 若状态改为非正常（status != 1），在同一事务内立即吊销该用户的在线令牌并断开 WS 会话。
+// 若状态改为非正常（status != 1）或角色变更，在同一事务内吊销该用户的在线令牌并在提交后踢断 WS 会话；
+// 状态改为非正常时，提交后额外经 SysExtension 通知实现了 UsersBlocked 的扩展模块（即使用户当前未登录网页也照常通知）。
 func (c *SysUsersService) Update(pnctx *pncontext.PnContext, dataForm *models.SysUsersEditForm) error {
 	if dataForm.Config == "" {
 		dataForm.Config = "{}"
@@ -148,18 +150,22 @@ func (c *SysUsersService) Update(pnctx *pncontext.PnContext, dataForm *models.Sy
 		dataForm.Roles = pg.StringArray{}
 	}
 	var kicked []string
+	var blocked []string
 	err := pnctx.Tx(func(tx *sqlx.Tx) error {
 		ctx, cancel := pnctx.DBContext()
 		defer cancel()
 
-		var curRoles pg.StringArray
-		if err := tx.GetContext(ctx, &curRoles, "SELECT roles FROM db_sys_users WHERE id=$1 FOR UPDATE", dataForm.Id); err != nil {
+		var cur struct {
+			UserId string         `db:"user_id"`
+			Roles  pg.StringArray `db:"roles"`
+		}
+		if err := tx.GetContext(ctx, &cur, "SELECT user_id, roles FROM db_sys_users WHERE id=$1 FOR UPDATE", dataForm.Id); err != nil {
 			return err
 		}
-		if err := ensureUserRolesValid(ctx, tx, []string(dataForm.Roles)); err != nil {
+		if err := utils.EnsureUserRolesValid(ctx, tx, []string(dataForm.Roles)); err != nil {
 			return err
 		}
-		rolesChanged := !sameStringSet([]string(curRoles), []string(dataForm.Roles))
+		rolesChanged := !utils.SameStringSet([]string(cur.Roles), []string(dataForm.Roles))
 
 		sqlStr := `UPDATE db_sys_users SET
 name=:name, type=:type, status=:status,
@@ -175,7 +181,12 @@ WHERE id=:id`
 		if dataForm.Status != 1 || rolesChanged {
 			var err error
 			kicked, err = utils.DropUserTokensByIDs(ctx, tx, dataForm.Id)
-			return err
+			if err != nil {
+				return err
+			}
+		}
+		if dataForm.Status != 1 && cur.UserId != "" {
+			blocked = []string{cur.UserId}
 		}
 		return nil
 	})
@@ -183,7 +194,34 @@ WHERE id=:id`
 		return err
 	}
 	utils.NotifyKickUsers(kicked)
+	usersBlocked(blocked)
 	return nil
+}
+
+// usersBlockedHandler 业务扩展模块可选实现的鸭子类型接口：
+// 注册进 core.GConfig.SysExtension 的扩展对象只要实现了 UsersBlocked(userIDs []string)，
+// 在管理员将普通用户置为非正常状态（待审核/冻结/注销）或软删除用户且事务提交成功后就会收到通知，
+// 以便即时断开该用户名下的在线长连接或释放业务资源（模块间完全解耦，无需互相 import）。
+// 注意：在请求协程内同步调用，回调内不应执行长时间阻塞操作，错误请自行记录日志；多个扩展间不保证调用先后顺序。
+type usersBlockedHandler interface {
+	UsersBlocked(userIDs []string)
+}
+
+// usersBlocked 在事务提交后通知所有实现 usersBlockedHandler 的系统扩展模块；空切片直接短路返回。
+func usersBlocked(userIDs []string) {
+	if len(userIDs) == 0 || core.GConfig == nil || core.GConfig.SysExtension == nil {
+		return
+	}
+	var handlers []usersBlockedHandler
+	core.GConfig.SysExtension.Range(func(_ string, ext any) bool {
+		if h, ok := ext.(usersBlockedHandler); ok {
+			handlers = append(handlers, h)
+		}
+		return true
+	})
+	for _, h := range handlers {
+		h.UsersBlocked(userIDs)
+	}
 }
 
 // dupErr 邮箱、手机号和别的用户重复时，把数据库的唯一冲突换成说得出原因的提示（-20002，不记日志）；别的错误原样返回
@@ -210,7 +248,8 @@ func (c *SysUsersService) RoleList(pnctx *pncontext.PnContext, parentId int64) (
 	return
 }
 
-// ResetPassword 重置登录密码或资金密码：服务端统一经 bcrypt 加盐慢哈希入库，并在同一事务内立即吊销该用户在线会话。
+// ResetPassword 重置登录密码或资金密码：服务端统一经 bcrypt 加盐慢哈希入库；
+// 仅在重置登录密码时于同一事务内立即吊销该用户在线令牌并踢断 WS 会话（仅重置资金密码不影响网页登录；换密不触发 usersBlocked）。
 func (c *SysUsersService) ResetPassword(pnctx *pncontext.PnContext, dataForm *models.SysUsersResetPwdForm) error {
 	sets := []string{"updated_at=CURRENT_TIMESTAMP"}
 	dbParams := map[string]any{"id": dataForm.Id}
@@ -243,8 +282,11 @@ func (c *SysUsersService) ResetPassword(pnctx *pncontext.PnContext, dataForm *mo
 		if _, err := tx.NamedExecContext(ctx, sqlStr, dbParams); err != nil {
 			return err
 		}
+		if dataForm.Password == "" {
+			return nil
+		}
 		var err error
-		kicked, err = utils.DropUserTokensByIDs(ctx, tx, dataForm.Id)
+		kicked, err = utils.DropUserTokensByIDs(ctx, tx, dataForm.Id) // 仅改登录密码时吊销令牌，不通知 usersBlocked
 		return err
 	})
 	if err != nil {
@@ -255,12 +297,13 @@ func (c *SysUsersService) ResetPassword(pnctx *pncontext.PnContext, dataForm *mo
 }
 
 // Delete 批量软删除用户（deleted_at 记下删除时间，不物理删除；已经删除的不再改，留着第一次删除的时间），
-// 并在同一事务内吊销对应用户在线令牌与 WS 会话，使用 ANY($1) 参数化数组。
+// 在同一事务内吊销对应用户在线令牌，使用 ANY($1) 参数化数组，提交后踢断 WS 并经 SysExtension 通知各扩展模块（usersBlocked）。
 func (c *SysUsersService) Delete(pnctx *pncontext.PnContext, ids []int64) error {
 	if len(ids) == 0 {
 		return nil
 	}
 	var kicked []string
+	var blocked []string
 	err := pnctx.Tx(func(tx *sqlx.Tx) error {
 		ctx, cancel := pnctx.DBContext()
 		defer cancel()
@@ -271,6 +314,9 @@ func (c *SysUsersService) Delete(pnctx *pncontext.PnContext, ids []int64) error 
 		); err != nil {
 			return err
 		}
+		if err := tx.SelectContext(ctx, &blocked, "SELECT user_id FROM db_sys_users WHERE id = ANY($1)", pg.Array(ids)); err != nil {
+			return err
+		}
 		var err error
 		kicked, err = utils.DropUserTokensByIDs(ctx, tx, ids...)
 		return err
@@ -279,5 +325,6 @@ func (c *SysUsersService) Delete(pnctx *pncontext.PnContext, ids []int64) error 
 		return err
 	}
 	utils.NotifyKickUsers(kicked)
+	usersBlocked(blocked)
 	return nil
 }

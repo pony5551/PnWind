@@ -47,7 +47,7 @@ func buildMenuParentIndex(menusData []models.SysMenus) map[int64][]models.SysMen
 }
 
 // ReadLevelMenuMem 递归组装菜单树（用于菜单管理列表）。
-// 内部先按 parent_id 建索引将复杂度降至 O(N)，并强制检查 visited 环路集合与 maxTreeDepth 深度上限，
+// 内部先按 parent_id 建索引将复杂度降至 O(N)，并强制检查 visited 环路集合与 utils.MaxTreeDepth 深度上限，
 // 即使数据库中存在环路或超深数据也不会栈溢出。
 func (c *SysMenusService) ReadLevelMenuMem(_ *pncontext.PnContext, menusData []models.SysMenus, JsonItem interface{}, ParentId int64, _ string, _ string, Isfirst bool) {
 	if len(menusData) == 0 || JsonItem == nil {
@@ -75,8 +75,8 @@ func (c *SysMenusService) ReadLevelMenuMem(_ *pncontext.PnContext, menusData []m
 }
 
 func (c *SysMenusService) buildMenuNodes(byParent map[int64][]models.SysMenus, parentID int64, depth int, isFirst bool, visited map[int64]bool) []SysMenusListItem {
-	if depth >= maxTreeDepth {
-		log.Warnf("菜单树层级超过上限 %d，截断子树 parent_id=%d", maxTreeDepth, parentID)
+	if depth >= utils.MaxTreeDepth {
+		log.Warnf("菜单树层级超过上限 %d，截断子树 parent_id=%d", utils.MaxTreeDepth, parentID)
 		return nil
 	}
 	childrenRows := byParent[parentID]
@@ -146,7 +146,7 @@ func collectChildAuths(children []models.SysMenus, allow map[string]bool) []stri
 // parentRank 为父节点的 effectiveRank（顶层传 0），子节点 effectiveRank = parentRank+10000 + v.Rank，
 // 保证扁平化排序后父节点始终在子节点前面，面包屑 getParentPaths DFS 能正确识别层级。
 // allow 是账号的权限键，按它过滤；nil 表示不过滤（超级管理员）。
-// 内部使用 O(N) 父子索引 + visited 环路集合 + maxTreeDepth 深度上限，防止环路或深树触发栈溢出。
+// 内部使用 O(N) 父子索引 + visited 环路集合 + utils.MaxTreeDepth 深度上限，防止环路或深树触发栈溢出。
 func (c *SysMenusService) ReadLevelMenuMemForMain(_ *pncontext.PnContext, menusData []models.SysMenus, JsonItem interface{}, ParentId int64, _ string, _ string, Isfirst bool, parentRank int64, allow map[string]bool) {
 	if len(menusData) == 0 || JsonItem == nil {
 		return
@@ -173,8 +173,8 @@ func (c *SysMenusService) ReadLevelMenuMemForMain(_ *pncontext.PnContext, menusD
 }
 
 func (c *SysMenusService) buildMainMenuNodes(byParent map[int64][]models.SysMenus, parentID int64, depth int, isFirst bool, parentRank int64, allow map[string]bool, visited map[int64]bool) []SysMenusListItem {
-	if depth >= maxTreeDepth {
-		log.Warnf("主菜单树层级超过上限 %d，截断子树 parent_id=%d", maxTreeDepth, parentID)
+	if depth >= utils.MaxTreeDepth {
+		log.Warnf("主菜单树层级超过上限 %d，截断子树 parent_id=%d", utils.MaxTreeDepth, parentID)
 		return nil
 	}
 	childrenRows := byParent[parentID]
@@ -296,7 +296,7 @@ func (c *SysMenusService) Update(pnctx *pncontext.PnContext, dataForm *models.Me
 			}
 			return err
 		}
-		if err := checkNoTreeCycle(ctx, tx, "db_sys_menus", dataForm.Id, int64(dataForm.ParentId)); err != nil {
+		if err := utils.CheckNoTreeCycle(ctx, tx, "db_sys_menus", dataForm.Id, int64(dataForm.ParentId)); err != nil {
 			return err
 		}
 

@@ -566,3 +566,80 @@ func TestSetKeepDays(t *testing.T) {
 		t.Errorf("按 30 天清理：今天=%v 1 天前=%v（都应当在），100 天前=%v（应当不在）", exists(0), exists(1), exists(100))
 	}
 }
+
+// TestClosePreventsReopenAndRestartable 验证 Close() 后晚到的日志写入不会重开磁盘文件句柄（logFile.out 保持 nil），
+// 重复调用 Close() 安全，且后续重新调用 SetDir 或 InitZapLog 可复位 closed 恢复日志写入（MCH-39 回归）。
+func TestClosePreventsReopenAndRestartable(t *testing.T) {
+	dir1 := t.TempDir()
+	dir2 := t.TempDir()
+	oldFile := logFile
+	oldSugar := sugar.Load()
+	logFile = &dayFile{logDir: dir1, keepDays: defaultKeepDays}
+	t.Cleanup(func() {
+		_ = Close()
+		logFile = oldFile
+		sugar.Store(oldSugar)
+	})
+
+	InitZapLog(false)
+	Println("before-close")
+
+	logFile.mu.Lock()
+	openedBeforeClose := logFile.out != nil
+	logFile.mu.Unlock()
+	if !openedBeforeClose {
+		t.Fatal("Close 前写入日志应已打开日志文件句柄")
+	}
+
+	if err := Close(); err != nil {
+		t.Fatalf("首次 Close 不应报错: %v", err)
+	}
+	if err := Close(); err != nil {
+		t.Fatalf("重复 Close 应保持幂等无错误: %v", err)
+	}
+
+	// Close 之后晚到的日志不能重新打开 logFile.out
+	Println("late-log-after-close")
+	if _, err := logFile.Write([]byte("late-raw-write\n")); err != nil {
+		t.Fatalf("Close 后 Write 不应报错: %v", err)
+	}
+
+	logFile.mu.Lock()
+	reopened := logFile.out != nil
+	isClosed := logFile.closed
+	logFile.mu.Unlock()
+	if !isClosed || reopened {
+		t.Fatalf("Close 后晚到日志不应重开文件句柄: closed=%v reopened=%v", isClosed, reopened)
+	}
+	if got := today(t, dir1); strings.Contains(got, "late-log-after-close") || strings.Contains(got, "late-raw-write") {
+		t.Fatalf("Close 后不应继续向磁盘日志文件写入内容:\n%s", got)
+	}
+
+	// 单测等场景通过 SetDir / InitZapLog 可恢复文件写入
+	if err := SetDir(dir2); err != nil {
+		t.Fatalf("Close 后 SetDir 恢复写入失败: %v", err)
+	}
+	Println("after-reopen-via-setdir")
+	logFile.mu.Lock()
+	restarted := !logFile.closed && logFile.out != nil
+	logFile.mu.Unlock()
+	if !restarted {
+		t.Fatal("SetDir 后应复位 closed 并恢复打开日志文件句柄")
+	}
+	if got := today(t, dir2); !strings.Contains(got, "after-reopen-via-setdir") {
+		t.Fatalf("SetDir 恢复后应正常写入新目录日志，实际:\n%s", got)
+	}
+
+	// 再次 Close 后验证 InitZapLog 也能复位 closed
+	if err := Close(); err != nil {
+		t.Fatalf("二次 Close 不应报错: %v", err)
+	}
+	InitZapLog(false)
+	Println("after-reopen-via-init")
+	logFile.mu.Lock()
+	restartedInit := !logFile.closed && logFile.out != nil
+	logFile.mu.Unlock()
+	if !restartedInit {
+		t.Fatal("InitZapLog 后应复位 closed 并恢复打开日志文件句柄")
+	}
+}

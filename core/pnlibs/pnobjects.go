@@ -93,18 +93,34 @@ func (p *PnObjects[K, V]) LoadOrStore(key K, value V) (actual V, loaded bool) {
 }
 
 // Range 遍历所有键值对，f 返回 false 时停止遍历。
-// 注意：遍历期间对其他分片的并发读写不受影响。
+// 并发与重入保证（弱一致性分片快照语义）：
+//   - 逐分片在读锁内拷贝该分片的键值对快照，释放分片读锁后再执行外部回调 f（空分片直接跳过，零分配）；
+//   - 回调 f 内即使对同一个 PnObjects 执行 Store/Delete/LoadOrStore 或执行 I/O，也不会触发读写锁升级死锁或阻塞同分片写入；
+//   - 遍历期间对其他分片的并发读写不受影响，并发增删可能部分反映在后续分片中。
 func (p *PnObjects[K, V]) Range(f func(key K, value V) bool) {
+	type entry struct {
+		k K
+		v V
+	}
 	for i := range p.shards {
 		s := &p.shards[i]
 		s.mu.RLock()
+		n := len(s.objs)
+		if n == 0 {
+			s.mu.RUnlock()
+			continue
+		}
+		snap := make([]entry, 0, n)
 		for k, v := range s.objs {
-			if !f(k, v) {
-				s.mu.RUnlock()
+			snap = append(snap, entry{k: k, v: v})
+		}
+		s.mu.RUnlock()
+
+		for _, e := range snap {
+			if !f(e.k, e.v) {
 				return
 			}
 		}
-		s.mu.RUnlock()
 	}
 }
 

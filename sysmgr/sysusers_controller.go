@@ -71,7 +71,7 @@ func (c *SysUsersCont) Page_resetpwd(pnctx *pncontext.PnContext) error {
 
 // Page_del 批量软删除用户（仅限 superadmin）
 func (c *SysUsersCont) Page_del(pnctx *pncontext.PnContext) error {
-	if pnctx.TokenList == nil || pnctx.TokenList.GetUserId() != "superadmin" {
+	if !utils.IsSuperAdmin(pnctx) {
 		return pnctx.RespErr(utils.Resp_code_authFail30002, "无权操作，仅限超级管理员")
 	}
 	var dataForm models.DataIdsForm

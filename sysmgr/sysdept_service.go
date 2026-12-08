@@ -75,7 +75,7 @@ func (c *SysDeptService) Update(pnctx *pncontext.PnContext, dataForm *models.Sys
 		ctx, cancel := pnctx.DBContext()
 		defer cancel()
 
-		if err := checkNoTreeCycle(ctx, tx, "db_sys_dept", dataForm.Id, dataForm.ParentId); err != nil {
+		if err := utils.CheckNoTreeCycle(ctx, tx, "db_sys_dept", dataForm.Id, dataForm.ParentId); err != nil {
 			return err
 		}
 		sqlStr := `UPDATE db_sys_dept SET

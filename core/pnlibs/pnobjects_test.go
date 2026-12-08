@@ -79,3 +79,85 @@ func TestPnObjectsExNilSafety(t *testing.T) {
 		t.Fatalf("Clear 回调应执行 1 次，实际 %d", cleared)
 	}
 }
+
+// TestPnObjectsRangeReentrancyNoDeadlock 验证 Range 释放分片读锁后再执行回调：
+// 回调内对同一 PnObjects（含同一分片）执行 Store / Delete / LoadOrStore 绝不死锁，
+// 提前返回 false 立即停止，且并发场景下 Size() 计数保持精确（MCH-39 回归）。
+func TestPnObjectsRangeReentrancyNoDeadlock(t *testing.T) {
+	objs := NewPnObjects[string, int](NewStringHash())
+	for i := range 200 {
+		objs.Store(fmt.Sprintf("k-%d", i), i)
+	}
+
+	// 1. 回调内直接对当前遍历到的同分片键执行 Delete / Store / LoadOrStore
+	visited := 0
+	objs.Range(func(k string, v int) bool {
+		visited++
+		if v%2 == 0 {
+			objs.Delete(k)
+		} else {
+			objs.Store(k, v*10)
+			objs.LoadOrStore(k+"-extra", v)
+		}
+		return true
+	})
+	if visited < 200 {
+		t.Fatalf("期望至少遍历初始 200 个键，实际 %d", visited)
+	}
+
+	// 校验 Size() 与实际元素数完全一致
+	actual := 0
+	objs.Range(func(_ string, _ int) bool {
+		actual++
+		return true
+	})
+	if got := objs.Size(); got != int64(actual) {
+		t.Fatalf("Range 重入修改后 Size() 不一致: Size()=%d, 实际=%d", got, actual)
+	}
+
+	// 2. 验证回调返回 false 立即终止遍历
+	stoppedAt := 0
+	objs.Range(func(_ string, _ int) bool {
+		stoppedAt++
+		return stoppedAt < 5
+	})
+	if stoppedAt != 5 {
+		t.Fatalf("Range 返回 false 后应立即停止，期望 5 次，实际 %d 次", stoppedAt)
+	}
+
+	// 3. 并发读写 + Range 重入压力测试（配合 -race 验证无竞态、无死锁）
+	var wg sync.WaitGroup
+	for w := range 4 {
+		wg.Add(1)
+		go func(wid int) {
+			defer wg.Done()
+			for i := range 100 {
+				key := fmt.Sprintf("c-%d-%d", wid, i)
+				objs.Store(key, i)
+				if i%3 == 0 {
+					objs.Delete(key)
+				}
+			}
+		}(w)
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for range 10 {
+			objs.Range(func(k string, v int) bool {
+				objs.Store(k, v+1)
+				return true
+			})
+		}
+	}()
+	wg.Wait()
+
+	finalActual := 0
+	objs.Range(func(_ string, _ int) bool {
+		finalActual++
+		return true
+	})
+	if got := objs.Size(); got != int64(finalActual) {
+		t.Fatalf("并发压力后 Size() 不一致: Size()=%d, 实际=%d", got, finalActual)
+	}
+}

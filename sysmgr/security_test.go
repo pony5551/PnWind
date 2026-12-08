@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/pony5551/PnWind/core/validation"
+	"github.com/pony5551/PnWind/syscore/utils"
 	"github.com/pony5551/PnWind/sysmgr/models"
 )
 
@@ -18,7 +19,7 @@ func TestValidateAvatar(t *testing.T) {
 		"/assets/img/u_1.webp",
 	}
 	for _, v := range valid {
-		if err := ValidateAvatar(v); err != nil {
+		if err := utils.ValidateAvatar(v); err != nil {
 			t.Errorf("合法头像 %q 不应报错: %v", v, err)
 		}
 	}
@@ -30,10 +31,10 @@ func TestValidateAvatar(t *testing.T) {
 		"https://evil.example.com/tracker.png",
 		"/static/../../etc/passwd.png",
 		"/uploads/evil.svg",
-		"data:image/png;base64," + strings.Repeat("A", maxAvatarLength+10),
+		"data:image/png;base64," + strings.Repeat("A", utils.MaxAvatarLength+10),
 	}
 	for _, bad := range blocked {
-		if err := ValidateAvatar(bad); err == nil {
+		if err := utils.ValidateAvatar(bad); err == nil {
 			t.Errorf("危险头像 %q 应当被 ValidateAvatar 拒绝", bad)
 		}
 	}

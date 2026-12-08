@@ -9,7 +9,8 @@ import (
 // SecretKey 登录令牌（JWT）的签名密钥，不写在代码里：main.go 启动时从配置文件的 JwtSecret 读入，没有配置就不启动
 var SecretKey string
 
-const JwtIssuer = "PnWind"
+// JwtIssuer JWT 签发者标识（iss），默认 "PnWind"；上层应用可在启动装配（main.go）中按项目名称覆盖，无需修改底座文件。
+var JwtIssuer = "PnWind"
 
 type LoginClaims struct {
 	jwt.RegisteredClaims

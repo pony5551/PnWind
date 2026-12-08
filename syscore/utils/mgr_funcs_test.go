@@ -69,3 +69,24 @@ func TestGenerateSnowFlakeIdNilGuard(t *testing.T) {
 		t.Fatal("IdGen 未初始化时应当返回错误而非 panic")
 	}
 }
+
+// TestRegisterRespCode 验证扩展响应码注册与并发读取：命中返回自定义文案，未命中回落 "UnKnow"，不影响内置码。
+func TestRegisterRespCode(t *testing.T) {
+	const testCode = -88001
+	t.Cleanup(func() {
+		extRespCodeMu.Lock()
+		delete(extRespCodeMsgs, testCode)
+		extRespCodeMu.Unlock()
+	})
+
+	if got := RespCodeEnum(testCode).CodeParse(); got != "UnKnow" {
+		t.Fatalf("未注册扩展码期望返回 UnKnow，实际 %q", got)
+	}
+	RegisterRespCode(testCode, "业务自定义错误")
+	if got := RespCodeEnum(testCode).CodeParse(); got != "业务自定义错误" {
+		t.Fatalf("已注册扩展码期望返回自定义文案，实际 %q", got)
+	}
+	if got := RespCodeEnum(Resp_code_authFail30002).CodeParse(); got != "没有权限" {
+		t.Fatalf("内置响应码不应受扩展表影响，实际 %q", got)
+	}
+}

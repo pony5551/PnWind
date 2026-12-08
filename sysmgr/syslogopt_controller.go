@@ -33,7 +33,7 @@ func (c *SysLogOptCont) Page_del(pnctx *pncontext.PnContext) error {
 	if !core.GConfig.OpenDataDelete {
 		return utils.RespDeleteDisabled(pnctx)
 	}
-	if pnctx.TokenList == nil || pnctx.TokenList.GetUserId() != "superadmin" {
+	if !utils.IsSuperAdmin(pnctx) {
 		return pnctx.RespErr(utils.Resp_code_authFail30002, "无权操作，仅限超级管理员")
 	}
 	var dataForm models.DataIdsForm
@@ -51,7 +51,7 @@ func (c *SysLogOptCont) Page_clear(pnctx *pncontext.PnContext) error {
 	if !core.GConfig.OpenDataDelete {
 		return utils.RespDeleteDisabled(pnctx)
 	}
-	if pnctx.TokenList == nil || pnctx.TokenList.GetUserId() != "superadmin" {
+	if !utils.IsSuperAdmin(pnctx) {
 		return pnctx.RespErr(utils.Resp_code_authFail30002, "无权操作，仅限超级管理员")
 	}
 	if err := c.SVC.Clear(pnctx); err != nil {

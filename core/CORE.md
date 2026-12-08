@@ -440,6 +440,7 @@ log.Errorf("请求 %s 出错: %v", path, err) // 带 f：按格式串
 - 几个进程把日志写到同一个目录时，靠文件名分开：不同的程序进程名不同；同一个程序的几个进程（同一台机器、同一个容器里起了几个）进程号不同。**几个容器把同一个目录挂进去当日志目录时分不开**：各个容器里的服务进程号常常都是 1，名字一样，会写进同一个文件，切分时互相截断。这种部署要让每个容器用各自的日志目录（`LogDir`）。
 - 日志里的时间、日期目录什么时候换、定时任务的 cron，都按进程的时区。Linux 上看环境变量 `TZ`，没设就用系统的时区；容器里通常是 UTC，要东八区就在启动时设 `TZ=Asia/Shanghai`（镜像里写 `ENV TZ=Asia/Shanghai`，systemd 的单元里写 `Environment=TZ=Asia/Shanghai`）。时区数据已经编进程序里，镜像里没有装 tzdata 也认。`TZ` 要写这种"洲/城市"的名字，写错了、写成 `CST-8` 都不报错、按 UTC 算；启动时日志里有一行"时区: …"，以它为准。
 - `core` 包的 `init()` 里调 `InitZapLog` 接上日志文件，这之前的日志只写控制台。配置里的 `LogDir`、`LogFileOnly` 要等 `main.go` 读完配置才生效，在那之前出的错（配置文件读不了、`LogDir` 用不了）写在默认的目录里，控制台也有。默认的目录本身用不了时，"日志目录 … 用不了"这一条只在控制台看得到，后面跟着的一行 write error 说的是同一件事。
+- 优雅退出尾声调用 `log.Close()` 关闭当前日志文件句柄并置位关闭标记，防止极端情况下晚到的并发协程重新打开磁盘文件句柄；如需重新启用文件写入（如单元测试重启日志），重新调用 `InitZapLog` 或 `SetDir` 会自动复位该标记。
 
 ---
 
@@ -456,4 +457,5 @@ log.Errorf("请求 %s 出错: %v", path, err) // 带 f：按格式串
 - Linux / macOS 上 `ExitWatch` 同时忽略了 SIGHUP 与 SIGPIPE：标准输出或标准错误接着管道（例如 `./PnWind | tee x.log`）且读端先退出时，进程不会再被 SIGPIPE（退出状态 141）直接强杀，仍可正常完成日志文件写入与优雅退出；生产部署仍建议直接重定向到文件或开启 `LogFileOnly`
 - `PnContext.Tx(fn, timeout...)` 默认不附加隐式超时（兼容批量导入、对账等长事务）；需要事务超时控制时显式传入 `timeout`（如 `pnctx.Tx(fn, 30*time.Second)`）或直接使用 `TxContext(ctx, fn)`
 - Fiber 默认配置为 `BodyLimit = 10MB`、`ReadTimeout = 30s`、`WriteTimeout = 60s`、`IdleTimeout = 60s`、`Concurrency = 65536`、`Immutable = true`，`Boot()` 不再硬编码覆盖为 500MB；需要调整时可通过 `GConfig.Fiber` 或配置文件 `BodyLimitMB`、`ReadTimeoutSec`、`WriteTimeoutSec`、`IdleTimeoutSec` 覆盖。大文件上传优先推荐前端分片上传或对象存储直传；确需单请求流式大上传可开启 `GConfig.Fiber.StreamRequestBody = true` 并在目标接口用 `ctx.BodyStream()` 流式落盘。`fiber.Ctx` 与 `PnContext` 仅在当前请求生命周期内有效，严禁直接传入异步协程
+- `core/pnlibs` 的分片并发容器 `PnObjects.Range` 逐分片在读锁内拷贝键值对快照，释放读锁后再调用外部回调（空分片零分配跳过），回调内重入 `Store` / `Delete` / `LoadOrStore` 或执行 I/O 不会产生读写锁升级死锁；并发场景下提供弱一致性分片快照语义
 - 在老式的 Windows 控制台窗口里运行时，用鼠标选中窗口里的文字会让写日志的地方停住，所有请求跟着卡住，按 Esc 或回车恢复。Windows Terminal 和 Linux 没有这个问题

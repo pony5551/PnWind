@@ -118,7 +118,7 @@ func (c *SysAdminService) ReadList(pnctx *pncontext.PnContext, dataRoot *SysAdmi
 //   - 未填写密码时使用 crypto/rand 生成 16 位高熵随机密码（取代可预测的 userId+"888"），
 //     并对前端约定的三重 MD5 串再做服务端 bcrypt 加盐慢哈希后入库；返回仅展示一次的随机初始密码（自定义密码时返回空串）。
 func (c *SysAdminService) Insert(pnctx *pncontext.PnContext, form *models.SysAdminForm) (generatedPwd string, err error) {
-	if err = ValidateAvatar(form.Avatar); err != nil {
+	if err = utils.ValidateAvatar(form.Avatar); err != nil {
 		return "", err
 	}
 	roles := []string(form.Roles)
@@ -152,7 +152,7 @@ func (c *SysAdminService) Insert(pnctx *pncontext.PnContext, form *models.SysAdm
 		if !utils.CheckDeptInScope(scope, form.DeptId) {
 			return pncontext.NewError(utils.Resp_code_authFail30002, "无权在超出自身部门范围的部门下新增管理员")
 		}
-		if err := ensureRolesAssignable(ctx, tx, pnctx, 0, roles); err != nil {
+		if err := utils.EnsureRolesAssignable(ctx, tx, pnctx, 0, roles); err != nil {
 			return err
 		}
 
@@ -196,7 +196,7 @@ func (c *SysAdminService) Update(pnctx *pncontext.PnContext, form *models.SysAdm
 	if form.Id <= 0 {
 		return fmt.Errorf("id不能为空")
 	}
-	if err := ValidateAvatar(form.Avatar); err != nil {
+	if err := utils.ValidateAvatar(form.Avatar); err != nil {
 		return err
 	}
 	roles := []string(form.Roles)
@@ -224,7 +224,7 @@ func (c *SysAdminService) Update(pnctx *pncontext.PnContext, form *models.SysAdm
 		}
 
 		// 保护 superadmin 及权限高于当前操作者的管理员账号不被越权修改
-		if err := ensureNotProtectedAdmin(ctx, tx, pnctx, []int64{form.Id}, true); err != nil {
+		if err := utils.EnsureNotProtectedAdmin(ctx, tx, pnctx, []int64{form.Id}, true); err != nil {
 			return err
 		}
 
@@ -236,25 +236,25 @@ func (c *SysAdminService) Update(pnctx *pncontext.PnContext, form *models.SysAdm
 			return pncontext.NewError(utils.Resp_code_authFail30002, "无权操作超出自身部门范围的管理员")
 		}
 
-		rolesChanged := !sameStringSet(roles, []string(cur.Roles))
+		rolesChanged := !utils.SameStringSet(roles, []string(cur.Roles))
 		statusChanged := form.Status != cur.Status
 
 		if rolesChanged {
-			if cur.UserId == superAdminUserID {
+			if cur.UserId == utils.SuperAdminUserID {
 				return pncontext.NewError(utils.Resp_code_authFail30002, "超级管理员角色受保护，禁止修改")
 			}
-			if !callerHasPerm(pnctx, "m_sysadmin:rolesave") {
+			if !utils.CallerHasPerm(pnctx, "m_sysadmin:rolesave") {
 				return pncontext.NewError(utils.Resp_code_authFail30002, "您没有修改管理员角色的权限")
 			}
-			if err := ensureRolesAssignable(ctx, tx, pnctx, form.Id, roles); err != nil {
+			if err := utils.EnsureRolesAssignable(ctx, tx, pnctx, form.Id, roles); err != nil {
 				return err
 			}
 		}
 		if statusChanged {
-			if cur.UserId == superAdminUserID && form.Status != 1 {
+			if cur.UserId == utils.SuperAdminUserID && form.Status != 1 {
 				return pncontext.NewError(utils.Resp_code_authFail30002, "超级管理员账号受保护，禁止停用或禁用")
 			}
-			if !callerHasPerm(pnctx, "m_sysadmin:switch") {
+			if !utils.CallerHasPerm(pnctx, "m_sysadmin:switch") {
 				return pncontext.NewError(utils.Resp_code_authFail30002, "您没有切换管理员状态的权限")
 			}
 		}
@@ -297,7 +297,7 @@ func (c *SysAdminService) Delete(pnctx *pncontext.PnContext, ids []int64) error 
 		ctx, cancel := pnctx.DBContext()
 		defer cancel()
 
-		if err := ensureNotProtectedAdmin(ctx, tx, pnctx, ids, false); err != nil {
+		if err := utils.EnsureNotProtectedAdmin(ctx, tx, pnctx, ids, false); err != nil {
 			return err
 		}
 		scope, err := utils.ResolveAdminScope(ctx, tx, pnctx)
@@ -339,7 +339,7 @@ func (c *SysAdminService) SwitchState(pnctx *pncontext.PnContext, id int64, stat
 		ctx, cancel := pnctx.DBContext()
 		defer cancel()
 
-		if err := ensureNotProtectedAdmin(ctx, tx, pnctx, []int64{id}, false); err != nil {
+		if err := utils.EnsureNotProtectedAdmin(ctx, tx, pnctx, []int64{id}, false); err != nil {
 			return err
 		}
 		scope, err := utils.ResolveAdminScope(ctx, tx, pnctx)
@@ -402,7 +402,7 @@ func (c *SysAdminService) ResetPwd(pnctx *pncontext.PnContext, id int64, newPwd,
 		defer cancel()
 
 		// superadmin 密码仅允许本人重置，严禁次级管理员接管超管
-		if err := ensureNotProtectedAdmin(ctx, tx, pnctx, []int64{id}, true); err != nil {
+		if err := utils.EnsureNotProtectedAdmin(ctx, tx, pnctx, []int64{id}, true); err != nil {
 			return err
 		}
 		scope, err := utils.ResolveAdminScope(ctx, tx, pnctx)
@@ -439,13 +439,13 @@ func (c *SysAdminService) ResetPwd(pnctx *pncontext.PnContext, id int64, newPwd,
 
 // SetAvatar 保存 base64 头像（校验图片格式白名单、保护 superadmin 及部门数据范围）
 func (c *SysAdminService) SetAvatar(pnctx *pncontext.PnContext, id int64, avatar string) error {
-	if err := ValidateAvatar(avatar); err != nil {
+	if err := utils.ValidateAvatar(avatar); err != nil {
 		return err
 	}
 	ctx, cancel := pnctx.DBContext()
 	defer cancel()
 
-	if err := ensureNotProtectedAdmin(ctx, pnctx.DB, pnctx, []int64{id}, true); err != nil {
+	if err := utils.EnsureNotProtectedAdmin(ctx, pnctx.DB, pnctx, []int64{id}, true); err != nil {
 		return err
 	}
 	scope, err := utils.ResolveAdminScope(ctx, pnctx.DB, pnctx)
@@ -480,7 +480,7 @@ func (c *SysAdminService) RoleSave(pnctx *pncontext.PnContext, id int64, roles [
 		ctx, cancel := pnctx.DBContext()
 		defer cancel()
 
-		if err := ensureNotProtectedAdmin(ctx, tx, pnctx, []int64{id}, false); err != nil {
+		if err := utils.EnsureNotProtectedAdmin(ctx, tx, pnctx, []int64{id}, false); err != nil {
 			return err
 		}
 		scope, err := utils.ResolveAdminScope(ctx, tx, pnctx)
@@ -499,7 +499,7 @@ func (c *SysAdminService) RoleSave(pnctx *pncontext.PnContext, id int64, roles [
 				return pncontext.NewError(utils.Resp_code_authFail30002, "无权分配超出自身部门范围的管理员角色")
 			}
 		}
-		if err := ensureRolesAssignable(ctx, tx, pnctx, id, roles); err != nil {
+		if err := utils.EnsureRolesAssignable(ctx, tx, pnctx, id, roles); err != nil {
 			return err
 		}
 

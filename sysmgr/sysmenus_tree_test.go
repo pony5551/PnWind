@@ -6,11 +6,12 @@ import (
 	"math"
 	"testing"
 
+	"github.com/pony5551/PnWind/syscore/utils"
 	"github.com/pony5551/PnWind/sysmgr/models"
 )
 
 // TestReadLevelMenuMemCycleAndDepthSafety 验证构造自环、二元环与超深树（20 层）数据时，
-// ReadLevelMenuMem 与 ReadLevelMenuMemForMain 均安全返回、绝不发生栈溢出，且深度受 maxTreeDepth 限制。
+// ReadLevelMenuMem 与 ReadLevelMenuMemForMain 均安全返回、绝不发生栈溢出，且深度受 utils.MaxTreeDepth 限制。
 func TestReadLevelMenuMemCycleAndDepthSafety(t *testing.T) {
 	svc := &SysMenusService{}
 
@@ -51,7 +52,7 @@ func TestReadLevelMenuMemCycleAndDepthSafety(t *testing.T) {
 		t.Fatalf("主菜单自环 parentId=10 应跳过，实际返回 %d", len(mainSelf.Data))
 	}
 
-	// 2. 构造 25 层超深链，断言被截断在 maxTreeDepth 层以内
+	// 2. 构造 25 层超深链，断言被截断在 utils.MaxTreeDepth 层以内
 	deepMenus := make([]models.SysMenus, 0, 25)
 	for i := int64(1); i <= 25; i++ {
 		deepMenus = append(deepMenus, models.SysMenus{
@@ -67,8 +68,8 @@ func TestReadLevelMenuMemCycleAndDepthSafety(t *testing.T) {
 	deepRoot := &SysMenusListRoot{Data: []SysMenusListItem{}}
 	svc.ReadLevelMenuMem(nil, deepMenus, deepRoot, 0, "", "", true)
 	gotDepth := measureTreeDepth(deepRoot.Data)
-	if gotDepth != maxTreeDepth {
-		t.Fatalf("超深菜单树应当截断在 %d 层，实际深度 %d", maxTreeDepth, gotDepth)
+	if gotDepth != utils.MaxTreeDepth {
+		t.Fatalf("超深菜单树应当截断在 %d 层，实际深度 %d", utils.MaxTreeDepth, gotDepth)
 	}
 }
 

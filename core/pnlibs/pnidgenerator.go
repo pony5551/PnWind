@@ -229,11 +229,18 @@ func (g *PnIDGenerator) handleClockBackward(retryCount int, startTime time.Time,
 	// 计算指数退避的等待时间
 	waitTime := g.calculateWaitTime(retryCount)
 
-	// 等待指定时间或直到收到停止信号
+	// 等待指定时间或直到收到停止信号；使用显式 NewTimer 并在 stopChan 触发时立即停止释放，避免 time.After 定时器泄漏（MCH-39）
+	timer := time.NewTimer(waitTime)
 	select {
-	case <-time.After(waitTime):
+	case <-timer.C:
 		// 继续重试
 	case <-g.stopChan:
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
 		return 0, ErrGeneratorStopped
 	}
 

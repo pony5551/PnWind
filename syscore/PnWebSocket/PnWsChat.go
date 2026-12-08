@@ -816,10 +816,13 @@ func (c *PnChatCenter) UseWebSocket(app *fiber.App) {
 			})
 		}
 
-		// 优先支持标准 Authorization: Bearer，同时兼容浏览器子协议 Sec-Websocket-Protocol
+		// 优先支持标准 Authorization: Bearer / Access-Token，同时兼容浏览器子协议 Sec-Websocket-Protocol。
+		// 注意：middleware.TokenFromRequest 在 WebSocket 升级请求下也会读取 Sec-Websocket-Protocol，
+		// 因此需显式判断请求头是否自带 Authorization / Access-Token，以准确决定握手响应是否回显子协议名（RFC 6455）。
 		subProtoToken := strings.Clone(ctx.Get(SecWebsocketProtocol))
+		hasHeaderToken := strings.TrimPrefix(ctx.Get(fiber.HeaderAuthorization), "Bearer ") != "" || ctx.Get("Access-Token") != ""
 		accessToken := middleware.TokenFromRequest(ctx)
-		usedSubProto := false
+		usedSubProto := !hasHeaderToken && subProtoToken != ""
 		if accessToken == "" && subProtoToken != "" {
 			accessToken = subProtoToken
 			usedSubProto = true

@@ -45,7 +45,7 @@ func (c *SysRoleService) MenuSetSave(pnctx *pncontext.PnContext, dataForm *model
 		ctx, cancel := pnctx.DBContext()
 		defer cancel()
 
-		if err := ensureRoleMenuAssignable(ctx, tx, pnctx, dataForm.Id, []string(dataForm.MenuSet)); err != nil {
+		if err := utils.EnsureRoleMenuAssignable(ctx, tx, pnctx, dataForm.Id, []string(dataForm.MenuSet)); err != nil {
 			return err
 		}
 		dbParams := util.StructToMap(*dataForm, "db")
@@ -104,7 +104,7 @@ func (c *SysRoleService) ReadAll(pnctx *pncontext.PnContext, list *[]models.SysR
 
 // Insert 新增角色。创建时间 created_at 由表上的默认值填
 func (c *SysRoleService) Insert(pnctx *pncontext.PnContext, dataForm *models.SysRoleForm) (err error) {
-	if !isSuperAdmin(pnctx) && dataForm.Code == superAdminRoleCode {
+	if !utils.IsSuperAdmin(pnctx) && dataForm.Code == utils.SuperAdminRoleCode {
 		return pncontext.NewError(utils.Resp_code_authFail30002, "无权创建超级管理员角色编码")
 	}
 	ctx, cancel := pnctx.DBContext()
@@ -143,16 +143,16 @@ func (c *SysRoleService) Update(pnctx *pncontext.PnContext, dataForm *models.Sys
 			}
 			return err
 		}
-		if cur.Code == superAdminRoleCode && (dataForm.Status != 1 || dataForm.Code != superAdminRoleCode) {
+		if cur.Code == utils.SuperAdminRoleCode && (dataForm.Status != 1 || dataForm.Code != utils.SuperAdminRoleCode) {
 			return pncontext.NewError(utils.Resp_code_authFail30002, "超级管理员角色不能停用或修改编码")
 		}
-		if err := ensureRoleEditable(ctx, tx, pnctx, dataForm.Id); err != nil {
+		if err := utils.EnsureRoleEditable(ctx, tx, pnctx, dataForm.Id); err != nil {
 			return err
 		}
-		if !isSuperAdmin(pnctx) && dataForm.Code == superAdminRoleCode {
+		if !utils.IsSuperAdmin(pnctx) && dataForm.Code == utils.SuperAdminRoleCode {
 			return pncontext.NewError(utils.Resp_code_authFail30002, "无权使用超级管理员角色编码")
 		}
-		if err := checkNoTreeCycle(ctx, tx, "db_sys_role", dataForm.Id, dataForm.ParentId); err != nil {
+		if err := utils.CheckNoTreeCycle(ctx, tx, "db_sys_role", dataForm.Id, dataForm.ParentId); err != nil {
 			return err
 		}
 
@@ -190,13 +190,13 @@ func (c *SysRoleService) Delete(pnctx *pncontext.PnContext, ids []int64) error {
 		defer cancel()
 
 		var hasSuperRole bool
-		if err := tx.GetContext(ctx, &hasSuperRole, "SELECT EXISTS(SELECT 1 FROM db_sys_role WHERE id = ANY($1) AND code = $2)", pg.Array(ids), superAdminRoleCode); err != nil {
+		if err := tx.GetContext(ctx, &hasSuperRole, "SELECT EXISTS(SELECT 1 FROM db_sys_role WHERE id = ANY($1) AND code = $2)", pg.Array(ids), utils.SuperAdminRoleCode); err != nil {
 			return err
 		}
 		if hasSuperRole {
 			return pncontext.NewError(utils.Resp_code_authFail30002, "超级管理员角色受保护，不能删除")
 		}
-		if err := ensureRoleEditable(ctx, tx, pnctx, ids...); err != nil {
+		if err := utils.EnsureRoleEditable(ctx, tx, pnctx, ids...); err != nil {
 			return err
 		}
 		var err error

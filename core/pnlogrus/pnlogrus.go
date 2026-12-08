@@ -53,14 +53,20 @@ func logger() *zap.SugaredLogger {
 
 // InitZapLog 建立全局日志（控制台加日志文件）。并发安全，通常在 core 包的 init 里调用一次。
 // isdebug 为真时每条日志带调用位置，Error 以上带调用栈。
+// 若此前已调用过 Close()，会在锁内复位 closed 标志恢复文件写入，以支持单测等场景重新启用日志。
 func InitZapLog(isdebug bool) {
+	logFile.mu.Lock()
+	logFile.closed = false
+	logFile.mu.Unlock()
 	sugar.Store(newSugar(isdebug, logFile))
 }
 
-// Close 关闭当前打开的日志文件句柄，供优雅退出收尾调用。重复调用安全。
+// Close 关闭当前打开的日志文件句柄并置位 closed 标志，阻止优雅退出尾声晚到协程重开磁盘文件句柄。
+// 重复调用安全；如需重新启用文件写入（如单测场景），重新调用 InitZapLog 或 SetDir 即可复位 closed。
 func Close() error {
 	logFile.mu.Lock()
 	defer logFile.mu.Unlock()
+	logFile.closed = true
 	if logFile.out == nil {
 		return nil
 	}
@@ -73,6 +79,7 @@ func Close() error {
 // SetDir 定下日志文件放在哪个目录（下面还是一个个日期目录），并确认这个目录能用：
 // 目录没有就建，建不出来、没有权限写时返回错误，日志仍然写在原来的地方。
 // dir 是空串时用默认的目录：可执行文件所在目录下的 logs。相对路径按当前目录算。
+// 成功切换或确认目录后会在锁内复位 closed 标志，以支持在 Close() 后重新启用日志（如单测场景）。
 func SetDir(dir string) error {
 	if dir == "" {
 		dir = defaultDir()
@@ -86,6 +93,7 @@ func SetDir(dir string) error {
 	}
 	logFile.mu.Lock()
 	defer logFile.mu.Unlock()
+	logFile.closed = false
 	if logDir != logFile.logDir { // 换了目录：关掉原来的文件，下一条日志在新目录里重新开
 		if logFile.out != nil {
 			logFile.out.Close()
@@ -158,11 +166,12 @@ func newSugar(isdebug bool, file zapcore.WriteSyncer) *zap.SugaredLogger {
 // 每换一天新建一个 lumberjack.Logger（它关闭之后后台协程还留着，一天多一个，不干活）；
 // 不能复用同一个再改 Filename：那个后台协程读 Filename 时不加锁。
 type dayFile struct {
-	mu       sync.Mutex         // 管下面四个
+	mu       sync.Mutex         // 管下面五个字段
 	logDir   string             // 日志目录，下面是一个个日期目录
 	keepDays int                // 日期目录保留的天数
 	day      int                // out 是哪一天的文件：年月日拼成的数，例如 20261116
 	out      *lumberjack.Logger // 当天的文件，超过 100MB 由它切分
+	closed   bool               // Close() 后置位，阻止晚到协程重开磁盘文件句柄；InitZapLog / SetDir 可复位
 }
 
 func (f *dayFile) Write(p []byte) (int, error) { return f.write(time.Now(), p) }
@@ -176,6 +185,9 @@ func (f *dayFile) Sync() error { return nil }
 func (f *dayFile) write(now time.Time, p []byte) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.closed {
+		return len(p), nil
+	}
 	y, m, d := now.Date()
 	if day := y*10000 + int(m)*100 + d; day != f.day {
 		if f.out != nil { // 换了一天（不是进程的第一条日志）

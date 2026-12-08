@@ -80,11 +80,20 @@ func ParseJWT(token string, allowExpired bool) (*authmodels.LoginClaims, error) 
 
 // TokenFromRequest 从请求头里取登录令牌：先看 Authorization（可以带 Bearer 前缀），再看 Access-Token。
 // 不从 Cookie 和地址参数里取：Cookie 浏览器会自动带上，别的网站的页面能借着登录状态发请求；地址会留在各处的日志里。
+//
+// WebSocket 的握手例外：浏览器建 WebSocket 时加不了请求头，令牌放在子协议里（new WebSocket(地址, [令牌])），
+// 也就是 Sec-WebSocket-Protocol 头。它同样要由页面的脚本主动给出，浏览器不会自动带上。
 func TokenFromRequest(ctx fiber.Ctx) string {
 	if token := strings.TrimPrefix(ctx.Get(fiber.HeaderAuthorization), "Bearer "); token != "" {
 		return token
 	}
-	return ctx.Get("Access-Token")
+	if token := ctx.Get("Access-Token"); token != "" {
+		return token
+	}
+	if strings.EqualFold(ctx.Get(fiber.HeaderUpgrade), "websocket") {
+		return ctx.Get(fiber.HeaderSecWebSocketProtocol)
+	}
+	return ""
 }
 
 // -------------------------------------------------------------------------
