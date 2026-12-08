@@ -19,9 +19,9 @@ import (
 func capture(t *testing.T) *observer.ObservedLogs {
 	t.Helper()
 	core, logs := observer.New(zapcore.InfoLevel)
-	old := sugar
-	sugar = zap.New(core).Sugar()
-	t.Cleanup(func() { sugar = old })
+	old := sugar.Load()
+	sugar.Store(zap.New(core).Sugar())
+	t.Cleanup(func() { sugar.Store(old) })
 	return logs
 }
 
@@ -153,9 +153,9 @@ func TestPanic(t *testing.T) {
 // 日志文件里一行一条 JSON，级别不带控制台的颜色码
 func TestFileLine(t *testing.T) {
 	f := newDayFile(t, defaultKeepDays)
-	old := sugar
-	sugar = newSugar(false, f)
-	t.Cleanup(func() { sugar = old })
+	old := sugar.Load()
+	sugar.Store(newSugar(false, f))
+	t.Cleanup(func() { sugar.Store(old) })
 
 	Errorln("写操作日志失败:", errors.New("boom"))
 	Println("第二条")
@@ -327,14 +327,15 @@ func TestSetFileOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	oldOut, oldSugar, oldFile := os.Stdout, sugar, logFile
+	oldOut, oldSugar, oldFile := os.Stdout, sugar.Load(), logFile
 	logFile = newDayFile(t, defaultKeepDays)
 	os.Stdout = console // newSugar 这时候拿的标准输出就是这个文件
-	sugar = newSugar(false, logFile)
+	sugar.Store(newSugar(false, logFile))
 	os.Stdout = oldOut
 	t.Cleanup(func() {
 		fileOnly.Store(false)
-		sugar, logFile = oldSugar, oldFile
+		sugar.Store(oldSugar)
+		logFile = oldFile
 		console.Close()
 	})
 

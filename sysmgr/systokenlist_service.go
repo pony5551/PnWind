@@ -2,12 +2,11 @@ package sysmgr
 
 import (
 	"fmt"
+
 	"github.com/pony5551/PnWind/core/pageservice"
 	"github.com/pony5551/PnWind/core/pncontext"
-	log "github.com/pony5551/PnWind/core/pnlogrus"
 	"github.com/pony5551/PnWind/syscore/utils"
 	"github.com/pony5551/PnWind/sysmgr/models"
-	"strings"
 )
 
 // SysTokenListService Token列表业务服务层
@@ -28,22 +27,15 @@ type SysTokenListListRoot struct {
 
 type SysTokenListListItem map[string]interface{}
 
-// ReadList 查询Token列表（分页）
-func (c *SysTokenListService) ReadList(pnctx *pncontext.PnContext, JsonItem interface{}, params models.SysTokenListSearchParams) {
+// ReadList 查询Token列表（分页），接收强类型 *SysTokenListListRoot 并完整向上传播错误。
+func (c *SysTokenListService) ReadList(pnctx *pncontext.PnContext, dataRoot *SysTokenListListRoot, params models.SysTokenListSearchParams) error {
 	if pnctx.DB == nil {
-		return
+		return fmt.Errorf("数据库连接未初始化")
 	}
-	dataRoot := JsonItem.(*SysTokenListListRoot)
-	if params.PageSize == 0 {
-		params.PageSize = 20
-	}
-	if params.CurrentPage == 0 {
-		params.CurrentPage = 1
-	}
-	nOffset := (params.PageSize * params.CurrentPage) - params.PageSize
-	dbParams := map[string]interface{}{
-		"pageSize": params.PageSize,
-		"offset":   nOffset,
+	limit, offset, normSize, normPage := models.NormalizePage(params.PageSize, params.CurrentPage, models.DefaultPageSize)
+	dbParams := map[string]any{
+		"pageSize": limit,
+		"offset":   offset,
 	}
 
 	strWhere := " WHERE (1=1)"
@@ -56,8 +48,8 @@ func (c *SysTokenListService) ReadList(pnctx *pncontext.PnContext, JsonItem inte
 		strWhere += " AND user_type=:user_type"
 	}
 	if params.Ip != "" {
-		dbParams["ip"] = "%" + params.Ip + "%"
-		strWhere += " AND ip LIKE :ip"
+		dbParams["ip"] = utils.EscapeLikeParam(params.Ip)
+		strWhere += ` AND ip LIKE :ip ESCAPE '\'`
 	}
 	// 起止时间带着时区（见 SysTokenListSearchParams），和带时区的 created_at 比的是同一个时刻
 	if params.StartTime != "" {
@@ -69,53 +61,53 @@ func (c *SysTokenListService) ReadList(pnctx *pncontext.PnContext, JsonItem inte
 		strWhere += " AND created_at <= :endtime"
 	}
 
-	strSQL1 := "SELECT COUNT(*) AS totalrecord FROM db_sys_tokenlist" + strWhere
-	rows1, err := pnctx.DB.NamedQuery(strSQL1, dbParams)
+	ctx, cancel := pnctx.DBContext()
+	defer cancel()
+
+	strSQL1 := "SELECT COUNT(*) FROM db_sys_tokenlist" + strWhere
+	total, err := utils.NamedCount(ctx, pnctx.DB, strSQL1, dbParams)
 	if err != nil {
-		log.Errorln(err)
-		return
+		return err
 	}
-	defer rows1.Close()
-	for rows1.Next() {
-		sl, err := rows1.SliceScan()
-		if err != nil {
-			continue
-		}
-		dataRoot.Data.Total = uint64(sl[0].(int64))
-	}
+	dataRoot.Data.Total = total
 
 	strSQL := "SELECT id, token_id, user_type, user_id, ip, created_at, updated_at FROM db_sys_tokenlist" +
 		strWhere +
 		" ORDER BY id DESC LIMIT :pageSize OFFSET :offset"
-	rows, err := pnctx.DB.NamedQuery(strSQL, dbParams)
+	rows, err := pnctx.DB.NamedQueryContext(ctx, strSQL, dbParams)
 	if err != nil {
-		log.Errorln(err)
-		return
+		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		v := models.SysTokenListRow{}
 		if err = rows.StructScan(&v); err != nil {
-			log.Errorln(err)
-			return
+			return err
 		}
 		mn := SysTokenListListItem{}
 		mn["key"] = v.Id
 		utils.DbStructToMap(mn, &v, "db")
 		dataRoot.Data.List = append(dataRoot.Data.List, mn)
 	}
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	dataRoot.Data.PageSize = normSize
+	dataRoot.Data.CurrentPage = normPage
+	return nil
 }
 
-// Delete 批量强制下线（删除Token记录）
+// Delete 批量强制下线（删除Token记录并立即断开在线 WebSocket 会话），使用 ANY($1) 参数化数组。
 func (c *SysTokenListService) Delete(pnctx *pncontext.PnContext, ids []int64) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	idStrs := make([]string, len(ids))
-	for i, id := range ids {
-		idStrs[i] = fmt.Sprintf("%d", id)
+	ctx, cancel := pnctx.DBContext()
+	defer cancel()
+	kicked, err := utils.DropTokensByTokenRowIDs(ctx, pnctx.DB, ids...)
+	if err != nil {
+		return err
 	}
-	sqlStr := fmt.Sprintf("DELETE FROM db_sys_tokenlist WHERE id IN (%s)", strings.Join(idStrs, ","))
-	_, err := pnctx.DB.Exec(sqlStr)
-	return err
+	utils.NotifyKickUsers(kicked)
+	return nil
 }

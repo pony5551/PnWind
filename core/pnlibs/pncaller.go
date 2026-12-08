@@ -50,11 +50,15 @@ func PnGetCaller() *runtime.Frame {
 	// cache this package's fully-qualified name
 	callerInitOnce.Do(func() {
 		pcs := make([]uintptr, maximumCallerDepth)
-		_ = runtime.Callers(0, pcs)
+		n := runtime.Callers(0, pcs)
 
 		// dynamic get the package name and the minimum caller depth
-		for i := 0; i < maximumCallerDepth; i++ {
-			funcName := runtime.FuncForPC(pcs[i]).Name()
+		for i := 0; i < n; i++ {
+			fn := runtime.FuncForPC(pcs[i])
+			if fn == nil {
+				continue
+			}
+			funcName := fn.Name()
 			log.Println("funcName:", funcName)
 			if strings.Contains(funcName, "00controllers.init") {
 				logrusPackage = getPackageName(funcName)
@@ -97,9 +101,9 @@ func Test2() {
 	// 所属行
 	log.Println(line)
 	// 获取函数信息
-	f := runtime.FuncForPC(pc)
-	// 函数名
-	log.Println(f.Name())
+	if f := runtime.FuncForPC(pc); f != nil {
+		log.Println(f.Name())
+	}
 
 	// 当前函数信息
 	log.Println("当前函数信息")
@@ -108,8 +112,9 @@ func Test2() {
 	log.Println(file)
 	log.Println(line)
 	log.Println(ok)
-	f = runtime.FuncForPC(pc)
-	log.Println(f.Name())
+	if f := runtime.FuncForPC(pc); f != nil {
+		log.Println(f.Name())
+	}
 
 	// 上一层函数信息
 	log.Println("上一层函数信息")
@@ -118,6 +123,7 @@ func Test2() {
 	log.Println(file)
 	log.Println(line)
 	log.Println(ok)
-	f = runtime.FuncForPC(pc)
-	log.Println(f.Name())
+	if f := runtime.FuncForPC(pc); f != nil {
+		log.Println(f.Name())
+	}
 }

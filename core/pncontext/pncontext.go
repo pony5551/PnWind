@@ -1,8 +1,11 @@
 package pncontext
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"strings"
+	"time"
 
 	"github.com/pony5551/PnWind/core"
 	"github.com/pony5551/PnWind/core/validation"
@@ -12,9 +15,16 @@ import (
 	"github.com/valyala/fasthttp"
 )
 
-// TokenInfo 认证上下文接口，由具体的 Token 结构体实现
+const (
+	defaultDBTimeout = 15 * time.Second // 普通单条数据库查询默认超时
+)
+
+// TokenInfo 认证上下文接口，由具体的 Token 结构体实现。
+// 提供最小必要只读身份契约（用户编号、类型与角色集合），供业务与 DataScope 使用，避免四处做具体类型断言。
 type TokenInfo interface {
 	GetUserId() string
+	GetUserType() int16
+	GetRoles() []string
 }
 
 type PnContext struct {
@@ -53,6 +63,18 @@ func (c *PnContext) IsMobileDevice() bool {
 // tokenKey 是鉴权中间件把登录信息存进 fiber.Ctx 时用的键
 type tokenKey struct{}
 
+// respCodeKey 记录本次请求经 RespOK / RespErr 写入的业务响应码，供审计中间件准确判断请求成功与否。
+type respCodeKey struct{}
+
+// RespCode 读取本次请求通过 RespOK / RespErr 记录的业务响应码。
+func RespCode(ctx fiber.Ctx) (int, bool) {
+	if ctx == nil {
+		return 0, false
+	}
+	code, ok := ctx.Locals(respCodeKey{}).(int)
+	return code, ok
+}
+
 // SetToken 由鉴权中间件调用：把当前登录信息记在这次请求上，之后创建的 PnContext 会带上它
 func SetToken(ctx fiber.Ctx, token TokenInfo) {
 	ctx.Locals(tokenKey{}, token)
@@ -87,6 +109,7 @@ type Resp struct {
 //
 //	{"code":0, "message":msg, "data":data}
 func (c *PnContext) RespOK(data any, msg string) error {
+	c.Ctx.Locals(respCodeKey{}, 0)
 	return c.Status(fiber.StatusOK).JSON(Resp{Code: 0, Message: msg, Data: data})
 }
 
@@ -95,6 +118,7 @@ func (c *PnContext) RespOK(data any, msg string) error {
 //	{"code":code, "message":msg, "data":null}
 func (c *PnContext) RespErr(code int, msg string) error {
 	c.Message = msg
+	c.Ctx.Locals(respCodeKey{}, code)
 	return c.Status(fiber.StatusOK).JSON(Resp{Code: code, Message: msg})
 }
 
@@ -111,7 +135,23 @@ func (c *PnContext) DBByName(name string) (*sqlx.DB, error) {
 	return core.GConfig.GetDBByName(name)
 }
 
+// DBContext 基于当前请求的 Fiber Context 派生带超时的标准 context.Context，
+// 供 sqlx 的 GetContext / SelectContext / ExecContext / NamedQueryContext / NamedExecContext 使用，
+// 为单次查询提供超时上限，防止慢 SQL 长期占满数据库连接池。
+func (c *PnContext) DBContext(timeout ...time.Duration) (context.Context, context.CancelFunc) {
+	d := defaultDBTimeout
+	if len(timeout) > 0 && timeout[0] > 0 {
+		d = timeout[0]
+	}
+	parent := context.Background()
+	if c != nil && c.Ctx != nil {
+		parent = c.Ctx.Context()
+	}
+	return context.WithTimeout(parent, d)
+}
+
 // Tx 在主库的一个事务里执行 fn：fn 返回错误或 panic 时回滚，否则提交；提交失败作为错误返回。
+// 默认不附加隐式超时（兼容批量导入、对账等长事务）；需要超时控制时显式传入 timeout（例如 pnctx.Tx(fn, 30*time.Second)）或使用 TxContext。
 //
 //	err := pnctx.Tx(func(tx *sqlx.Tx) error {
 //		if _, err := tx.Exec(sql1, ...); err != nil {
@@ -120,8 +160,25 @@ func (c *PnContext) DBByName(name string) (*sqlx.DB, error) {
 //		_, err := tx.Exec(sql2, ...)
 //		return err
 //	})
-func (c *PnContext) Tx(fn func(tx *sqlx.Tx) error) error {
-	tx, err := c.DB.Beginx()
+func (c *PnContext) Tx(fn func(tx *sqlx.Tx) error, timeout ...time.Duration) error {
+	parent := context.Background()
+	if c != nil && c.Ctx != nil {
+		parent = c.Ctx.Context()
+	}
+	if len(timeout) > 0 && timeout[0] > 0 {
+		ctx, cancel := context.WithTimeout(parent, timeout[0])
+		defer cancel()
+		return c.TxContext(ctx, fn)
+	}
+	return c.TxContext(parent, fn)
+}
+
+// TxContext 使用指定的 context.Context 在主库事务中执行 fn，错误返回或 panic 时保证回滚。
+func (c *PnContext) TxContext(ctx context.Context, fn func(tx *sqlx.Tx) error) error {
+	if c == nil || c.DB == nil {
+		return errors.New("主数据库连接不可用")
+	}
+	tx, err := c.DB.BeginTxx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("开启事务: %w", err)
 	}
@@ -161,32 +218,19 @@ func (e *Error) Error() string {
 }
 
 func WithPnContext(ctx fiber.Ctx) (*PnContext, error) {
-	var err error
-	var LDB1 *sqlx.DB
-	var LDB2 *sqlx.DB
-	dbs := core.GConfig.Conf.GetStringMap("dbs")
-	if len(dbs) > 0 {
-		for k, _ := range dbs {
-			//log.Printf("%v, %v", k, v)
-			if k == "db1" {
-				LDB1, err = core.GConfig.GetDBByName("db1")
-				if err != nil {
-					return nil, err
-				}
-			} else if k == "db2" {
-				LDB2, err = core.GConfig.GetDBByName("db2")
-				if err != nil {
-					return nil, err
-				}
-			}
-		}
+	// 直接从并发安全的分片连接池 DbPool 取主库与可选次库，避免每次请求调用 viper.GetStringMap 产生高分配与并发读写风险
+	LDB1, err := core.GConfig.GetMainDB()
+	if err != nil {
+		return nil, err
 	}
+	LDB2, _ := core.GConfig.GetDBByName("db2") // db2 为可选库，未配置时保持 nil
+
 	pnContext := PnContext{
 		Ctx:       ctx,
 		DB:        LDB1,
 		DB2:       LDB2,
 		Message:   "",
-		Act:       ctx.Params("act"), // 地址的最后一段，路由里的 :act
+		Act:       strings.Clone(ctx.Params("act")), // 显式拷贝，即使调用方关闭 Fiber.Immutable 也不会悬垂引用请求缓冲
 		TokenList: nil,
 		Extend:    nil,
 	}

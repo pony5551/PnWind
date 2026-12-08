@@ -1,10 +1,11 @@
 package pnlibs
 
 import (
-	"fmt"
 	"hash/fnv"
 	"sync"
 	"sync/atomic"
+
+	log "github.com/pony5551/PnWind/core/pnlogrus"
 )
 
 const defaultShardCount = 32
@@ -107,23 +108,33 @@ func (p *PnObjects[K, V]) Range(f func(key K, value V) bool) {
 	}
 }
 
-// Clear 遍历所有分片，逐个锁定清空，避免持有所有锁时执行回调。
-// fn 在持有分片锁期间调用，应尽量轻量。
+// Clear 遍历所有分片，逐个锁定清空并扣减对应元素计数，释放分片锁后再执行回调 fn：
+//   - 避免并发 Store 与末尾 Store(0) 竞态导致 Size() 漂移甚至变负；
+//   - 避免在持分片锁期间执行 I/O（如关闭数据库连接）或重入操作引发死锁。
 func (p *PnObjects[K, V]) Clear(fn func(V) error) {
 	for i := range p.shards {
 		s := &p.shards[i]
 		s.mu.Lock()
-		for k, v := range s.objs {
-			if fn != nil {
-				if err := fn(v); err != nil {
-					fmt.Println("PnObjects.Clear error:", err)
-				}
+		n := len(s.objs)
+		var vals []V
+		if fn != nil && n > 0 {
+			vals = make([]V, 0, n)
+			for _, v := range s.objs {
+				vals = append(vals, v)
 			}
-			delete(s.objs, k)
+		}
+		clear(s.objs)
+		if n > 0 {
+			p.size.Add(-int64(n))
 		}
 		s.mu.Unlock()
+
+		for _, v := range vals {
+			if err := fn(v); err != nil {
+				log.Errorln("PnObjects.Clear error:", err)
+			}
+		}
 	}
-	p.size.Store(0)
 }
 
 // Size 返回当前元素总数

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -47,15 +48,19 @@ const (
 
 // DBConfig 数据库连接配置，对应配置文件里 dbs 下的一项
 type DBConfig struct {
-	DBTag      string // 库的标签，即 dbs 下的键，例如 db1
-	DBDriver   string // postgres 或 clickhouse
-	DBHost     string
-	DBPort     string
-	DBUser     string
-	DBPass     string
-	DBName     string
-	MaxConnNum int // 最大连接数，0 则使用 defaultMaxConnNum
-	MaxIdleNum int // 最大空闲连接数，0 则使用 defaultMaxIdleNum
+	DBTag              string // 库的标签，即 dbs 下的键，例如 db1
+	DBDriver           string // postgres 或 clickhouse
+	DBHost             string
+	DBPort             string
+	DBUser             string
+	DBPass             string
+	DBName             string
+	MaxConnNum         int    // 最大连接数，0 则使用 defaultMaxConnNum
+	MaxIdleNum         int    // 最大空闲连接数，0 则使用 defaultMaxIdleNum
+	StatementTimeoutMs int    // 可选的 PostgreSQL 单语句超时（毫秒），大于 0 时写入连接串作为慢 SQL 兜底
+	DBSSLMode          string // PostgreSQL TLS 模式：disable / require / verify-ca / verify-full；为空默认 disable
+	DBSSLRootCert      string // PostgreSQL 可选 CA 根证书路径，非空时写入 sslrootcert
+	DBTLS              bool   // ClickHouse 是否启用 TLS（secure=true）
 }
 
 // DBConn 数据库连接实例，持有配置与连接池
@@ -77,6 +82,9 @@ func (con *DBConn) DBOpen() (*sqlx.DB, error) {
 	var dsn string
 	switch conf.DBDriver {
 	case "postgres":
+		if !ValidPGSSLMode(conf.DBSSLMode) {
+			return nil, fmt.Errorf("数据库 [%s] 的 DBSSLMode=%q 不合法：仅支持 disable、require、verify-ca、verify-full", conf.DBTag, conf.DBSSLMode)
+		}
 		dsn = conf.postgresDSN()
 	case "clickhouse":
 		dsn = conf.clickhouseDSN()
@@ -110,6 +118,27 @@ func (con *DBConn) DBClose() error {
 	return nil
 }
 
+// ValidPGSSLMode 校验 PostgreSQL sslmode 配置值；空串表示沿用默认 disable。
+func ValidPGSSLMode(mode string) bool {
+	switch mode {
+	case "", "disable", "require", "verify-ca", "verify-full":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsLoopbackHost 判断数据库主机名是否为本机环回地址（localhost、127.0.0.0/8、::1）。
+// 用于对非本机明文数据库连接输出安全提醒，不影响本机开发环境零配置启动。
+func IsLoopbackHost(host string) bool {
+	h := strings.TrimSpace(host)
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
 // clickhouseDSN 拼出 ClickHouse 的连接串：clickhouse://用户:口令@主机:端口/库名。
 // 用户名、口令交给 url 包转义：里面有 @ : / # ? 这些字符也不会被解析错。连接串里有口令，不要写进日志。
 func (c DBConfig) clickhouseDSN() string {
@@ -119,25 +148,36 @@ func (c DBConfig) clickhouseDSN() string {
 		Host:   net.JoinHostPort(c.DBHost, c.DBPort),
 		Path:   "/" + c.DBName,
 	}
+	if c.DBTLS {
+		u.RawQuery = "secure=true"
+	}
 	return u.String()
 }
 
 // postgresDSN 拼出 PostgreSQL 的连接串。每个值用单引号包住并转义：口令里有空格、引号、反斜杠都不会被解析错；空值不写。
 // 连接串里有口令，不要写进日志。
 func (c DBConfig) postgresDSN() string {
+	sslMode := c.DBSSLMode
+	if sslMode == "" {
+		sslMode = "disable"
+	}
 	items := [][2]string{
 		{"host", c.DBHost},
 		{"port", c.DBPort},
 		{"user", c.DBUser},
 		{"password", c.DBPass},
 		{"dbname", c.DBName},
-		{"sslmode", "disable"},
+		{"sslmode", sslMode},
+		{"sslrootcert", c.DBSSLRootCert},
 		// 在数据库那边（pg_stat_activity）认得出是谁的连接
 		{"application_name", "PnWind"},
 		// 带参数的语句一次网络往返发完。不开的话 lib/pq 先发 Parse、等回包，再发 Bind 和 Execute，是两次。
 		// 开了之后 []byte 类型的参数按二进制格式发：传给 jsonb 列的值要先转成 string，
 		// 不能直接传 []byte、json.RawMessage、json.Marshal 的结果
 		{"binary_parameters", "yes"},
+	}
+	if c.StatementTimeoutMs > 0 {
+		items = append(items, [2]string{"statement_timeout", strconv.Itoa(c.StatementTimeoutMs)})
 	}
 	quote := strings.NewReplacer(`\`, `\\`, `'`, `\'`)
 	var b strings.Builder

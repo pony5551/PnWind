@@ -2,15 +2,15 @@ package sysmgr
 
 import (
 	"fmt"
+	"strings"
+
 	"github.com/pony5551/PnWind/core/pageservice"
 	"github.com/pony5551/PnWind/core/pncontext"
-	log "github.com/pony5551/PnWind/core/pnlogrus"
 	"github.com/pony5551/PnWind/core/util"
 	"github.com/pony5551/PnWind/syscore/utils"
 	"github.com/pony5551/PnWind/sysmgr/models"
-	"strconv"
-	"strings"
 
+	"github.com/jmoiron/sqlx"
 	pg "github.com/lib/pq"
 )
 
@@ -32,22 +32,15 @@ type SysUsersListRoot struct {
 
 type SysUsersListItem map[string]interface{}
 
-// ReadList 查询用户列表（分页，不返回密码字段，不含已删除的）
-func (c *SysUsersService) ReadList(pnctx *pncontext.PnContext, JsonItem interface{}, params models.SysUsersSearchParams) {
+// ReadList 查询用户列表（分页，不返回密码字段，不含已删除的），接收强类型 *SysUsersListRoot 并完整返回错误。
+func (c *SysUsersService) ReadList(pnctx *pncontext.PnContext, dataRoot *SysUsersListRoot, params models.SysUsersSearchParams) error {
 	if pnctx.DB == nil {
-		return
+		return fmt.Errorf("数据库连接未初始化")
 	}
-	dataRoot := JsonItem.(*SysUsersListRoot)
-	if params.PageSize == 0 {
-		params.PageSize = 20
-	}
-	if params.CurrentPage == 0 {
-		params.CurrentPage = 1
-	}
-	nOffset := (params.PageSize * params.CurrentPage) - params.PageSize
-	dbParams := map[string]interface{}{
-		"pageSize": params.PageSize,
-		"offset":   nOffset,
+	limit, offset, normSize, normPage := models.NormalizePage(params.PageSize, params.CurrentPage, models.DefaultPageSize)
+	dbParams := map[string]any{
+		"pageSize": limit,
+		"offset":   offset,
 	}
 
 	strWhere := " WHERE deleted_at IS NULL"
@@ -76,47 +69,46 @@ func (c *SysUsersService) ReadList(pnctx *pncontext.PnContext, JsonItem interfac
 		strWhere += " AND status=:status"
 	}
 
+	ctx, cancel := pnctx.DBContext()
+	defer cancel()
+
 	// 查询总数
-	strSQL1 := "SELECT COUNT(*) AS totalrecord FROM db_sys_users" + strWhere
-	rows1, err := pnctx.DB.NamedQuery(strSQL1, dbParams)
+	strSQL1 := "SELECT COUNT(*) FROM db_sys_users" + strWhere
+	total, err := utils.NamedCount(ctx, pnctx.DB, strSQL1, dbParams)
 	if err != nil {
-		log.Errorln(err)
-		return
+		return err
 	}
-	defer rows1.Close()
-	for rows1.Next() {
-		sl, err := rows1.SliceScan()
-		if err != nil {
-			continue
-		}
-		dataRoot.Data.Total = uint64(sl[0].(int64))
-	}
+	dataRoot.Data.Total = total
 
 	// 查询列表（显式排除密码字段）
 	strSQL := `SELECT id, user_id, name, type, status, email, phone, roles,
 cash_balance, funds_balance, frozen_balance, config, verified_id, remark,
 last_login_ip, last_login_at, created_ip, created_at, updated_at FROM db_sys_users` + strWhere +
 		" ORDER BY id DESC LIMIT :pageSize OFFSET :offset"
-	rows, err := pnctx.DB.NamedQuery(strSQL, dbParams)
+	rows, err := pnctx.DB.NamedQueryContext(ctx, strSQL, dbParams)
 	if err != nil {
-		log.Errorln(err)
-		return
+		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		v := models.SysUsers{}
 		if err = rows.StructScan(&v); err != nil {
-			log.Errorln(err)
-			return
+			return err
 		}
 		mn := SysUsersListItem{}
 		mn["key"] = v.Id
 		utils.DbStructToMap(mn, &v, "db")
 		dataRoot.Data.List = append(dataRoot.Data.List, mn)
 	}
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	dataRoot.Data.PageSize = normSize
+	dataRoot.Data.CurrentPage = normPage
+	return nil
 }
 
-// Insert 新增用户。user_id、created_at 由表上的默认值填
+// Insert 新增用户。user_id、created_at 由表上的默认值填；非空密码统一经服务端 bcrypt 慢哈希后入库。
 func (c *SysUsersService) Insert(pnctx *pncontext.PnContext, dataForm *models.SysUsersAddForm) (err error) {
 	if dataForm.Config == "" {
 		dataForm.Config = "{}"
@@ -124,34 +116,74 @@ func (c *SysUsersService) Insert(pnctx *pncontext.PnContext, dataForm *models.Sy
 	if dataForm.Roles == nil {
 		dataForm.Roles = pg.StringArray{}
 	}
+	dbParams := util.StructToMap(*dataForm, "db")
+	if dataForm.Password != "" {
+		hashedPwd, herr := utils.HashPassword(dataForm.Password)
+		if herr != nil {
+			return pncontext.NewError(utils.Resp_code_paramParsel20002, herr.Error())
+		}
+		dbParams["password"] = hashedPwd
+	}
+	ctx, cancel := pnctx.DBContext()
+	defer cancel()
+	if err := ensureUserRolesValid(ctx, pnctx.DB, []string(dataForm.Roles)); err != nil {
+		return err
+	}
 	sqlStr := `INSERT INTO db_sys_users
 (name, type, status, email, phone, roles, password, config, remark, created_ip)
 VALUES (:name, :type, :status, :email, :phone, :roles, :password, :config, :remark, :created_ip)`
-	dbParams := util.StructToMap(*dataForm, "db")
 	dbParams["roles"] = pg.Array([]string(dataForm.Roles))
 	dbParams["created_ip"] = pnctx.IP()
-	_, err = pnctx.DB.NamedExec(sqlStr, dbParams)
+	_, err = pnctx.DB.NamedExecContext(ctx, sqlStr, dbParams)
 	return c.dupErr(err)
 }
 
-// Update 修改用户基本信息（不修改密码、余额和实名信息）
-func (c *SysUsersService) Update(pnctx *pncontext.PnContext, dataForm *models.SysUsersEditForm) (err error) {
+// Update 修改用户基本信息（不修改密码、余额和实名信息）。
+// 若状态改为非正常（status != 1），在同一事务内立即吊销该用户的在线令牌并断开 WS 会话。
+func (c *SysUsersService) Update(pnctx *pncontext.PnContext, dataForm *models.SysUsersEditForm) error {
 	if dataForm.Config == "" {
 		dataForm.Config = "{}"
 	}
 	if dataForm.Roles == nil {
 		dataForm.Roles = pg.StringArray{}
 	}
-	sqlStr := `UPDATE db_sys_users SET
+	var kicked []string
+	err := pnctx.Tx(func(tx *sqlx.Tx) error {
+		ctx, cancel := pnctx.DBContext()
+		defer cancel()
+
+		var curRoles pg.StringArray
+		if err := tx.GetContext(ctx, &curRoles, "SELECT roles FROM db_sys_users WHERE id=$1 FOR UPDATE", dataForm.Id); err != nil {
+			return err
+		}
+		if err := ensureUserRolesValid(ctx, tx, []string(dataForm.Roles)); err != nil {
+			return err
+		}
+		rolesChanged := !sameStringSet([]string(curRoles), []string(dataForm.Roles))
+
+		sqlStr := `UPDATE db_sys_users SET
 name=:name, type=:type, status=:status,
 email=:email, phone=:phone, roles=:roles,
 config=:config, remark=:remark,
 updated_at=CURRENT_TIMESTAMP
 WHERE id=:id`
-	dbParams := util.StructToMap(*dataForm, "db")
-	dbParams["roles"] = pg.Array([]string(dataForm.Roles))
-	_, err = pnctx.DB.NamedExec(sqlStr, dbParams)
-	return c.dupErr(err)
+		dbParams := util.StructToMap(*dataForm, "db")
+		dbParams["roles"] = pg.Array([]string(dataForm.Roles))
+		if _, err := tx.NamedExecContext(ctx, sqlStr, dbParams); err != nil {
+			return c.dupErr(err)
+		}
+		if dataForm.Status != 1 || rolesChanged {
+			var err error
+			kicked, err = utils.DropUserTokensByIDs(ctx, tx, dataForm.Id)
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	utils.NotifyKickUsers(kicked)
+	return nil
 }
 
 // dupErr 邮箱、手机号和别的用户重复时，把数据库的唯一冲突换成说得出原因的提示（-20002，不记日志）；别的错误原样返回
@@ -165,47 +197,87 @@ func (c *SysUsersService) dupErr(err error) error {
 // RoleList 获取启用角色列表（按 parentId 过滤，parentId>0 时过滤，否则返回全部）
 func (c *SysUsersService) RoleList(pnctx *pncontext.PnContext, parentId int64) (list []models.SysRoleSimple, err error) {
 	list = []models.SysRoleSimple{}
+	ctx, cancel := pnctx.DBContext()
+	defer cancel()
 	if parentId > 0 {
-		err = pnctx.DB.Select(&list,
-			"SELECT id, name, code FROM db_sys_role WHERE status=1 AND parent_id=$1 ORDER BY sort ASC, id ASC",
+		err = pnctx.DB.SelectContext(ctx, &list,
+			"SELECT id, name, code FROM db_sys_role WHERE status=1 AND parent_id=$1 ORDER BY sort ASC, id ASC LIMIT 10000",
 			parentId)
 	} else {
-		err = pnctx.DB.Select(&list,
-			"SELECT id, name, code FROM db_sys_role WHERE status=1 ORDER BY sort ASC, id ASC")
+		err = pnctx.DB.SelectContext(ctx, &list,
+			"SELECT id, name, code FROM db_sys_role WHERE status=1 ORDER BY sort ASC, id ASC LIMIT 10000")
 	}
 	return
 }
 
-// ResetPassword 重置登录密码或资金密码
-func (c *SysUsersService) ResetPassword(pnctx *pncontext.PnContext, dataForm *models.SysUsersResetPwdForm) (err error) {
+// ResetPassword 重置登录密码或资金密码：服务端统一经 bcrypt 加盐慢哈希入库，并在同一事务内立即吊销该用户在线会话。
+func (c *SysUsersService) ResetPassword(pnctx *pncontext.PnContext, dataForm *models.SysUsersResetPwdForm) error {
 	sets := []string{"updated_at=CURRENT_TIMESTAMP"}
-	dbParams := map[string]interface{}{"id": dataForm.Id}
+	dbParams := map[string]any{"id": dataForm.Id}
 	if dataForm.Password != "" {
+		hashed, err := utils.HashPassword(dataForm.Password)
+		if err != nil {
+			return pncontext.NewError(utils.Resp_code_paramParsel20002, err.Error())
+		}
 		sets = append(sets, "password=:password")
-		dbParams["password"] = dataForm.Password
+		dbParams["password"] = hashed
 	}
 	if dataForm.PayPassword != "" {
+		hashedPay, err := utils.HashPassword(dataForm.PayPassword)
+		if err != nil {
+			return pncontext.NewError(utils.Resp_code_paramParsel20002, err.Error())
+		}
 		sets = append(sets, "pay_password=:pay_password")
-		dbParams["pay_password"] = dataForm.PayPassword
+		dbParams["pay_password"] = hashedPay
 	}
 	if len(sets) == 1 {
 		return nil // 无需更新
 	}
-	sqlStr := fmt.Sprintf("UPDATE db_sys_users SET %s WHERE id=:id", strings.Join(sets, ", "))
-	_, err = pnctx.DB.NamedExec(sqlStr, dbParams)
-	return err
+
+	var kicked []string
+	err := pnctx.Tx(func(tx *sqlx.Tx) error {
+		ctx, cancel := pnctx.DBContext()
+		defer cancel()
+
+		sqlStr := fmt.Sprintf("UPDATE db_sys_users SET %s WHERE id=:id", strings.Join(sets, ", "))
+		if _, err := tx.NamedExecContext(ctx, sqlStr, dbParams); err != nil {
+			return err
+		}
+		var err error
+		kicked, err = utils.DropUserTokensByIDs(ctx, tx, dataForm.Id)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	utils.NotifyKickUsers(kicked)
+	return nil
 }
 
-// Delete 批量软删除用户（deleted_at 记下删除时间，不物理删除；已经删除的不再改，留着第一次删除的时间）
-func (c *SysUsersService) Delete(pnctx *pncontext.PnContext, ids []int64) (err error) {
+// Delete 批量软删除用户（deleted_at 记下删除时间，不物理删除；已经删除的不再改，留着第一次删除的时间），
+// 并在同一事务内吊销对应用户在线令牌与 WS 会话，使用 ANY($1) 参数化数组。
+func (c *SysUsersService) Delete(pnctx *pncontext.PnContext, ids []int64) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	idStrs := make([]string, len(ids))
-	for i, id := range ids {
-		idStrs[i] = strconv.FormatInt(id, 10)
+	var kicked []string
+	err := pnctx.Tx(func(tx *sqlx.Tx) error {
+		ctx, cancel := pnctx.DBContext()
+		defer cancel()
+
+		if _, err := tx.ExecContext(ctx,
+			"UPDATE db_sys_users SET deleted_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP WHERE deleted_at IS NULL AND id = ANY($1)",
+			pg.Array(ids),
+		); err != nil {
+			return err
+		}
+		var err error
+		kicked, err = utils.DropUserTokensByIDs(ctx, tx, ids...)
+		return err
+	})
+	if err != nil {
+		return err
 	}
-	sqlStr := fmt.Sprintf("UPDATE db_sys_users SET deleted_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP WHERE deleted_at IS NULL AND id IN (%s)", strings.Join(idStrs, ","))
-	_, err = pnctx.DB.Exec(sqlStr)
-	return err
+	utils.NotifyKickUsers(kicked)
+	return nil
 }

@@ -1,14 +1,16 @@
 package validation
 
 import (
+	"errors"
 	"fmt"
+	"reflect"
+	"strings"
+
 	"github.com/asaskevich/govalidator"
 	"github.com/go-playground/locales/zh"
 	ut "github.com/go-playground/universal-translator"
 	"github.com/go-playground/validator/v10"
 	zh_trans "github.com/go-playground/validator/v10/translations/zh"
-	"reflect"
-	"strings"
 )
 
 type ErrorResponse struct {
@@ -17,20 +19,26 @@ type ErrorResponse struct {
 	Value       string
 }
 
+// ValidateStruct 校验结构体字段；复用包级并发安全的校验器实例，且对非结构体/nil 参数安全返回而不 panic。
 func ValidateStruct(s interface{}) []*ErrorResponse {
-	var errors []*ErrorResponse
-	validate := validator.New()
-	err := validate.Struct(s)
+	var errs []*ErrorResponse
+	if s == nil {
+		return errs
+	}
+	err := std.validate.Struct(s)
 	if err != nil {
-		for _, err := range err.(validator.ValidationErrors) {
-			var element ErrorResponse
-			element.FailedField = err.StructNamespace()
-			element.Tag = err.Tag()
-			element.Value = err.Param()
-			errors = append(errors, &element)
+		var validationErrs validator.ValidationErrors
+		if errors.As(err, &validationErrs) {
+			for _, fe := range validationErrs {
+				var element ErrorResponse
+				element.FailedField = fe.StructNamespace()
+				element.Tag = fe.Tag()
+				element.Value = fe.Param()
+				errs = append(errs, &element)
+			}
 		}
 	}
-	return errors
+	return errs
 }
 
 type User struct {
@@ -140,7 +148,7 @@ func ValidateMap02() {
 
 }
 
-//github.com/go-playground/validator/v10
+// github.com/go-playground/validator/v10
 func processErr(data map[string]interface{}, err map[string]interface{}) string {
 	if err == nil { //如果为nil 说明校验通过
 		return ""

@@ -1,26 +1,29 @@
 package utils
 
 import (
-	"github.com/pony5551/PnWind/core/pnlibs"
-	log "github.com/pony5551/PnWind/core/pnlogrus"
-	"github.com/pony5551/PnWind/sysmgr/models"
-
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
-
-	"github.com/go-playground/validator/v10"
-	"github.com/jmoiron/sqlx"
-	"github.com/pkg/errors"
-
+	"maps"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
+	"github.com/pony5551/PnWind/core/pnlibs"
+	log "github.com/pony5551/PnWind/core/pnlogrus"
 	"github.com/pony5551/PnWind/core/validation/govalidator"
+	"github.com/pony5551/PnWind/sysmgr/models"
 
+	"github.com/go-playground/validator/v10"
+	"github.com/jmoiron/sqlx"
+	"github.com/lib/pq"
+	"github.com/pkg/errors"
 	"golang.org/x/exp/constraints"
 )
 
@@ -167,6 +170,9 @@ func IsPositiveNumber(v any, _ any) bool {
 }
 
 func IsSlice(v any) bool {
+	if v == nil {
+		return false
+	}
 	return reflect.TypeOf(v).Kind() == reflect.Slice
 }
 
@@ -227,7 +233,10 @@ func GetInterfaceToString(value any) string {
 }
 
 func GMin[T constraints.Ordered](x, y T) T {
-	return x + y
+	if x < y {
+		return x
+	}
+	return y
 }
 
 // email verify
@@ -254,167 +263,180 @@ func VerifyTelFormat(telNum string) bool {
 }
 
 func IArrToString(arr any, tag string) string {
-	result := ""
-	//fmt.Println("type: ", reflect.TypeOf(arr).Name(), reflect.TypeOf(arr).Kind())
-	if reflect.TypeOf(arr).Kind() != reflect.Slice {
-		return result
+	if arr == nil {
+		return ""
 	}
-
-	LArr := arr.([]any)
-	for _, i := range LArr { //遍历数组中所有元素追加成string
-		s := i.(string)
-		if result == "" {
-			result = s
-		} else {
-			result = result + tag + s
+	LArr, ok := arr.([]any)
+	if !ok {
+		return ""
+	}
+	parts := make([]string, 0, len(LArr))
+	for _, i := range LArr { // 遍历数组中所有字符串元素拼成 string
+		s, ok := i.(string)
+		if !ok {
+			continue
 		}
+		parts = append(parts, s)
 	}
-	return result
+	return strings.Join(parts, tag)
 }
 
 func IArrToSArr(arr []any) []string {
-	result := []string{}
-	for _, i := range arr { //遍历数组中所有元素追加成string
-		s := i.(string)
+	result := make([]string, 0, len(arr))
+	for _, i := range arr { // 遍历数组中所有字符串元素追加成 []string
+		s, ok := i.(string)
+		if !ok {
+			continue
+		}
 		result = append(result, s)
 	}
 	return result
 }
 
 func CheckIsNumberArray(params map[string]any, tag string) bool {
-	if _, ok := params[tag]; !ok {
+	if params == nil {
 		return false
 	}
-	if reflect.TypeOf(params[tag]).Kind() != reflect.Slice {
+	v, ok := params[tag]
+	if !ok || v == nil {
 		return false
 	}
-	ids := params[tag].([]any)
-	if len(ids) < 1 {
+	ids, ok := v.([]any)
+	if !ok || len(ids) < 1 || ids[0] == nil {
 		return false
 	}
 	idKind := reflect.TypeOf(ids[0]).Kind()
-	ret := false
 	switch idKind {
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		ret = true
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		ret = true
-	case reflect.Float32, reflect.Float64:
-		ret = true
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
+		reflect.Float32, reflect.Float64:
+		return true
 	}
-	return ret
+	return false
 }
 
 func CheckIsStringArray(params map[string]any, tag string) bool {
-	if _, ok := params[tag]; !ok {
+	if params == nil {
 		return false
 	}
-	if reflect.TypeOf(params[tag]).Kind() != reflect.Slice {
+	v, ok := params[tag]
+	if !ok || v == nil {
 		return false
 	}
-	ids := params[tag].([]any)
-	if len(ids) < 1 {
+	ids, ok := v.([]any)
+	if !ok || len(ids) < 1 || ids[0] == nil {
 		return false
 	}
-	idKind := reflect.TypeOf(ids[0]).Kind()
-	if idKind == reflect.String {
-		return true
-	}
-	return false
+	return reflect.TypeOf(ids[0]).Kind() == reflect.String
 }
 
 func CheckIsMapArray(params any) bool {
-	if reflect.TypeOf(params).Kind() != reflect.Slice {
+	if params == nil {
 		return false
 	}
-	ids := params.([]any)
-	if len(ids) < 1 {
+	ids, ok := params.([]any)
+	if !ok || len(ids) < 1 || ids[0] == nil {
 		return false
 	}
-	idKind := reflect.TypeOf(ids[0]).Kind()
-	if idKind == reflect.Map {
-		return true
-	}
-	return false
+	return reflect.TypeOf(ids[0]).Kind() == reflect.Map
 }
 
+// GoValidatorMap 使用 govalidator 校验 map；自定义规则已在包 init() 中一次性注册，避免并发写全局表。
 func GoValidatorMap(params map[string]any, validRulesMap map[string]any) (bool, error) {
-	govalidator.CustomTypeTagMap.Set("numeric64", func(i any, o any) bool {
-		//fmt.Println("numeric64===========: ", i, reflect.TypeOf(i))
-		return reflect.TypeOf(i).Kind() == reflect.Float64
-	})
-
-	govalidator.CustomTypeTagMap.Set("IsSlice", func(i any, o any) bool {
-		//fmt.Println("IsSlice===========1: ", reflect.TypeOf(i))
-		if reflect.TypeOf(i).Kind() == reflect.Slice {
-			return true
-		}
-		return false
-	})
-
 	result, err := govalidator.ValidateMap(params, validRulesMap)
 	if err != nil {
-		//fmt.Println("govalidator.error: " + err.Error())
 		return false, err
 	}
-	//fmt.Println("govalidator: ", result)
-	return result, err
+	return result, nil
 }
 
 func IdsSliceToStr(ids any) string {
-	LIds := ids.([]any)
-	var idArr []string
+	LIds, ok := ids.([]any)
+	if !ok || len(LIds) == 0 {
+		return ""
+	}
+	idArr := make([]string, 0, len(LIds))
 	for _, v := range LIds {
-		idArr = append(idArr, strconv.FormatInt(int64(v.(float64)), 10))
+		if f, ok := v.(float64); ok {
+			idArr = append(idArr, strconv.FormatInt(int64(f), 10))
+		}
 	}
 	return strings.Join(idArr, ",")
 }
 
+// IdsSliceToStrV2 将切片拼成逗号分隔的单引号字符串列表。
+// Deprecated: 请改用参数化数组 WHERE col = ANY($1) 配合 pq.Array(ids)，避免手拼 IN 子句。
+// 为防误用引发注入，所有元素均已使用 PostgreSQL pq.QuoteLiteral 转义。
 func IdsSliceToStrV2[T int64 | string](ids []T) string {
-	s := ""
-	for _, v := range ids {
-		s += "'"
-		s += fmt.Sprintf("%v", v)
-		s += "'"
-		s += ","
+	if len(ids) == 0 {
+		return ""
 	}
-	s1 := s[:len(s)-1]
-	return s1
+	parts := make([]string, 0, len(ids))
+	for _, v := range ids {
+		parts = append(parts, pq.QuoteLiteral(fmt.Sprintf("%v", v)))
+	}
+	return strings.Join(parts, ",")
 }
 
 func IdsSliceToStrV3(ids any) []string {
-	LIds := ids.([]any)
-	var idArr []string
+	LIds, ok := ids.([]any)
+	if !ok || len(LIds) == 0 {
+		return []string{}
+	}
+	idArr := make([]string, 0, len(LIds))
 	for _, v := range LIds {
-		idArr = append(idArr, strconv.FormatInt(int64(v.(float64)), 10))
+		if f, ok := v.(float64); ok {
+			idArr = append(idArr, strconv.FormatInt(int64(f), 10))
+		}
 	}
 	return idArr
 }
 
+// CodesSliceToStr 将字符串切片拼成逗号分隔的 PostgreSQL 安全字面量列表。
+// Deprecated: 请改用参数化数组 WHERE code = ANY($1) 配合 pq.Array(codes)。
 func CodesSliceToStr(ids any) string {
-	LIds := ids.([]any)
-	var idArr []string
+	LIds, ok := ids.([]any)
+	if !ok || len(LIds) == 0 {
+		return ""
+	}
+	idArr := make([]string, 0, len(LIds))
 	for _, v := range LIds {
-		idArr = append(idArr, v.(string))
+		if s, ok := v.(string); ok {
+			idArr = append(idArr, pq.QuoteLiteral(s))
+		}
 	}
 	if len(idArr) < 1 {
 		return ""
 	}
-	return "'" + strings.Join(idArr, "','") + "'"
+	return strings.Join(idArr, ",")
 }
 
-// sysConfigLoad 让 LoadSysConfig 一次只跑一个：两次加载交错时，后读到的结果会被先读到的覆盖、删掉
-var sysConfigLoad sync.Mutex
+// sysConfigLoad 仅在更新内存缓存 objs 时加锁（不持锁执行数据库 I/O），配合单调递增序号避免旧快照覆盖新快照。
+var (
+	sysConfigLoad       sync.Mutex
+	sysConfigLoadSeq    atomic.Uint64
+	sysConfigAppliedSeq uint64
+)
+
+const sysConfigQueryTimeout = 15 * time.Second
 
 // LoadSysConfig 把参数表 db_sys_config 读进 objs（系统参数缓存）：键是 "分组.参数名"，值是参数值。
-// 先把整张表读完再动 objs：中途出错时 objs 保持原样；表里已经删掉的参数，也从 objs 里去掉。
+// 先在无锁状态下把整张表读完再加锁刷新 objs：中途出错时 objs 保持原样；避免慢查询拖住所有并发调用方。
 func LoadSysConfig(db *sqlx.DB, objs *pnlibs.PnObjects[string, string]) error {
-	sysConfigLoad.Lock()
-	defer sysConfigLoad.Unlock()
-
+	if db == nil || objs == nil {
+		return errors.New("加载系统参数失败: 参数为空")
+	}
+	seq := sysConfigLoadSeq.Add(1)
 	confs := map[string]string{}
 	if err := GetSysConfig(db, confs); err != nil {
 		return err
+	}
+
+	sysConfigLoad.Lock()
+	defer sysConfigLoad.Unlock()
+	// 已有更新的加载快照落盘，丢弃本次较旧的结果
+	if seq < sysConfigAppliedSeq {
+		return nil
 	}
 	for k, v := range confs {
 		objs.Store(k, v)
@@ -430,20 +452,28 @@ func LoadSysConfig(db *sqlx.DB, objs *pnlibs.PnObjects[string, string]) error {
 	for _, k := range gone {
 		objs.Delete(k)
 	}
+	sysConfigAppliedSeq = seq
 	return nil
 }
 
 // GetSysConfig 把参数表 db_sys_config 读进 confmaps：键是 "分组.参数名"，值是参数值。
+// 使用带超时的 QueryxContext 并加 LIMIT 10000 保护，避免慢查询或异常大表拖垮内存。
 func GetSysConfig(db *sqlx.DB, confmaps map[string]string) error {
-	strSQL := "select * from db_sys_config order By sort,config_id asc"
-	dbRows, err := db.Queryx(strSQL)
+	if db == nil {
+		return errors.New("数据库连接未初始化")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), sysConfigQueryTimeout)
+	defer cancel()
+
+	strSQL := "select * from db_sys_config order by sort, config_id asc limit 10000"
+	dbRows, err := db.QueryxContext(ctx, strSQL)
 	if err != nil {
 		return err
 	}
 	defer dbRows.Close()
 	for dbRows.Next() {
 		v := models.SysConfig{}
-		err = dbRows.StructScan(&v) //dbRows.MapScan(mn),直接扫描到map值不受控制
+		err = dbRows.StructScan(&v) // dbRows.MapScan(mn),直接扫描到map值不受控制
 		if err != nil {
 			log.Errorln(err)
 			return err
@@ -452,6 +482,24 @@ func GetSysConfig(db *sqlx.DB, confmaps map[string]string) error {
 		confmaps[sKey] = v.Value.String
 	}
 	return dbRows.Err() // 读到一半断开时 Next 只是返回 false，错误在这里；不查的话半张表会被当成整张表
+}
+
+// NamedCount 执行命名参数的 COUNT(*) 查询并返回总行数，内部完成绑定、扫描与连接释放，
+// 替代重复手写 NamedQuery + SliceScan + 裸类型断言的脆弱写法。
+func NamedCount(ctx context.Context, db *sqlx.DB, query string, params any) (int64, error) {
+	if db == nil {
+		return 0, errors.New("数据库连接未初始化")
+	}
+	boundSQL, args, err := sqlx.Named(query, params)
+	if err != nil {
+		return 0, err
+	}
+	boundSQL = db.Rebind(boundSQL)
+	var total int64
+	if err := db.GetContext(ctx, &total, boundSQL, args...); err != nil {
+		return 0, err
+	}
+	return total, nil
 }
 
 // JsonbParam 把一段 JSON 变成可以传给 jsonb 列的 SQL 参数：空的发 NULL，其余转成 string。
@@ -465,53 +513,115 @@ func JsonbParam(raw []byte) any {
 	return string(raw)
 }
 
-func DbInsert(db *sqlx.DB, tableName string, params map[string]any) (sql.Result, error) {
-	keyStr := ""
-	valueStr := ""
-	split := ""
-	for k, _ := range params {
-		keyStr += split + k
-		valueStr += split + ":" + k
-		split = ","
+// buildSafeInsertSQL 校验表名与全部列名标识符，构造确定列顺序的参数化 INSERT 语句。
+func buildSafeInsertSQL(tableName string, idField string, params map[string]any) (string, error) {
+	if len(params) == 0 {
+		return "", errors.New("插入参数不能为空")
 	}
-	strSQL := fmt.Sprintf("insert into %s(%s) values(%s)", tableName, keyStr, valueStr)
-	return db.NamedExec(strSQL, params)
+	quotedTable, err := QuoteIdent(tableName)
+	if err != nil {
+		return "", err
+	}
+	keys := slices.Sorted(maps.Keys(params))
+	cols := make([]string, 0, len(keys))
+	vals := make([]string, 0, len(keys))
+	for _, k := range keys {
+		qk, err := QuoteIdent(k)
+		if err != nil {
+			return "", err
+		}
+		cols = append(cols, qk)
+		vals = append(vals, ":"+k)
+	}
+	sqlStr := fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s)", quotedTable, strings.Join(cols, ", "), strings.Join(vals, ", "))
+	if idField != "" {
+		qID, err := QuoteIdent(idField)
+		if err != nil {
+			return "", err
+		}
+		sqlStr += " RETURNING " + qID
+	}
+	return sqlStr, nil
 }
 
-func DbInsertReturnID(db *sqlx.DB, tableName string, idField string, params map[string]any) (*sqlx.Rows, error) {
-	keyStr := ""
-	valueStr := ""
-	split := ""
-	for k, _ := range params {
-		keyStr += split + k
-		valueStr += split + ":" + k
-		split = ","
+// DbInsert 安全执行通用 INSERT：所有表名与列名均经过 QuoteIdent 校验，拒绝非法标识符与空参数。
+func DbInsert(db *sqlx.DB, tableName string, params map[string]any) (sql.Result, error) {
+	if db == nil {
+		return nil, errors.New("数据库连接未初始化")
 	}
-	strSQL := fmt.Sprintf("insert into %s(%s) values(%s) RETURNING %s", tableName, keyStr, valueStr, idField)
+	strSQL, err := buildSafeInsertSQL(tableName, "", params)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), sysConfigQueryTimeout)
+	defer cancel()
+	return db.NamedExecContext(ctx, strSQL, params)
+}
+
+// DbInsertReturnID 插入记录并返回原始结果集；调用方必须 defer rows.Close() 并检查 rows.Err()。
+// 注意：返回的 *sqlx.Rows 需由调用方在函数返回后继续迭代，因此此处不提前取消上下文，避免结果集被异步关闭。
+func DbInsertReturnID(db *sqlx.DB, tableName string, idField string, params map[string]any) (*sqlx.Rows, error) {
+	if db == nil {
+		return nil, errors.New("数据库连接未初始化")
+	}
+	if idField == "" {
+		return nil, errors.New("返回主键列名不能为空")
+	}
+	strSQL, err := buildSafeInsertSQL(tableName, idField, params)
+	if err != nil {
+		return nil, err
+	}
 	return db.NamedQuery(strSQL, params)
 }
 
+// DbUpdate 安全执行通用等值条件 UPDATE：
+//   - 表名、data 键与 condition 键均为纯列名，强制经 QuoteIdent 校验，拒绝空 data 或空 condition（防全表误更新）；
+//   - 所有值走 $1..$n 位置参数，杜绝 SQL 注入。
 func DbUpdate(db *sqlx.DB, tableName string, data map[string]any, condition map[string]any) (sql.Result, error) {
-	keyStr := ""
-	split := ""
+	if db == nil {
+		return nil, errors.New("数据库连接未初始化")
+	}
+	if len(data) == 0 {
+		return nil, errors.New("更新字段不能为空")
+	}
+	if len(condition) == 0 {
+		return nil, errors.New("更新条件不能为空，禁止无条件全表更新")
+	}
+	quotedTable, err := QuoteIdent(tableName)
+	if err != nil {
+		return nil, err
+	}
 	binding := make([]any, 0, len(data)+len(condition))
 	p := 1
-	for k, v := range data {
-		keyStr += fmt.Sprintf("%s%s=$%d", split, k, p)
-		binding = append(binding, v)
-		split = ","
+
+	dataKeys := slices.Sorted(maps.Keys(data))
+	setParts := make([]string, 0, len(dataKeys))
+	for _, k := range dataKeys {
+		qk, err := QuoteIdent(k)
+		if err != nil {
+			return nil, err
+		}
+		setParts = append(setParts, fmt.Sprintf("%s=$%d", qk, p))
+		binding = append(binding, data[k])
 		p++
 	}
-	conditionStr := ""
-	split = ""
-	for k, v := range condition {
-		conditionStr += fmt.Sprintf("%s%s$%d", split, k, p)
-		split = " and "
-		binding = append(binding, v)
+
+	condKeys := slices.Sorted(maps.Keys(condition))
+	condParts := make([]string, 0, len(condKeys))
+	for _, k := range condKeys {
+		qk, err := QuoteIdent(k)
+		if err != nil {
+			return nil, err
+		}
+		condParts = append(condParts, fmt.Sprintf("%s=$%d", qk, p))
+		binding = append(binding, condition[k])
 		p++
 	}
-	strSQL := fmt.Sprintf("update %s SET %s WHERE %s", tableName, keyStr, conditionStr)
-	return db.Exec(strSQL, binding...)
+
+	strSQL := fmt.Sprintf("UPDATE %s SET %s WHERE %s", quotedTable, strings.Join(setParts, ", "), strings.Join(condParts, " AND "))
+	ctx, cancel := context.WithTimeout(context.Background(), sysConfigQueryTimeout)
+	defer cancel()
+	return db.ExecContext(ctx, strSQL, binding...)
 }
 
 var ValidatorInstance = validator.New()
@@ -535,4 +645,16 @@ func ValidatorConvertErr(err error, msgMapping map[string]string) error {
 
 func init() {
 	govalidator.SetNilPtrAllowedByRequired(true)
+	govalidator.CustomTypeTagMap.Set("numeric64", func(i any, _ any) bool {
+		if i == nil {
+			return false
+		}
+		return reflect.TypeOf(i).Kind() == reflect.Float64
+	})
+	govalidator.CustomTypeTagMap.Set("IsSlice", func(i any, _ any) bool {
+		if i == nil {
+			return false
+		}
+		return reflect.TypeOf(i).Kind() == reflect.Slice
+	})
 }

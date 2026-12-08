@@ -1,8 +1,10 @@
 package sysmgr
 
 import (
+	"github.com/pony5551/PnWind/core"
 	"github.com/pony5551/PnWind/core/controller"
 	"github.com/pony5551/PnWind/core/pncontext"
+	"github.com/pony5551/PnWind/syscore/utils"
 	"github.com/pony5551/PnWind/sysmgr/models"
 )
 
@@ -20,16 +22,19 @@ func (c *SysLogOptCont) Page_list(pnctx *pncontext.PnContext) error {
 	}
 	dataRoot := new(SysLogOptListRoot)
 	dataRoot.Data.List = []SysLogOptListItem{}
-	dataRoot.Data.PageSize = sParams.PageSize
-	dataRoot.Data.CurrentPage = sParams.CurrentPage
-	c.SVC.ReadList(pnctx, dataRoot, sParams)
+	if err := c.SVC.ReadList(pnctx, dataRoot, sParams); err != nil {
+		return err
+	}
 	return pnctx.RespOK(dataRoot.Data, "")
 }
 
-// Page_del 批量删除操作日志（仅限 superadmin）
+// Page_del 批量删除操作日志（仅限 superadmin，且受 OpenDataDelete 物理删除开关约束）
 func (c *SysLogOptCont) Page_del(pnctx *pncontext.PnContext) error {
+	if !core.GConfig.OpenDataDelete {
+		return utils.RespDeleteDisabled(pnctx)
+	}
 	if pnctx.TokenList == nil || pnctx.TokenList.GetUserId() != "superadmin" {
-		return pnctx.RespErr(403, "无权操作，仅限超级管理员")
+		return pnctx.RespErr(utils.Resp_code_authFail30002, "无权操作，仅限超级管理员")
 	}
 	var dataForm models.DataIdsForm
 	if err := pnctx.Bind(&dataForm); err != nil {
@@ -41,10 +46,13 @@ func (c *SysLogOptCont) Page_del(pnctx *pncontext.PnContext) error {
 	return pnctx.RespOK(nil, "删除操作日志成功.")
 }
 
-// Page_clear 清空操作日志（仅限 superadmin）
+// Page_clear 清空操作日志（仅限 superadmin，且受 OpenDataDelete 物理删除开关约束）
 func (c *SysLogOptCont) Page_clear(pnctx *pncontext.PnContext) error {
+	if !core.GConfig.OpenDataDelete {
+		return utils.RespDeleteDisabled(pnctx)
+	}
 	if pnctx.TokenList == nil || pnctx.TokenList.GetUserId() != "superadmin" {
-		return pnctx.RespErr(403, "无权操作，仅限超级管理员")
+		return pnctx.RespErr(utils.Resp_code_authFail30002, "无权操作，仅限超级管理员")
 	}
 	if err := c.SVC.Clear(pnctx); err != nil {
 		return err

@@ -1,6 +1,11 @@
 package core
 
 import (
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
 	"github.com/pony5551/PnWind/core/database"
 	"github.com/pony5551/PnWind/core/pnlibs"
 	log "github.com/pony5551/PnWind/core/pnlogrus"
@@ -12,6 +17,19 @@ import (
 	"github.com/gofiber/template/html/v2"
 )
 
+// Fiber HTTP 连接层的安全默认值：
+//   - BodyLimit 限制单次请求的整包内存缓冲上限，避免未鉴权大请求导致 OOM
+//   - ReadTimeout / WriteTimeout / IdleTimeout 防止 Slowloris 慢连接占用资源，
+//     同时确保 fasthttp 在无超时 app.Shutdown() 期间能让 Keep-Alive 空闲连接自然收敛退出
+//   - Immutable 避免 fasthttp 零拷贝缓冲区在跨协程或长生命周期结构中被后续请求覆写
+const (
+	defaultBodyLimit    = 10 * 1024 * 1024 // 10MB，覆盖常规中后台 JSON、表单与中小附件请求
+	defaultReadTimeout  = 30 * time.Second
+	defaultWriteTimeout = 60 * time.Second
+	defaultIdleTimeout  = 60 * time.Second
+	defaultConcurrency  = 64 * 1024
+)
+
 // NewSysConfig 创建一份带默认值的配置。全局的 GConfig 就是这样建出来的；测试时可以自己建一份，不碰全局。
 func NewSysConfig() *SysConfig {
 	conf := SysConfig{
@@ -21,13 +39,19 @@ func NewSysConfig() *SysConfig {
 		ServerAddr:     ":3000",
 		SysApiEnabled:  true,
 		OpenDataDelete: false,
-		Debug:          true,
+		Debug:          false,
 		Fiber: fiber.Config{
 			// Fiber v3：Prefork / Network 已从 Config 移到 ListenConfig
 			// （EnablePrefork / ListenerNetwork），此处不再设置。
 			CaseSensitive: false,
 			StrictRouting: false,
-			ServerHeader:  "PnWind",
+			Immutable:     true, // 防 fasthttp 零拷贝复用导致跨请求串数据；极致性能场景可显式关闭
+			BodyLimit:     defaultBodyLimit,
+			ReadTimeout:   defaultReadTimeout,
+			WriteTimeout:  defaultWriteTimeout,
+			IdleTimeout:   defaultIdleTimeout,
+			Concurrency:   defaultConcurrency,
+			ServerHeader:  "",
 			AppName:       "PnWind v1.0.0",
 		},
 		IdGen:          nil,
@@ -101,16 +125,23 @@ func Boot(c *SysConfig, exitFn func() error) error {
 		}
 		c.Fiber.Views = engine
 	}
-	// post 数据限制
-	c.Fiber.BodyLimit = 500 * 1024 * 1024
+	// 请求体上限：调用方未显式设置时补默认值，不再硬编码覆盖调用方已设定的值
+	if c.Fiber.BodyLimit <= 0 {
+		c.Fiber.BodyLimit = defaultBodyLimit
+	}
+	// 校验并应用可选的 L7 HTTP 反向代理信任链（配置了 TrustProxyHeader 时必须有合法 TrustedProxies）
+	if err = c.applyTrustProxyConfig(); err != nil {
+		log.Errorln("Boot Error:", err)
+		return err
+	}
 	app := fiber.New(c.Fiber)
 
 	// 开启服务器
 	// 健康检查：注册在基础中间件的前面，不经过鉴权，不记访问日志
 	app.Get("/livez", livez)
 	app.Get("/readyz", readyz)
-	// 基础中间件：panic 兜底 → 请求编号 → 访问日志 → panic 兜底，顺序不能换（见 middleware.go）
-	app.Use(recoverPanic, requestID, accessLog, recoverPanic)
+	// 基础中间件：panic 兜底 → 安全响应头 → 请求编号 → 访问日志 → panic 兜底，顺序不能换（见 middleware.go）
+	app.Use(recoverPanic, securityHeaders, requestID, accessLog, recoverPanic)
 	if c.PreSetup != nil {
 		c.PreSetup(app)
 	}
@@ -148,16 +179,28 @@ func Boot(c *SysConfig, exitFn func() error) error {
 		log.Errorln("Boot Error:", err)
 		return err
 	}
+	listenErr := make(chan error, 1)
 	go func() {
 		defer ln.Close()
-		// 启动 Fiber 服务
-		if err := app.Listener(ln); err != nil {
-			log.Errorln("app.Listen Error:", err)
+		// 启动 Fiber 服务；无论在就绪前还是运行期间出现错误都立即记日志，防止 Ready 后运行期异常被静默吞掉
+		lerr := app.Listener(ln)
+		if lerr != nil {
+			log.Errorln("app.Listen Error:", lerr)
 		}
+		listenErr <- lerr
 	}()
 	// 等服务开始接收连接，再去等退出信号：在这之前 Shutdown 关不掉监听（见 readyListener），
-	// 退出会变成一边断开数据库、一边还在接收请求
-	<-ln.Ready()
+	// 退出会变成一边断开数据库、一边还在接收请求；若 Listener 在 Accept 前就失败，及时返回避免永久死锁
+	select {
+	case <-ln.Ready():
+	case err = <-listenErr:
+		_ = pprof.stop()
+		if err == nil {
+			err = fmt.Errorf("HTTP 服务在开始接收连接前意外退出")
+			log.Errorln("app.Listen Error:", err)
+		}
+		return err
+	}
 	// 服务开始接收连接了，开始按时间表调度定时任务（见 pntask）
 	c.Tasks.StartTask()
 
@@ -173,12 +216,12 @@ func Boot(c *SysConfig, exitFn func() error) error {
 		func() error {
 			// 先停 HTTP：不再接收新连接，一直等进行中的请求全部完成（无超时）
 			err := app.Shutdown()
-			// 再释放对象池和数据库
-			GConfig.PagePool.Range(func(key string, pool *pnlibs.PnObjects[string, any]) bool {
+			// 再释放本次配置实例 c 的对象池和数据库（不硬编码全局 GConfig，避免测试或多实例串清）
+			c.PagePool.Range(func(_ string, pool *pnlibs.PnObjects[string, any]) bool {
 				pool.Clear(nil)
 				return true
 			})
-			GConfig.DbPool.Clear(func(value *database.DBConn) error {
+			c.DbPool.Clear(func(value *database.DBConn) error {
 				if value != nil {
 					log.Printf("断开数据库: [%s],[%s],[%s]", value.DBConf.DBTag, value.DBConf.DBDriver, value.DBConf.DBName)
 					return value.DBClose()
@@ -192,5 +235,33 @@ func Boot(c *SysConfig, exitFn func() error) error {
 	)
 
 	log.Warnln("系统退出.")
+	_ = log.Close()
+	return nil
+}
+
+// applyTrustProxyConfig 校验并装配 L7 HTTP 反向代理信任链到 Fiber 配置中。
+// 开启 TrustProxyHeader 时强制要求配置合法的 TrustedProxies 网段/IP 且禁止与 ProxyProtocol 并用，
+// 防止因遗漏 TrustProxy 白名单导致客户端伪造 X-Forwarded-For / X-Real-IP 绕过限流与审计。
+func (c *SysConfig) applyTrustProxyConfig() error {
+	header := strings.TrimSpace(c.TrustProxyHeader)
+	if header == "" {
+		return nil
+	}
+	if c.ProxyProtocol {
+		return errors.New("ProxyProtocol 与 TrustProxyHeader 不能同时开启，请按部署架构二选一")
+	}
+	if len(c.TrustedProxies) == 0 {
+		return errors.New("配置了 TrustProxyHeader，但没有配置 TrustedProxies（可信代理的 IP 或网段）")
+	}
+	if _, err := parseTrustedPrefixes("TrustedProxies", c.TrustedProxies); err != nil {
+		return err
+	}
+	c.Fiber.TrustProxy = true
+	c.Fiber.ProxyHeader = header
+	c.Fiber.EnableIPValidation = true
+	c.Fiber.TrustProxyConfig = fiber.TrustProxyConfig{
+		Proxies: append([]string(nil), c.TrustedProxies...),
+	}
+	log.Printf("L7 反向代理信任链已开启，代理头: %s，可信代理: %v", header, c.TrustedProxies)
 	return nil
 }

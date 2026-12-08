@@ -62,6 +62,59 @@ func TestPostgresDSNSkipsEmpty(t *testing.T) {
 	}
 }
 
+// 配置了 StatementTimeoutMs 时写入 statement_timeout 运行时参数，能被 lib/pq 正确解析。
+func TestPostgresDSNStatementTimeout(t *testing.T) {
+	clearPGEnv(t)
+	c := DBConfig{DBHost: "127.0.0.1", DBPort: "5432", DBUser: "u", DBName: "db", StatementTimeoutMs: 30000}
+	cfg, err := pq.NewConfig(c.postgresDSN())
+	if err != nil {
+		t.Fatalf("连接串解析失败: %v", err)
+	}
+	if got := cfg.Runtime["statement_timeout"]; got != "30000" {
+		t.Errorf("statement_timeout = %q，期望 30000", got)
+	}
+}
+
+// 验证 PostgreSQL SSLMode/SSLRootCert、ClickHouse DBTLS 以及环回主机判定逻辑。
+func TestDatabaseTLSAndLoopback(t *testing.T) {
+	clearPGEnv(t)
+	pgTLS := DBConfig{
+		DBHost:        "10.0.0.8",
+		DBPort:        "5432",
+		DBUser:        "u",
+		DBName:        "db",
+		DBSSLMode:     "verify-full",
+		DBSSLRootCert: "/etc/ssl/certs/pg-ca.crt",
+	}
+	dsn := pgTLS.postgresDSN()
+	if !strings.Contains(dsn, "sslmode='verify-full'") || !strings.Contains(dsn, "sslrootcert='/etc/ssl/certs/pg-ca.crt'") {
+		t.Fatalf("PostgreSQL TLS 连接串缺少 sslmode 或 sslrootcert: %s", dsn)
+	}
+	// 非法 DBSSLMode 必须在连接前被拒绝
+	bad := DBConn{DBConf: DBConfig{DBTag: "db1", DBDriver: "postgres", DBSSLMode: "allow-anything"}}
+	if _, err := bad.DBOpen(); err == nil || !strings.Contains(err.Error(), "DBSSLMode") {
+		t.Fatalf("非法 DBSSLMode 应当报错，实际: %v", err)
+	}
+
+	// ClickHouse 开启 DBTLS 附带 secure=true
+	chTLS := DBConfig{DBHost: "10.0.0.9", DBPort: "9440", DBUser: "default", DBName: "analytics", DBTLS: true}
+	if got := chTLS.clickhouseDSN(); !strings.Contains(got, "secure=true") {
+		t.Fatalf("ClickHouse 开启 DBTLS 后应包含 secure=true，实际: %s", got)
+	}
+
+	// 环回主机识别
+	for _, h := range []string{"localhost", "LOCALHOST", "127.0.0.1", "::1"} {
+		if !IsLoopbackHost(h) {
+			t.Errorf("IsLoopbackHost(%q) 应为 true", h)
+		}
+	}
+	for _, h := range []string{"10.0.0.8", "192.168.1.10", "db.prod.internal", ""} {
+		if IsLoopbackHost(h) {
+			t.Errorf("IsLoopbackHost(%q) 应为 false", h)
+		}
+	}
+}
+
 // ClickHouse 的连接串交给它的驱动解析，每一项都要原样读得回来。
 func TestClickhouseDSNRoundTrip(t *testing.T) {
 	for _, pass := range passwords {

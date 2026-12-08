@@ -4,7 +4,8 @@
   "ProxyProtocol": false,
   "ProxyTrusted": [],
   "SysApiEnabled": true,
-  "OpenDataDelete": true,
+  "OpenDataDelete": false,
+  "Debug": false,
   "LoadRuters": [
     { "name": "web", "prefix": "/web" },
     { "name": "api", "prefix": "/api" }

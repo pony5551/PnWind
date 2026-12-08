@@ -22,7 +22,7 @@ type SysRole struct {
 // SysRoleForm 角色新增/修改表单。修改时 id 必填，由控制器检查；创建时间由表上的默认值填
 type SysRoleForm struct {
 	Id       int64  `db:"id"        json:"id"`
-	ParentId int64  `db:"parent_id" json:"parent_id"`
+	ParentId int64  `db:"parent_id" json:"parent_id" validate:"gte=0"    label:"上级角色"`
 	Code     string `db:"code"      json:"code"      validate:"required" label:"角色编码" trim:"true"`
 	Name     string `db:"name"      json:"name"      validate:"required" label:"角色名称" trim:"true"`
 	Sort     int    `db:"sort"      json:"sort"      validate:"gte=0"    label:"排序"`

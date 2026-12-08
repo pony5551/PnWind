@@ -21,9 +21,25 @@ type ActFunc = func(pnctx *pncontext.PnContext) error
 //
 // 控制器只在注册时扫描一次；请求到来时查表、直接调用方法，不经过反射。
 type Page struct {
-	Public bool               // 不用登录就能访问，例如登录页（见 RegisterPublicController）
-	main   ActFunc            // 控制器的 PageMain，没写就是 nil
-	acts   map[string]ActFunc // act → Page_<act> 方法
+	Public  bool               // 不用登录就能访问，例如登录页（见 RegisterPublicController）
+	GetActs map[string]bool    // 显式允许使用 HTTP GET 调用的只读 act 集合（小写），其余 act 仅接受 POST
+	main    ActFunc            // 控制器的 PageMain，没写就是 nil
+	acts    map[string]ActFunc // act → Page_<act> 方法
+}
+
+// AllowGet 显式声明允许 HTTP GET 请求的只读 act（例如 getmainmenu、getsysconfig）。
+// 其余所有 act 仅响应 POST，彻底阻止浏览器/爬虫通过 GET 触发写操作。
+func (p *Page) AllowGet(acts ...string) *Page {
+	if p.GetActs == nil {
+		p.GetActs = make(map[string]bool, len(acts))
+	}
+	for _, a := range acts {
+		a = strings.ToLower(strings.TrimSpace(a))
+		if a != "" {
+			p.GetActs[a] = true
+		}
+	}
+	return p
 }
 
 // NewPage 扫描控制器 ctrl 上的方法：PageMain 是入口；Page_list 这样的是 act "list"（去掉 Page_ 再转成小写）。

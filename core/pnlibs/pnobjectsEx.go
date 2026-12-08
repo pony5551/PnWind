@@ -24,7 +24,8 @@ func (sm *PnObjectsEx[K, V]) Load(key K) (V, bool) {
 		var zero V
 		return zero, false
 	}
-	return value.(V), true
+	v, _ := value.(V)
+	return v, true
 }
 
 func (sm *PnObjectsEx[K, V]) Delete(key K) {
@@ -33,14 +34,20 @@ func (sm *PnObjectsEx[K, V]) Delete(key K) {
 
 func (sm *PnObjectsEx[K, V]) Range(f func(key K, value V) bool) {
 	sm.m.Range(func(key, value any) bool {
-		return f(key.(K), value.(V))
+		k, ok := key.(K)
+		if !ok {
+			return true
+		}
+		v, _ := value.(V)
+		return f(k, v)
 	})
 }
 
 func (sm *PnObjectsEx[K, V]) Clear(fn func(value V) error) {
 	sm.m.Range(func(key, value any) bool {
 		if fn != nil {
-			err := fn(value.(V))
+			v, _ := value.(V)
+			err := fn(v)
 			if err != nil {
 				log.Errorln("SafeMap.Clear:", err)
 			}

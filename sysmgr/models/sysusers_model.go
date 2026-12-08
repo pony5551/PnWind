@@ -37,8 +37,8 @@ type SysUsersSearchParams struct {
 	Phone       string `json:"phone"       default:""`
 	Type        int16  `json:"type"        default:"0"`
 	Status      *int16 `json:"status"` // nil = 不过滤
-	CurrentPage uint64 `json:"currentPage" default:"1"`
-	PageSize    uint64 `json:"pageSize"    default:"20"`
+	CurrentPage int64  `json:"currentPage" default:"1"  validate:"gte=0,lte=100000" label:"当前页码"`
+	PageSize    int64  `json:"pageSize"    default:"20" validate:"gte=0,lte=1000"   label:"每页条数"`
 }
 
 // SysUsersAddForm 用户新增表单。user_id 不在表单里，由库里的序列给

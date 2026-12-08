@@ -38,7 +38,7 @@ type MenusForm struct {
 	Id                int64           `db:"id" json:"id"` // 修改时必填，由控制器检查
 	MenuType          int             `db:"menu_type" json:"menuType"        validate:"oneof=0 1 2 3" label:"菜单类型"`
 	HigherMenuOptions []any           `db:"higher_menu_options" json:"higherMenuOptions"`
-	ParentId          int             `db:"parent_id" json:"parentId"`
+	ParentId          int             `db:"parent_id" json:"parentId"        validate:"gte=0" label:"上级菜单"`
 	Title             string          `db:"title" json:"title"           validate:"required" label:"菜单名称" trim:"true"`
 	Name              string          `db:"name" json:"name"            validate:"required_unless=MenuType 3" label:"路由名称" trim:"true"`
 	Path              string          `db:"path" json:"path"            validate:"required_unless=MenuType 3" label:"路由路径" trim:"true"`
@@ -51,7 +51,7 @@ type MenusForm struct {
 	LeaveTransition   string          `db:"leave_transition" json:"leaveTransition" validate:"omitempty"`
 	ActivePath        string          `db:"active_path" json:"activePath"      validate:"omitempty"`
 	Auths             json.RawMessage `db:"auths" json:"auths"           validate:"omitempty"`
-	FrameSrc          string          `db:"frame_src" json:"frameSrc"        validate:"omitempty,url" label:"链接地址"`
+	FrameSrc          string          `db:"frame_src" json:"frameSrc"        validate:"omitempty,http_url,max=1000" label:"链接地址"`
 	FrameLoading      bool            `db:"frame_loading" json:"frameLoading"`
 	KeepAlive         bool            `db:"keep_alive" json:"keepAlive"`
 	HiddenTag         bool            `db:"hidden_tag" json:"hiddenTag"`
@@ -64,9 +64,9 @@ type MenusForm struct {
 }
 
 type SysMenusSearchParams struct {
-	Current   uint64 `json:"current" default:"1"`
-	PageSize  uint64 `json:"pageSize" default:"100"`
-	Cateid    uint64 `json:"cateid" default:"0"`
+	Current   int64  `json:"current"  default:"1"   validate:"gte=0,lte=100000" label:"当前页码"`
+	PageSize  int64  `json:"pageSize" default:"100" validate:"gte=0,lte=1000"   label:"每页条数"`
+	Cateid    uint64 `json:"cateid"   default:"0"`
 	MenuClass string `json:"menuclass" default:"0"`
 	SKey      string `json:"skey"`
 }

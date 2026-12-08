@@ -46,7 +46,9 @@ func (c *UserAuthService) InsertTokenList(pnctx *pncontext.PnContext, params map
 			":ip," +
 			":created_at" +
 			") ON CONFLICT (user_type, user_id) " + onConflict + " RETURNING id"
-	rows, err := pnctx.DB.NamedQuery(sqlStr, params)
+	ctx, cancel := pnctx.DBContext()
+	defer cancel()
+	rows, err := pnctx.DB.NamedQueryContext(ctx, sqlStr, params)
 	if err != nil {
 		//原样记下来:库里没有那个唯一约束时报的错里也带着 unique,下面会把它换成"请勿重复提交",不记的话查不出原因
 		log.Println(err)
@@ -64,5 +66,8 @@ func (c *UserAuthService) InsertTokenList(pnctx *pncontext.PnContext, params map
 			return 0, err
 		}
 	}
-	return nLastInsertId, err
+	if err = rows.Err(); err != nil {
+		return 0, err
+	}
+	return nLastInsertId, nil
 }

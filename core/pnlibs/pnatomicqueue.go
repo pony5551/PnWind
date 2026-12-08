@@ -8,8 +8,10 @@ import (
 )
 
 // pnAtomicNode 无锁队列节点
+// data 使用 atomic.Pointer[T] 存储：仅在 head CAS 成功后由唯一赢家原子 Swap(nil) 取出并置空，
+// 彻底避免多消费者并发 Pop 时同时读写 next.data 造成的 Data Race，并辅助 GC 及时回收。
 type pnAtomicNode[T any] struct {
-	data T
+	data atomic.Pointer[T]
 	next atomic.Pointer[pnAtomicNode[T]]
 }
 
@@ -78,7 +80,9 @@ func (q *PnAtomicQueue[T]) Push(val T) bool {
 		return false
 	}
 
-	node := &pnAtomicNode[T]{data: val}
+	v := val
+	node := &pnAtomicNode[T]{}
+	node.data.Store(&v)
 	for {
 		tail := q.tail.Load()
 		next := tail.next.Load()
@@ -119,26 +123,35 @@ func (q *PnAtomicQueue[T]) Pop() (T, bool) {
 			}
 			q.tail.CompareAndSwap(tail, next)
 		} else {
-			val := next.data
 			if q.head.CompareAndSwap(head, next) {
-				// next 成为新哨兵，清空 data 辅助 GC
-				var zero T
-				next.data = zero
+				// 仅 CAS 赢家原子取出并清空 data，其他并发读协程永不触碰 next.data，消除竞态并辅助 GC
+				ptr := next.data.Swap(nil)
 				q.size.Add(-1)
-				return val, true
+				if ptr == nil {
+					var zero T
+					return zero, true
+				}
+				return *ptr, true
 			}
 		}
 	}
 }
 
 // PopWait 阻塞式取出队头元素
-//   - 有数据时立即返回
+//   - 有数据时立即返回；若队列中仍有剩余元素，则接力补发信号唤醒其他等待中的消费者
 //   - 队列为空时挂起，直到有新数据或队列关闭
 //   - 队列关闭且清空后返回零值和 false
 func (q *PnAtomicQueue[T]) PopWait() (T, bool) {
 	for {
 		// 优先尝试直接 Pop（避免不必要的 channel 操作）
 		if val, ok := q.Pop(); ok {
+			// 多消费者场景下，sema 容量为 1，取出一个后若还有数据则接力唤醒下一个消费者，避免唤醒丢失
+			if q.size.Load() > 0 {
+				select {
+				case q.sema <- struct{}{}:
+				default:
+				}
+			}
 			return val, true
 		}
 		// 队列为空，等待信号

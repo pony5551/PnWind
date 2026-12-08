@@ -8,16 +8,68 @@
 package pnpartmgr
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
 	log "github.com/pony5551/PnWind/core/pnlogrus"
 
 	"github.com/jmoiron/sqlx"
+	"github.com/lib/pq"
 )
+
+const (
+	partQueryTimeout    = 30 * time.Second
+	partDDLTimeout      = 15 * time.Second
+	maxPartIdentLen     = 63 // PostgreSQL 标识符最大字节数，避免截断冲突
+	partSuffixLen       = 7  // "_YYYYMM" 后缀长度
+	maxPartRecurseLevel = 10 // GetPartitions 递归查询最大深度上限
+)
+
+// partIdentPattern 校验分区表名与 schema 名每段均为合法下划线标识符，防止 DDL 注入。
+var partIdentPattern = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]{0,62}$`)
+
+// parseAndQuoteTable 校验 "table" 或 "schema.table" 格式的表名，按 PostgreSQL 未加引号规则转小写，
+// 校验追加 "_YYYYMM" 后不超过 63 字节，并返回安全引用的基础表标识符、分区标识符及原始分区名。
+func parseAndQuoteTable(tableName string, monthSuffix string) (quotedBase, quotedPart, rawPart string, err error) {
+	parts := strings.Split(tableName, ".")
+	if len(parts) < 1 || len(parts) > 2 {
+		return "", "", "", fmt.Errorf("非法的分区表名 %q：仅支持 table 或 schema.table", tableName)
+	}
+	var schema, table string
+	if len(parts) == 2 {
+		schema, table = parts[0], parts[1]
+		if !partIdentPattern.MatchString(schema) {
+			return "", "", "", fmt.Errorf("非法的 schema 名 %q", schema)
+		}
+	} else {
+		table = parts[0]
+	}
+	if !partIdentPattern.MatchString(table) {
+		return "", "", "", fmt.Errorf("非法的表名 %q", table)
+	}
+	if len(table)+partSuffixLen > maxPartIdentLen {
+		return "", "", "", fmt.Errorf("表名 %q 过长（追加月份后缀后超过 PostgreSQL 63 字节限制）", table)
+	}
+	// PostgreSQL 未加引号表名默认折叠为小写，统一折叠后用 QuoteIdentifier 包裹，兼顾安全与大小写兼容
+	tableLower := strings.ToLower(table)
+	partLower := tableLower
+	if monthSuffix != "" {
+		partLower = tableLower + "_" + monthSuffix
+	}
+	if schema != "" {
+		schemaLower := strings.ToLower(schema)
+		quotedBase = pq.QuoteIdentifier(schemaLower) + "." + pq.QuoteIdentifier(tableLower)
+		quotedPart = pq.QuoteIdentifier(schemaLower) + "." + pq.QuoteIdentifier(partLower)
+		rawPart = schemaLower + "." + partLower
+		return quotedBase, quotedPart, rawPart, nil
+	}
+	return pq.QuoteIdentifier(tableLower), pq.QuoteIdentifier(partLower), partLower, nil
+}
 
 // PnPartitionManager 分区管理器
 type PnPartitionManager struct {
@@ -26,6 +78,10 @@ type PnPartitionManager struct {
 
 // NewPnPartitionManager 创建新的分区管理器
 func NewPnPartitionManager(db *sqlx.DB) *PnPartitionManager {
+	if db == nil {
+		log.Warnf("NewPnPartitionManager: 传入的数据库连接为空，跳过分区日志表初始化")
+		return &PnPartitionManager{db: nil}
+	}
 	// 在结构初始化时创建系统分区日志表
 	createLogSQL := `
 		CREATE TABLE IF NOT EXISTS db_sys_partition_creation_log (
@@ -35,7 +91,9 @@ func NewPnPartitionManager(db *sqlx.DB) *PnPartitionManager {
 			created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 		)
 	`
-	_, err := db.Exec(createLogSQL)
+	ctx, cancel := context.WithTimeout(context.Background(), partDDLTimeout)
+	defer cancel()
+	_, err := db.ExecContext(ctx, createLogSQL)
 	if err != nil {
 		log.Warnf("创建系统分区日志表失败: %v", err)
 	} else {
@@ -82,26 +140,40 @@ type PartitionFilter struct {
 
 // tableExists 表在不在。按连接的 search_path 找，名字也可以写成 "schema.table"
 func (pm *PnPartitionManager) tableExists(name string) (bool, error) {
+	if pm == nil || pm.db == nil {
+		return false, errors.New("数据库连接为空")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), partQueryTimeout)
+	defer cancel()
 	var exists bool
-	err := pm.db.Get(&exists, `SELECT EXISTS (SELECT 1 FROM pg_class WHERE oid = to_regclass($1) AND relkind IN ('r', 'p'))`, name)
+	err := pm.db.GetContext(ctx, &exists, `SELECT EXISTS (SELECT 1 FROM pg_class WHERE oid = to_regclass($1) AND relkind IN ('r', 'p'))`, name)
 	return exists, err
 }
 
-// checkPartitionExists 检查分区是否存在
-func (pm *PnPartitionManager) checkPartitionExists(tableName string, partitionDate time.Time) (bool, error) {
-	partitionName := fmt.Sprintf("%s_%s", tableName, partitionDate.Format("200601"))
-
-	exists, err := pm.tableExists(partitionName)
-	if err != nil {
-		return false, fmt.Errorf("检查分区存在性失败: %v", err)
+// relationKind 查询指定对象在 pg_class 中的 relkind（空串表示不存在，'r'/'p' 为表/分区表，'S'/'v'/'i' 等为非表对象）。
+func (pm *PnPartitionManager) relationKind(name string) (string, error) {
+	if pm == nil || pm.db == nil {
+		return "", errors.New("数据库连接为空")
 	}
-
-	return exists, nil
+	ctx, cancel := context.WithTimeout(context.Background(), partQueryTimeout)
+	defer cancel()
+	var kind sql.NullString
+	err := pm.db.GetContext(ctx, &kind, `SELECT relkind::text FROM pg_class WHERE oid = to_regclass($1)`, name)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return kind.String, nil
 }
 
 // createPartition 创建分区表：已经有了就跳过；建好之后往系统表里记一条分区日志
 func (pm *PnPartitionManager) createPartition(tableName string, partitionDate time.Time) error {
-	partitionName := fmt.Sprintf("%s_%s", tableName, partitionDate.Format("200601"))
+	quotedBase, quotedPart, partitionName, err := parseAndQuoteTable(tableName, partitionDate.Format("200601"))
+	if err != nil {
+		return err
+	}
 	// 分区的范围写的是不带时区的日期（'2026-11-01' 到 '2026-12-01'）。
 	// 分区键是日期列（date，演示表的 created_date 就是）时，范围就是这两个日期本身，和时区没有关系。
 	// 分区键是带时区的时间（timestamptz）时，数据库按会话的时区解释它：哪一刻换月跟着数据库的时区走，不跟程序所在机器的时区。
@@ -109,25 +181,27 @@ func (pm *PnPartitionManager) createPartition(tableName string, partitionDate ti
 	startDate := time.Date(partitionDate.Year(), partitionDate.Month(), 1, 0, 0, 0, 0, time.UTC)
 	endDate := startDate.AddDate(0, 1, 0)
 
-	// 检查分区是否已存在
-	exists, err := pm.checkPartitionExists(tableName, partitionDate)
+	// 检查分区名是否已被占用：已是表/分区表则跳过；若被序列/视图/索引占用则显式报错，防止 IF NOT EXISTS 静默跳过冲突对象
+	kind, err := pm.relationKind(partitionName)
 	if err != nil {
-		return err
+		return fmt.Errorf("检查分区存在性失败: %w", err)
 	}
-
-	if exists {
+	if kind == "r" || kind == "p" {
 		log.Printf("分区已存在: %s", partitionName)
 		return nil
 	}
+	if kind != "" {
+		return fmt.Errorf("创建分区失败: relation %q already exists (relkind=%s)", partitionName, kind)
+	}
 
-	// 创建分区SQL
+	// 创建分区SQL：表名与分区名均已过正则白名单校验并双引号转义，IF NOT EXISTS 消除多节点并发 TOCTOU duplicate_table 竞态
 	createSQL := fmt.Sprintf(`
-		CREATE TABLE %s PARTITION OF %s
+		CREATE TABLE IF NOT EXISTS %s PARTITION OF %s
 		FOR VALUES FROM ('%s') TO ('%s')
-	`, partitionName, tableName, startDate.Format("2006-01-02"), endDate.Format("2006-01-02"))
+	`, quotedPart, quotedBase, startDate.Format("2006-01-02"), endDate.Format("2006-01-02"))
 
 	if err = pm.execCreate(createSQL); err != nil {
-		return fmt.Errorf("创建分区失败: %s - %v", partitionName, err)
+		return fmt.Errorf("创建分区失败: %s - %w", partitionName, err)
 	}
 
 	// 记录分区创建日志到系统表。分区这时已经建好了，日志没记上只是少一条记录
@@ -136,7 +210,9 @@ func (pm *PnPartitionManager) createPartition(tableName string, partitionDate ti
 		(partition_name, table_name, created_at)
 		VALUES ($1, $2, $3)
 	`
-	_, err = pm.db.Exec(logSQL, partitionName, tableName, time.Now())
+	logCtx, logCancel := context.WithTimeout(context.Background(), partQueryTimeout)
+	_, err = pm.db.ExecContext(logCtx, logSQL, partitionName, tableName, time.Now())
+	logCancel()
 	if err != nil {
 		log.Warnf("记录分区日志失败: %v", err)
 	}
@@ -147,7 +223,12 @@ func (pm *PnPartitionManager) createPartition(tableName string, partitionDate ti
 
 // execCreate 执行建分区的语句。单独一个事务：这个月份建不出来，不连累别的月份
 func (pm *PnPartitionManager) execCreate(createSQL string) error {
-	tx, err := pm.db.Beginx()
+	if pm == nil || pm.db == nil {
+		return errors.New("数据库连接为空")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), partDDLTimeout)
+	defer cancel()
+	tx, err := pm.db.BeginTxx(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -156,10 +237,10 @@ func (pm *PnPartitionManager) execCreate(createSQL string) error {
 	// 建分区要拿主表上最强的锁。主表正被一个没结束的事务占着（例如一个跑了很久的查询）时，这条语句排队等，
 	// 它排队期间主表上新来的读写也都排在它后面。所以最多等 5 秒，等不到就放弃这一次：
 	// 分区是提前几个月建的，下一轮再建来得及
-	if _, err = tx.Exec(`SET LOCAL lock_timeout = '5s'`); err != nil {
+	if _, err = tx.ExecContext(ctx, `SET LOCAL lock_timeout = '5s'`); err != nil {
 		return err
 	}
-	if _, err = tx.Exec(createSQL); err != nil {
+	if _, err = tx.ExecContext(ctx, createSQL); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -171,7 +252,10 @@ func (pm *PnPartitionManager) CheckAndCreatePartitions(tableName string, monthsA
 	currentTime := time.Now()
 	currentMonth := time.Date(currentTime.Year(), currentTime.Month(), 1, 0, 0, 0, 0, time.UTC)
 
-	// 参数验证
+	// 参数验证：提前校验表名合法性，避免对非法表名逐月重复报错
+	if _, _, _, err := parseAndQuoteTable(tableName, "202601"); err != nil {
+		return nil, err
+	}
 	if monthsAhead < 1 || monthsAhead > 12 {
 		return nil, fmt.Errorf("monthsAhead 参数必须在 1-12 之间")
 	}
@@ -236,7 +320,7 @@ func (pm *PnPartitionManager) EnsureBaseTableExists(tableName string) error {
 	// 检查基础表是否存在
 	exists, err := pm.tableExists(tableName)
 	if err != nil {
-		return fmt.Errorf("检查基础表存在性失败: %v", err)
+		return fmt.Errorf("检查基础表存在性失败: %w", err)
 	}
 
 	if !exists {
@@ -330,11 +414,14 @@ func (pm *PnPartitionManager) GetPartitions(filter *PartitionFilter) ([]Partitio
 		baseQuery += " AND " + strings.Join(whereConditions, " AND ")
 	}
 
-	// 递归部分
-	recursiveWhere := "pi.level < 10"
+	// 递归部分：MaxLevel 钳制在 [1, maxPartRecurseLevel] 防止畸形递归深度消耗 DB 资源
+	maxLevel := maxPartRecurseLevel
 	if filter != nil && filter.MaxLevel > 0 {
-		recursiveWhere = fmt.Sprintf("pi.level < %d", filter.MaxLevel)
+		maxLevel = min(filter.MaxLevel, maxPartRecurseLevel)
 	}
+	recursiveWhere := fmt.Sprintf("pi.level < $%d", argIndex)
+	args = append(args, maxLevel)
+	argIndex++
 
 	recursivePart := fmt.Sprintf(`
         UNION ALL
@@ -403,16 +490,23 @@ func (pm *PnPartitionManager) GetPartitions(filter *PartitionFilter) ([]Partitio
             `)
 		}
 		if filter.MinSizeBytes > 0 {
-			finalConditions = append(finalConditions, fmt.Sprintf("total_size >= %d", filter.MinSizeBytes))
+			finalConditions = append(finalConditions, fmt.Sprintf("total_size >= $%d", argIndex))
+			args = append(args, filter.MinSizeBytes)
+			argIndex++
 		}
 		if filter.MaxSizeBytes > 0 {
-			finalConditions = append(finalConditions, fmt.Sprintf("total_size <= %d", filter.MaxSizeBytes))
+			finalConditions = append(finalConditions, fmt.Sprintf("total_size <= $%d", argIndex))
+			args = append(args, filter.MaxSizeBytes)
+			argIndex++
 		}
 		if filter.MinRows > 0 {
-			finalConditions = append(finalConditions, fmt.Sprintf("COALESCE(live_tuples, 0) >= %d", filter.MinRows))
+			finalConditions = append(finalConditions, fmt.Sprintf("COALESCE(live_tuples, 0) >= $%d", argIndex))
+			args = append(args, filter.MinRows)
+			argIndex++
 		}
 		if filter.MaxRows > 0 {
-			finalConditions = append(finalConditions, fmt.Sprintf("COALESCE(live_tuples, 0) <= %d", filter.MaxRows))
+			finalConditions = append(finalConditions, fmt.Sprintf("COALESCE(live_tuples, 0) <= $%d", argIndex))
+			args = append(args, filter.MaxRows)
 		}
 	}
 
@@ -428,11 +522,13 @@ func (pm *PnPartitionManager) GetPartitions(filter *PartitionFilter) ([]Partitio
 	//log.Printf("查询参数: %v", args)
 
 	// 检查数据库连接
-	if pm.db == nil {
+	if pm == nil || pm.db == nil {
 		return nil, fmt.Errorf("数据库连接为空")
 	}
 
-	rows, err := pm.db.Query(query, args...)
+	ctx, cancel := context.WithTimeout(context.Background(), partQueryTimeout)
+	defer cancel()
+	rows, err := pm.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		log.Errorf("SQL查询失败: %v", err)
 		return nil, fmt.Errorf("查询分区信息失败: %w", err)
@@ -597,11 +693,16 @@ func (pm *PnPartitionManager) formatNumber(n int64) string {
 
 // GetPartitionStats 获取分区统计信息。表名按连接的 search_path 找，也可以写成 "schema.table"
 func (pm *PnPartitionManager) GetPartitionStats(tableName string) (map[string]any, error) {
+	if pm == nil || pm.db == nil {
+		return nil, errors.New("数据库连接为空")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), partQueryTimeout)
+	defer cancel()
 	stats := make(map[string]any)
 
 	// 获取分区数量
 	var partitionCount int
-	err := pm.db.Get(&partitionCount, `
+	err := pm.db.GetContext(ctx, &partitionCount, `
 		SELECT COUNT(*) FROM pg_inherits i
 		WHERE i.inhparent = to_regclass($1)
 	`, tableName)
@@ -612,7 +713,7 @@ func (pm *PnPartitionManager) GetPartitionStats(tableName string) (map[string]an
 
 	// 获取最近创建的分区
 	var latestPartition string
-	err = pm.db.Get(&latestPartition, `
+	err = pm.db.GetContext(ctx, &latestPartition, `
 		SELECT c.relname
 		FROM pg_inherits i
 		JOIN pg_class c ON i.inhrelid = c.oid
@@ -626,7 +727,7 @@ func (pm *PnPartitionManager) GetPartitionStats(tableName string) (map[string]an
 
 	// 获取总数据量估算
 	var totalSize string
-	err = pm.db.Get(&totalSize, `
+	err = pm.db.GetContext(ctx, &totalSize, `
 		SELECT pg_size_pretty(SUM(pg_total_relation_size(c.oid)))
 		FROM pg_inherits i
 		JOIN pg_class c ON i.inhrelid = c.oid
@@ -694,6 +795,10 @@ func (pm *PnPartitionManager) CheckPartitionsAll(tableNames []string, monthsAhea
 //
 // 想按钟点跑（例如每天 3 点），用任务管理器的定时任务，写法见 main.go
 func (pm *PnPartitionManager) RunScheduledTask(quit <-chan struct{}, interval time.Duration, tableNames []string, monthsAhead int, checkPastMonths int) {
+	if interval <= 0 {
+		log.Errorf("启动定时分区检查任务失败: interval 必须大于 0，实际为 %v", interval)
+		return
+	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 

@@ -1,10 +1,10 @@
 package utils
 
 import (
-	"github.com/pony5551/PnWind/core/pnlibs"
 	"database/sql"
 	"encoding/binary"
 	"fmt"
+	"github.com/pony5551/PnWind/core/pnlibs"
 	"hash/fnv"
 	"reflect"
 	"time"
@@ -24,17 +24,21 @@ func DbStructToMap(out map[string]interface{}, v interface{}, tag string) {
 
 // Mapper 持有反射缓存，默认使用包级别的 Default 实例即可。
 // 仅在需要缓存隔离时（如单元测试）才手动创建。
+// cache 使用指针持有分片锁对象，避免结构体值拷贝引发 sync.RWMutex 复制告警。
 type Mapper struct {
-	cache pnlibs.PnObjects[cacheKey, *structMeta]
+	cache *pnlibs.PnObjects[cacheKey, *structMeta]
 }
 
 func NewMapper() *Mapper {
 	return &Mapper{
-		cache: *pnlibs.NewPnObjects[cacheKey, *structMeta](cacheKeyHash),
+		cache: pnlibs.NewPnObjects[cacheKey, *structMeta](cacheKeyHash),
 	}
 }
 
 func (m *Mapper) DbStructToMap(out map[string]interface{}, v interface{}, tag string) {
+	if out == nil || v == nil {
+		return
+	}
 	rv := reflect.ValueOf(v)
 	if rv.Kind() == reflect.Ptr {
 		if rv.IsNil() {
@@ -53,7 +57,9 @@ func (m *Mapper) DbStructToMap(out map[string]interface{}, v interface{}, tag st
 
 // Reset 清空缓存，主要用于测试。
 func (m *Mapper) Reset() {
-	m.cache.Clear(nil)
+	if m.cache != nil {
+		m.cache.Clear(nil)
+	}
 }
 
 // ========== 内部实现 ==========

@@ -1,8 +1,6 @@
 package sysmgr
 
 import (
-	"strconv"
-
 	"github.com/pony5551/PnWind/core/controller"
 	"github.com/pony5551/PnWind/core/pncontext"
 	"github.com/pony5551/PnWind/syscore/utils"
@@ -23,9 +21,9 @@ func (c *SysUsersCont) Page_list(pnctx *pncontext.PnContext) error {
 	}
 	dataRoot := new(SysUsersListRoot)
 	dataRoot.Data.List = []SysUsersListItem{}
-	dataRoot.Data.PageSize = sParams.PageSize
-	dataRoot.Data.CurrentPage = sParams.CurrentPage
-	c.SVC.ReadList(pnctx, dataRoot, sParams)
+	if err := c.SVC.ReadList(pnctx, dataRoot, sParams); err != nil {
+		return err
+	}
 	return pnctx.RespOK(dataRoot.Data, "")
 }
 
@@ -74,7 +72,7 @@ func (c *SysUsersCont) Page_resetpwd(pnctx *pncontext.PnContext) error {
 // Page_del 批量软删除用户（仅限 superadmin）
 func (c *SysUsersCont) Page_del(pnctx *pncontext.PnContext) error {
 	if pnctx.TokenList == nil || pnctx.TokenList.GetUserId() != "superadmin" {
-		return pnctx.RespErr(403, "无权操作，仅限超级管理员")
+		return pnctx.RespErr(utils.Resp_code_authFail30002, "无权操作，仅限超级管理员")
 	}
 	var dataForm models.DataIdsForm
 	if err := pnctx.Bind(&dataForm); err != nil {
@@ -86,21 +84,16 @@ func (c *SysUsersCont) Page_del(pnctx *pncontext.PnContext) error {
 	return pnctx.RespOK(nil, "删除用户成功.")
 }
 
-// Page_rolelist 获取用户角色列表（按上级角色 parent_id 过滤）
+// Page_rolelist 获取用户角色列表（按上级角色 parent_id 过滤，强类型绑定校验）
 // 请求体可选：{ "parent_id": 2 }
 func (c *SysUsersCont) Page_rolelist(pnctx *pncontext.PnContext) error {
-	params := make(map[string]interface{})
-	_ = pnctx.Bind(&params)
-	var parentId int64
-	if v, ok := params["parent_id"]; ok {
-		switch t := v.(type) {
-		case float64:
-			parentId = int64(t)
-		case string:
-			parentId, _ = strconv.ParseInt(t, 10, 64)
+	var form models.ParentIdForm
+	if len(pnctx.BodyRaw()) > 0 {
+		if err := pnctx.Bind(&form); err != nil {
+			return err
 		}
 	}
-	list, err := c.SVC.RoleList(pnctx, parentId)
+	list, err := c.SVC.RoleList(pnctx, form.ParentId)
 	if err != nil {
 		return err
 	}

@@ -71,14 +71,28 @@ func JsonToMap(str string) (map[string]any, error) {
 	return tempMap, nil
 }
 
-// 将结构体转换为map[string]any
+// 将结构体转换为map[string]any；遇到 nil、非结构体或未导出字段时安全跳过，不触发 panic。
 func StructToMap(obj any, tagName string) map[string]any {
-	t := reflect.TypeOf(obj)
-	v := reflect.ValueOf(obj)
-
 	var data = make(map[string]any)
+	if obj == nil {
+		return data
+	}
+	v := reflect.ValueOf(obj)
+	if v.Kind() == reflect.Ptr {
+		if v.IsNil() {
+			return data
+		}
+		v = v.Elem()
+	}
+	if v.Kind() != reflect.Struct {
+		return data
+	}
+	t := v.Type()
 	for i := 0; i < t.NumField(); i++ {
 		field := t.Field(i)
+		if !field.IsExported() {
+			continue
+		}
 		value := v.Field(i)
 		sTag := field.Tag.Get(tagName)
 		data[sTag] = value.Interface()
@@ -88,6 +102,9 @@ func StructToMap(obj any, tagName string) map[string]any {
 
 // MapToStruct 将map[string]any映射到结构体
 func MapToStruct(m map[string]any, s any) error {
+	if s == nil {
+		return fmt.Errorf("MapToStruct requires a pointer to a struct")
+	}
 	structValue := reflect.ValueOf(s)
 	if structValue.Kind() != reflect.Ptr || structValue.IsNil() {
 		return fmt.Errorf("MapToStruct requires a pointer to a struct")
@@ -102,6 +119,9 @@ func MapToStruct(m map[string]any, s any) error {
 	for i := 0; i < structValue.NumField(); i++ {
 		structField := structType.Field(i)
 		structFieldValue := structValue.Field(i)
+		if !structFieldValue.CanSet() {
+			continue
+		}
 
 		// 获取结构体字段的json标签作为映射键
 		jsonTag := structField.Tag.Get("json")
@@ -109,8 +129,8 @@ func MapToStruct(m map[string]any, s any) error {
 			jsonTag = strings.ToLower(structField.Name)
 		}
 
-		// 从map中获取对应键的值
-		if value, ok := m[jsonTag]; ok {
+		// 从map中获取对应键的值（忽略 nil 值，避免 reflect.ValueOf(nil).Type() panic）
+		if value, ok := m[jsonTag]; ok && value != nil {
 			mapVal := reflect.ValueOf(value)
 			if mapVal.Type().ConvertibleTo(structFieldValue.Type()) {
 				structFieldValue.Set(mapVal.Convert(structFieldValue.Type()))
@@ -134,19 +154,26 @@ func GZipBytes(data []byte) []byte {
 	return in.Bytes()
 }
 
-// GZ解压
-func UnGZipBytes(data []byte) []byte {
-	var out bytes.Buffer
-	var in bytes.Buffer
-	in.Write(data)
-	r, _ := gzip.NewReader(&in)
-	r.Close() //这句放在后面也没有问题，不写也没有任何报错
-	//机翻注释：关闭关闭读者。它不会关闭底层的io.Reader。为了验证GZIP校验和，读取器必须完全使用，直到io.EOF。
+// maxGunzipBytes GZ 解压允许的最大输出字节数（32MB），防止恶意高压缩比数据导致 OOM。
+const maxGunzipBytes = 32 << 20
 
-	io.Copy(&out, r) //这里我看了下源码不是太明白，
-	//我个人想法是这样的，Reader本身就是go中表示一个压缩文件的形式，r转化为[]byte就是一个符合压缩文件协议的压缩文件
+// GZ解压：校验 gzip 头错误、延迟关闭 Reader，并限制最大解压体积防止内存耗尽。
+func UnGZipBytes(data []byte) ([]byte, error) {
+	r, err := gzip.NewReader(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
 
-	return out.Bytes()
+	limited := io.LimitReader(r, maxGunzipBytes+1)
+	out, err := io.ReadAll(limited)
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(out)) > maxGunzipBytes {
+		return nil, errors.Errorf("gzip 解压数据超过大小限制（%d 字节）", maxGunzipBytes)
+	}
+	return out, nil
 }
 
 // 返回一个32位md5加密后的字符串
@@ -193,9 +220,10 @@ func LessCaseInsensitive(s, t string) bool {
 }
 
 // #nosec G103
-// UnsafeString returns a string pointer without allocation
+// UnsafeString returns a string view without allocation (Go 1.20+ standard safe form).
+// 调用方须确保底层 b 在返回字符串存活期内不再被修改。
 func UnsafeString(b []byte) string {
-	return *(*string)(unsafe.Pointer(&b))
+	return unsafe.String(unsafe.SliceData(b), len(b))
 }
 
 func ParseParamSquareBrackets(k string) (string, error) {
@@ -204,8 +232,7 @@ func ParseParamSquareBrackets(k string) (string, error) {
 	kbytes := []byte(k)
 
 	for i, b := range kbytes {
-
-		if b == '[' && kbytes[i+1] != ']' {
+		if b == '[' && i+1 < len(kbytes) && kbytes[i+1] != ']' {
 			if err := bb.WriteByte('.'); err != nil {
 				return "", err
 			}

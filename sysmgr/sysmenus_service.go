@@ -1,16 +1,20 @@
 package sysmgr
 
 import (
-	"fmt"
+	"database/sql"
+	"errors"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/pony5551/PnWind/core/pageservice"
 	"github.com/pony5551/PnWind/core/pncontext"
+	log "github.com/pony5551/PnWind/core/pnlogrus"
 	"github.com/pony5551/PnWind/core/util"
 	"github.com/pony5551/PnWind/syscore/utils"
 	"github.com/pony5551/PnWind/sysmgr/models"
+
+	"github.com/jmoiron/sqlx"
+	pg "github.com/lib/pq"
 )
 
 type SysMenusService struct {
@@ -24,65 +28,97 @@ type SysMenusListRoot struct {
 type SysMenusListItem map[string]interface{}
 type SysMenusListItemMate map[string]interface{}
 
-// IntoTempMenu 从数据库加载全量菜单数据（按 parent_id / rank 排序，便于后续递归组装）
+// IntoTempMenu 从数据库加载全量菜单数据（按 parent_id / rank 排序，便于后续树组装）。
+// 携带请求上下文超时并附带 LIMIT 10000 兜底，防止慢查询或异常大表 OOM。
 func (c *SysMenusService) IntoTempMenu(pnctx *pncontext.PnContext, menusData *[]models.SysMenus) (err error) {
-	strSQL := "select * from db_sys_menus where id<>4 order By parent_id asc,rank asc"
-	err = pnctx.DB.Select(menusData, strSQL)
-	if err != nil {
-		return
-	}
-	return err
+	ctx, cancel := pnctx.DBContext()
+	defer cancel()
+	strSQL := "select * from db_sys_menus where id<>4 order by parent_id asc, rank asc limit 10000"
+	return pnctx.DB.SelectContext(ctx, menusData, strSQL)
 }
 
-// ReadLevelMenuMem 递归组装菜单树（用于菜单管理列表）
-func (c *SysMenusService) ReadLevelMenuMem(pnctx *pncontext.PnContext, menusData []models.SysMenus, JsonItem interface{}, ParentId int64, menuclass string, menutag string, Isfirst bool) {
-	if pnctx.DB == nil {
+// buildMenuParentIndex 按 parent_id 建立 O(N) 邻接索引，保留 menusData 原有的 rank 顺序。
+func buildMenuParentIndex(menusData []models.SysMenus) map[int64][]models.SysMenus {
+	byParent := make(map[int64][]models.SysMenus, len(menusData))
+	for _, m := range menusData {
+		byParent[m.ParentId] = append(byParent[m.ParentId], m)
+	}
+	return byParent
+}
+
+// ReadLevelMenuMem 递归组装菜单树（用于菜单管理列表）。
+// 内部先按 parent_id 建索引将复杂度降至 O(N)，并强制检查 visited 环路集合与 maxTreeDepth 深度上限，
+// 即使数据库中存在环路或超深数据也不会栈溢出。
+func (c *SysMenusService) ReadLevelMenuMem(_ *pncontext.PnContext, menusData []models.SysMenus, JsonItem interface{}, ParentId int64, _ string, _ string, Isfirst bool) {
+	if len(menusData) == 0 || JsonItem == nil {
 		return
 	}
-	if menuclass == "" {
-		menuclass = "sysmgr"
+	byParent := buildMenuParentIndex(menusData)
+	visited := make(map[int64]bool, len(menusData))
+	if ParentId > 0 {
+		visited[ParentId] = true
 	}
-	for _, v := range menusData {
-		if v.ParentId == ParentId {
-			mn := SysMenusListItem{}
-			mn["key"] = v.Name
-			utils.DbStructToMap(mn, &v, "json")
-
-			if Isfirst {
-				mn["component"] = ""
-			} else {
-				mn["component"] = v.Component
-			}
-			mn["power_count"] = 0
-			mn["children"] = []interface{}{}
-
-			c.ReadLevelMenuMem(pnctx, menusData, &mn, v.Id, menuclass, menutag, false)
-
-			LChildren := mn["children"].([]interface{})
-			if len(LChildren) == 0 {
-				delete(mn, "children")
-			} else {
-				mn["power_count"] = len(LChildren)
-			}
-
-			if Isfirst {
-				myJsonItem := JsonItem.(*SysMenusListRoot)
-				myJsonItem.Data = append(myJsonItem.Data, mn)
-			} else {
-				myJsonItem := JsonItem.(*SysMenusListItem)
-				var myJsonChildren SysMenusListItem = *myJsonItem
-				myJsonChildren["children"] = append(myJsonChildren["children"].([]interface{}), mn)
-			}
+	nodes := c.buildMenuNodes(byParent, ParentId, 0, Isfirst, visited)
+	if Isfirst {
+		if root, ok := JsonItem.(*SysMenusListRoot); ok && root != nil {
+			root.Data = append(root.Data, nodes...)
 		}
+		return
 	}
+	if item, ok := JsonItem.(*SysMenusListItem); ok && item != nil {
+		children, _ := (*item)["children"].([]interface{})
+		for _, n := range nodes {
+			children = append(children, n)
+		}
+		(*item)["children"] = children
+	}
+}
+
+func (c *SysMenusService) buildMenuNodes(byParent map[int64][]models.SysMenus, parentID int64, depth int, isFirst bool, visited map[int64]bool) []SysMenusListItem {
+	if depth >= maxTreeDepth {
+		log.Warnf("菜单树层级超过上限 %d，截断子树 parent_id=%d", maxTreeDepth, parentID)
+		return nil
+	}
+	childrenRows := byParent[parentID]
+	if len(childrenRows) == 0 {
+		return nil
+	}
+	result := make([]SysMenusListItem, 0, len(childrenRows))
+	for _, v := range childrenRows {
+		if visited[v.Id] {
+			log.Warnf("检测到菜单树环路或重复节点，已跳过 id=%d parent_id=%d", v.Id, v.ParentId)
+			continue
+		}
+		visited[v.Id] = true
+
+		mn := SysMenusListItem{}
+		mn["key"] = v.Name
+		utils.DbStructToMap(mn, &v, "json")
+
+		if isFirst {
+			mn["component"] = ""
+		} else {
+			mn["component"] = v.Component
+		}
+		mn["power_count"] = 0
+
+		subNodes := c.buildMenuNodes(byParent, v.Id, depth+1, false, visited)
+		if len(subNodes) > 0 {
+			subList := make([]interface{}, len(subNodes))
+			for i, sub := range subNodes {
+				subList[i] = sub
+			}
+			mn["children"] = subList
+			mn["power_count"] = len(subList)
+		}
+		result = append(result, mn)
+	}
+	return result
 }
 
 // ReadLevelMenuAuths 读取某节点的直接子权限标识列表（auths）。
 // allow 不是 nil 时只留账号有权限的：按这一行的 name 查，按钮行的 name 就是权限键
-func (c *SysMenusService) ReadLevelMenuAuths(pnctx *pncontext.PnContext, menusData []models.SysMenus, ParentId int64, allow map[string]bool) []string {
-	if pnctx.DB == nil {
-		return nil
-	}
+func (c *SysMenusService) ReadLevelMenuAuths(_ *pncontext.PnContext, menusData []models.SysMenus, ParentId int64, allow map[string]bool) []string {
 	AuthsList := []string{}
 	for _, v := range menusData {
 		if v.ParentId == ParentId {
@@ -95,86 +131,130 @@ func (c *SysMenusService) ReadLevelMenuAuths(pnctx *pncontext.PnContext, menusDa
 	return AuthsList
 }
 
-// ReadLevelMenuMemForMain 递归组装前端路由菜单（仅包含 type 0/1/2 的菜单项，含完整 meta 结构）
-// parentRank 为父节点的 effectiveRank（顶层传 0），子节点 effectiveRank = parentRank*1000 + v.Rank，
-// 保证扁平化排序后父节点始终在子节点前面，面包屑 getParentPaths DFS 能正确识别层级。
-// allow 是账号的权限键，按它过滤；nil 表示不过滤（超级管理员）。
-func (c *SysMenusService) ReadLevelMenuMemForMain(pnctx *pncontext.PnContext, menusData []models.SysMenus, JsonItem interface{}, ParentId int64, menuclass string, menutag string, Isfirst bool, parentRank int64, allow map[string]bool) {
-	if pnctx.DB == nil {
-		return
-	}
-	if menuclass == "" {
-		menuclass = "sysmgr"
-	}
-	for _, v := range menusData {
-		if v.ParentId == ParentId {
-			if v.MenuType == 0 || v.MenuType == 1 || v.MenuType == 2 {
-				mn := SysMenusListItem{}
-				mn["key"] = v.Name
-				if Isfirst {
-					mn["component"] = ""
-				} else {
-					mn["component"] = v.Component
-				}
-				mn["path"] = v.Path
-				mn["name"] = v.Name
-				mn["redirect"] = v.Redirect
-				mn["power_count"] = 0
-
-				// effectiveRank 保证子节点排序值 > 父节点排序值，避免扁平化后子节点排到父节点前面
-				effectiveRank := parentRank + 10000 + int64(v.Rank)
-
-				mn["meta"] = SysMenusListItemMate{}
-				mnMeta := mn["meta"].(SysMenusListItemMate)
-				mnMeta["title"] = v.Title
-				mnMeta["icon"] = v.Icon
-				mnMeta["extraIcon"] = v.ExtraIcon
-				mnMeta["showLink"] = v.ShowLink
-				mnMeta["showParent"] = v.ShowParent
-				mnMeta["roles"] = []string{"r_Admin"}
-				mnMeta["keepAlive"] = v.KeepAlive
-				mnMeta["frameSrc"] = v.FrameSrc
-				mnMeta["frameLoading"] = v.FrameLoading
-				mnMeta["hiddenTag"] = v.HiddenTag
-				mnMeta["fixedTag"] = v.FixedTag
-				mnMeta["activePath"] = v.ActivePath
-				mnMeta["rank"] = effectiveRank
-				auths := c.ReadLevelMenuAuths(pnctx, menusData, v.Id, allow)
-				mnMeta["auths"] = auths
-
-				mn["children"] = []interface{}{}
-				c.ReadLevelMenuMemForMain(pnctx, menusData, &mn, v.Id, menuclass, menutag, false, effectiveRank, allow)
-
-				LChildren := mn["children"].([]interface{})
-				// 按权限过滤：目录（下面有菜单项）要下面有给出去的菜单才给；
-				// 页面在它自己的权限键、或者下面某个按钮的权限键在 allow 里时给
-				if allow != nil && len(LChildren) == 0 {
-					isDir := slices.ContainsFunc(menusData, func(m models.SysMenus) bool { return m.ParentId == v.Id && m.MenuType != 3 })
-					if isDir || (len(auths) == 0 && !allow[v.Name]) {
-						continue
-					}
-				}
-				if len(LChildren) == 0 {
-					delete(mn, "children")
-				} else {
-					mn["power_count"] = len(LChildren)
-				}
-
-				if Isfirst {
-					myJsonItem := JsonItem.(*SysMenusListRoot)
-					myJsonItem.Data = append(myJsonItem.Data, mn)
-				} else {
-					myJsonItem := JsonItem.(*SysMenusListItem)
-					var myJsonChildren SysMenusListItem = *myJsonItem
-					myJsonChildren["children"] = append(myJsonChildren["children"].([]interface{}), mn)
-				}
-			}
+func collectChildAuths(children []models.SysMenus, allow map[string]bool) []string {
+	authsList := []string{}
+	for _, v := range children {
+		auths := strings.ReplaceAll(string(v.Auths), `"`, ``)
+		if auths != "" && (allow == nil || allow[v.Name]) {
+			authsList = append(authsList, auths)
 		}
 	}
+	return authsList
+}
+
+// ReadLevelMenuMemForMain 递归组装前端路由菜单（仅包含 type 0/1/2 的菜单项，含完整 meta 结构）。
+// parentRank 为父节点的 effectiveRank（顶层传 0），子节点 effectiveRank = parentRank+10000 + v.Rank，
+// 保证扁平化排序后父节点始终在子节点前面，面包屑 getParentPaths DFS 能正确识别层级。
+// allow 是账号的权限键，按它过滤；nil 表示不过滤（超级管理员）。
+// 内部使用 O(N) 父子索引 + visited 环路集合 + maxTreeDepth 深度上限，防止环路或深树触发栈溢出。
+func (c *SysMenusService) ReadLevelMenuMemForMain(_ *pncontext.PnContext, menusData []models.SysMenus, JsonItem interface{}, ParentId int64, _ string, _ string, Isfirst bool, parentRank int64, allow map[string]bool) {
+	if len(menusData) == 0 || JsonItem == nil {
+		return
+	}
+	byParent := buildMenuParentIndex(menusData)
+	visited := make(map[int64]bool, len(menusData))
+	if ParentId > 0 {
+		visited[ParentId] = true
+	}
+	nodes := c.buildMainMenuNodes(byParent, ParentId, 0, Isfirst, parentRank, allow, visited)
+	if Isfirst {
+		if root, ok := JsonItem.(*SysMenusListRoot); ok && root != nil {
+			root.Data = append(root.Data, nodes...)
+		}
+		return
+	}
+	if item, ok := JsonItem.(*SysMenusListItem); ok && item != nil {
+		children, _ := (*item)["children"].([]interface{})
+		for _, n := range nodes {
+			children = append(children, n)
+		}
+		(*item)["children"] = children
+	}
+}
+
+func (c *SysMenusService) buildMainMenuNodes(byParent map[int64][]models.SysMenus, parentID int64, depth int, isFirst bool, parentRank int64, allow map[string]bool, visited map[int64]bool) []SysMenusListItem {
+	if depth >= maxTreeDepth {
+		log.Warnf("主菜单树层级超过上限 %d，截断子树 parent_id=%d", maxTreeDepth, parentID)
+		return nil
+	}
+	childrenRows := byParent[parentID]
+	if len(childrenRows) == 0 {
+		return nil
+	}
+	result := make([]SysMenusListItem, 0, len(childrenRows))
+	for _, v := range childrenRows {
+		if v.MenuType != 0 && v.MenuType != 1 && v.MenuType != 2 {
+			continue
+		}
+		if visited[v.Id] {
+			log.Warnf("检测到主菜单树环路或重复节点，已跳过 id=%d parent_id=%d", v.Id, v.ParentId)
+			continue
+		}
+		visited[v.Id] = true
+
+		mn := SysMenusListItem{}
+		mn["key"] = v.Name
+		if isFirst {
+			mn["component"] = ""
+		} else {
+			mn["component"] = v.Component
+		}
+		mn["path"] = v.Path
+		mn["name"] = v.Name
+		mn["redirect"] = v.Redirect
+		mn["power_count"] = 0
+
+		// effectiveRank 保证子节点排序值 > 父节点排序值，避免扁平化后子节点排到父节点前面
+		effectiveRank := parentRank + 10000 + int64(v.Rank)
+
+		directChildren := byParent[v.Id]
+		auths := collectChildAuths(directChildren, allow)
+
+		mnMeta := SysMenusListItemMate{
+			"title":        v.Title,
+			"icon":         v.Icon,
+			"extraIcon":    v.ExtraIcon,
+			"showLink":     v.ShowLink,
+			"showParent":   v.ShowParent,
+			"roles":        []string{"r_Admin"},
+			"keepAlive":    v.KeepAlive,
+			"frameSrc":     v.FrameSrc,
+			"frameLoading": v.FrameLoading,
+			"hiddenTag":    v.HiddenTag,
+			"fixedTag":     v.FixedTag,
+			"activePath":   v.ActivePath,
+			"rank":         effectiveRank,
+			"auths":        auths,
+		}
+		mn["meta"] = mnMeta
+
+		subNodes := c.buildMainMenuNodes(byParent, v.Id, depth+1, false, effectiveRank, allow, visited)
+
+		// 按权限过滤：目录（下面有菜单项）要下面有给出去的菜单才给；
+		// 页面在它自己的权限键、或者下面某个按钮的权限键在 allow 里时给
+		if allow != nil && len(subNodes) == 0 {
+			isDir := slices.ContainsFunc(directChildren, func(m models.SysMenus) bool { return m.MenuType != 3 })
+			if isDir || (len(auths) == 0 && !allow[v.Name]) {
+				continue
+			}
+		}
+		if len(subNodes) > 0 {
+			subList := make([]interface{}, len(subNodes))
+			for i, sub := range subNodes {
+				subList[i] = sub
+			}
+			mn["children"] = subList
+			mn["power_count"] = len(subList)
+		}
+		result = append(result, mn)
+	}
+	return result
 }
 
 // Insert 新增菜单
 func (c *SysMenusService) Insert(pnctx *pncontext.PnContext, dataForm *models.MenusForm) (err error) {
+	ctx, cancel := pnctx.DBContext()
+	defer cancel()
 	sqlStr := `
 INSERT INTO db_sys_menus (
   menu_type, parent_id, title, name, path, component, rank, redirect,
@@ -189,7 +269,7 @@ INSERT INTO db_sys_menus (
 );`
 	dbParams := util.StructToMap(*dataForm, "json")
 	dbParams["auths"] = utils.JsonbParam(dataForm.Auths) // auths 是 jsonb 列，不能直接传 json.RawMessage
-	_, err = pnctx.DB.NamedExec(sqlStr, dbParams)
+	_, err = pnctx.DB.NamedExecContext(ctx, sqlStr, dbParams)
 	return c.dupErr(err, dataForm)
 }
 
@@ -203,39 +283,50 @@ func (c *SysMenusService) dupErr(err error, dataForm *models.MenusForm) error {
 	return utils.DupErr(err, map[string]string{"idx_db_sys_menus_name": msg})
 }
 
-// Update 修改菜单（使用 GenerateUpsertSQL 自动生成 UPDATE 语句）
-func (c *SysMenusService) Update(pnctx *pncontext.PnContext, dataForm *models.MenusForm) (err error) {
-	// 先查原记录（用于 menucode 同步等后续扩展）
-	var id int64
-	if err = pnctx.DB.Get(&id, "select id from db_sys_menus where id=$1", dataForm.Id); err != nil {
-		return pncontext.NewError(utils.Resp_code_paramParsel20002, "菜单不存在")
-	}
-	dbParams := util.StructToMap(*dataForm, "db")
-	dbParams["auths"] = utils.JsonbParam(dataForm.Auths) // auths 是 jsonb 列，不能直接传 json.RawMessage
-	fields := []string{
-		"id", "menu_type", "parent_id", "title", "name", "path", "component",
-		"rank", "redirect", "icon", "extra_icon", "enter_transition", "leave_transition",
-		"active_path", "auths", "frame_src", "frame_loading", "keep_alive", "hidden_tag",
-		"fixed_tag", "show_link", "show_parent", "loged", "created_at", "updated_at",
-	}
-	strSQL := utils.GenerateUpsertSQL("db_sys_menus", fields, dbParams,
-		[]string{"id"}, []string{"created_at"}, []string{})
-	if _, err = pnctx.DB.NamedExec(strSQL, dbParams); err != nil {
-		return c.dupErr(err, dataForm)
-	}
-	return err
+// Update 修改菜单（事务内行锁校验存在性 + 祖先防环校验 + GenerateUpsertSQL，杜绝并发删行 TOCTOU 与树环路）。
+func (c *SysMenusService) Update(pnctx *pncontext.PnContext, dataForm *models.MenusForm) error {
+	return pnctx.Tx(func(tx *sqlx.Tx) error {
+		ctx, cancel := pnctx.DBContext()
+		defer cancel()
+
+		var id int64
+		if err := tx.GetContext(ctx, &id, "select id from db_sys_menus where id=$1 for update", dataForm.Id); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return pncontext.NewError(utils.Resp_code_paramParsel20002, "菜单不存在")
+			}
+			return err
+		}
+		if err := checkNoTreeCycle(ctx, tx, "db_sys_menus", dataForm.Id, int64(dataForm.ParentId)); err != nil {
+			return err
+		}
+
+		dbParams := util.StructToMap(*dataForm, "db")
+		dbParams["auths"] = utils.JsonbParam(dataForm.Auths) // auths 是 jsonb 列，不能直接传 json.RawMessage
+		fields := []string{
+			"id", "menu_type", "parent_id", "title", "name", "path", "component",
+			"rank", "redirect", "icon", "extra_icon", "enter_transition", "leave_transition",
+			"active_path", "auths", "frame_src", "frame_loading", "keep_alive", "hidden_tag",
+			"fixed_tag", "show_link", "show_parent", "loged", "created_at", "updated_at",
+		}
+		strSQL, err := utils.BuildUpsertSQL("db_sys_menus", fields, dbParams,
+			[]string{"id"}, []string{"created_at"}, []string{})
+		if err != nil {
+			return err
+		}
+		if _, err := tx.NamedExecContext(ctx, strSQL, dbParams); err != nil {
+			return c.dupErr(err, dataForm)
+		}
+		return nil
+	})
 }
 
-// Delete 批量删除菜单（ids 为强类型 []int64，安全拼接 SQL）
+// Delete 批量删除菜单，使用 ANY($1) 参数化数组替代动态 IN 拼接。
 func (c *SysMenusService) Delete(pnctx *pncontext.PnContext, ids []int64) (err error) {
 	if len(ids) == 0 {
 		return nil
 	}
-	idStrs := make([]string, len(ids))
-	for i, id := range ids {
-		idStrs[i] = strconv.FormatInt(id, 10)
-	}
-	sqlStr := fmt.Sprintf("delete from db_sys_menus where id in (%s);", strings.Join(idStrs, ","))
-	_, err = pnctx.DB.Exec(sqlStr)
+	ctx, cancel := pnctx.DBContext()
+	defer cancel()
+	_, err = pnctx.DB.ExecContext(ctx, "delete from db_sys_menus where id = any($1)", pg.Array(ids))
 	return err
 }

@@ -1,307 +1,786 @@
+// Package PnWebSocket 提供基于 Fiber WebSocket 的实时消息中心（/ws）。
+//
+// 并发与生命周期约定：
+//   - 单一 Hub 协程（由 pntask.Manager.Go 托管）独占管理所有在线连接表写入、广播分发与慢消费者踢出，
+//     Hub 内只做内存操作与非阻塞投递，严禁执行任何网络 I/O，彻底杜绝队头阻塞。
+//   - 每条客户端连接由 1 个 readPump + 1 个 writePump 协程组成：readPump 独占读操作并设置读上限与 Pong 超时，
+//     writePump 独占写操作并定时发送 Ping 与带超时的写帧，满足底层 websocket.Conn 单读单写并发契约。
+//   - 进程优雅退出时，Tasks.Stop() 关闭 Quit 通道，Hub 停止接收新连接、关闭所有在线客户端发送通道并等待
+//     全部读写协程收尾完毕后返回，确保被 Fiber Hijack 的 WebSocket 连接无协程/句柄泄漏。
 package PnWebSocket
 
 import (
-	"github.com/pony5551/PnWind/core"
-	"github.com/pony5551/PnWind/core/pnlibs"
-	log "github.com/pony5551/PnWind/core/pnlogrus"
-	"github.com/pony5551/PnWind/core/util"
-	authmodels "github.com/pony5551/PnWind/sysauth/models"
-	"github.com/pony5551/PnWind/syscore/utils"
-	"github.com/pony5551/PnWind/sysmgr/models"
+	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"net"
+	"net/url"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/gofiber/fiber/v3"
+	"github.com/pony5551/PnWind/core"
+	log "github.com/pony5551/PnWind/core/pnlogrus"
+	"github.com/pony5551/PnWind/core/pntask"
+	"github.com/pony5551/PnWind/core/util"
+	"github.com/pony5551/PnWind/syscore/middleware"
+	"github.com/pony5551/PnWind/syscore/utils"
+	"github.com/pony5551/PnWind/sysmgr/models"
+
 	"github.com/gofiber/contrib/v3/websocket"
-	"github.com/golang-jwt/jwt/v5"
+	"github.com/gofiber/fiber/v3"
 )
 
-const SecWebsocketProtocol = "Sec-Websocket-Protocol"
+const (
+	SecWebsocketProtocol = "Sec-Websocket-Protocol"
 
+	wsReadLimit      = 64 << 10         // 64KB 单消息上限，防止恶意超大帧导致 OOM
+	wsWriteWait      = 10 * time.Second // 单次写帧超时，防止慢/半开连接永久阻塞写协程
+	wsPongWait       = 60 * time.Second // 读超时，配合 Ping/Pong 自动回收死连接
+	wsPingPeriod     = 45 * time.Second // 心跳间隔，必须小于 wsPongWait
+	wsSendBufferSize = 64               // 每连接有界发送缓冲，满则踢出慢消费者
+	wsHubBufferSize  = 256              // Hub 广播/发送命令缓冲容量
+	wsDBTimeout      = 15 * time.Second // 握手阶段查询与更新令牌表的数据库超时
+)
+
+// client 表示一条已通过鉴权的 WebSocket 连接。
+// Send 通道仅允许由 Hub 协程写入与关闭（via closeSend），writePump 仅消费该通道。
 type client struct {
-	Key  string
-	Conn *websocket.Conn
-} // Add more data to this type if needed
+	Key    string
+	UserId string
+	Roles  []string
+	Conn   *websocket.Conn
+	Send   chan []byte
 
-type PnChatCenter struct {
-	//var clients = make(map[*websocket.Conn]client) // Note: although large maps with pointer-like types (e.g. strings) as keys are slow, using pointers themselves as keys is acceptable and fast
-	//var clientsLock sync.RWMutex = sync.RWMutex{}
-	//var clients = make(map[string]client)
-	//var register = make(chan *websocket.Conn)
-	//var broadcast = make(chan string)
-	//var unregister = make(chan *websocket.Conn)
-
-	//clientsLock sync.RWMutex
-	clients    *pnlibs.PnObjectsEx[string, interface{}]
-	register   chan *websocket.Conn
-	broadcast  chan string
-	unregister chan *websocket.Conn
+	sendCloseOnce sync.Once
+	connCloseOnce sync.Once
+	closed        chan struct{}
 }
 
-func NewPnChatCenter() *PnChatCenter {
-	chatCenter := PnChatCenter{
-		//clientsLock: sync.RWMutex{},
-		clients:    pnlibs.NewPnObjectsEx[string, interface{}](),
-		register:   make(chan *websocket.Conn),
-		broadcast:  make(chan string),
-		unregister: make(chan *websocket.Conn),
+func newClient(sKey, userID string, roles []string, conn *websocket.Conn, bufSize int) *client {
+	if bufSize <= 0 {
+		bufSize = wsSendBufferSize
 	}
-	return &chatCenter
+	return &client{
+		Key:    sKey,
+		UserId: userID,
+		Roles:  slices.Clone(roles),
+		Conn:   conn,
+		Send:   make(chan []byte, bufSize),
+		closed: make(chan struct{}),
+	}
 }
 
+// closeSend 关闭客户端的发送队列与关闭信号，仅允许由 Hub 协程调用。
+func (cli *client) closeSend() {
+	cli.sendCloseOnce.Do(func() {
+		close(cli.closed)
+		close(cli.Send)
+	})
+}
+
+// closeConn 幂等关闭底层网络连接，用于立即打断阻塞的 ReadMessage/WriteMessage。
+func (cli *client) closeConn() {
+	cli.connCloseOnce.Do(func() {
+		if cli.Conn != nil {
+			_ = cli.Conn.Close()
+		}
+	})
+}
+
+// wsInboundMsg 客户端上行消息的强类型定义，彻底消除 map[string]any 裸类型断言 panic。
+type wsInboundMsg struct {
+	MsgType  string `json:"msgtype"`
+	MsgEvent string `json:"msgevent"`
+	Sender   string `json:"sender"`
+	Target   string `json:"target"`
+	MsgData  string `json:"msgdata"`
+}
+
+// wsOutboundMsg 服务端下发给客户端的标准消息信封，保持与既有协议 JSON 字段完全一致。
+type wsOutboundMsg struct {
+	MsgType  string `json:"msgtype"`
+	MsgEvent string `json:"msgevent"`
+	MsgData  any    `json:"msgdata"`
+	Sender   string `json:"sender"`
+	Target   string `json:"target"`
+}
+
+// wsLoginNotice 系统登录通知负载；保留 self 字段确保前端协议兼容。
+type wsLoginNotice struct {
+	UserSid string   `json:"usersid"`
+	UserId  string   `json:"UserId"`
+	Roles   []string `json:"Roles"`
+	Self    bool     `json:"self"`
+}
+
+// wsLogoutNotice 系统登出通知负载。
+type wsLogoutNotice struct {
+	UserSid string   `json:"usersid"`
+	UserId  string   `json:"UserId"`
+	Roles   []string `json:"Roles"`
+}
+
+type wsBroadcastItem struct {
+	from *client
+	raw  []byte
+}
+
+type hubSendReq struct {
+	msgType  string
+	msgEvent string
+	sender   string
+	target   string
+	msgData  any
+}
+
+// PnChatCenter 维护所有 WebSocket 在线客户端与事件转发中心。
+type PnChatCenter struct {
+	clientsMu sync.RWMutex
+	clients   map[string]*client
+
+	register   chan *client
+	unregister chan *client
+	broadcast  chan wsBroadcastItem
+	sendCh     chan hubSendReq
+	kickUserCh chan string
+	kickKeyCh  chan string
+
+	// 停机协调：stateMu 保护 stopping 与 pumpWG.Add，避免在 pumpWG.Wait 期间并发 Add 引发 panic。
+	stateMu   sync.Mutex
+	stopping  bool
+	startOnce sync.Once
+	done      chan struct{}
+	pumpWG    sync.WaitGroup
+
+	// 可配置的超时、队列与安全策略参数（单测可覆盖为短超时以加速验证）
+	AllowedOrigins []string // 允许跨域升级 WebSocket 的 Origin 白名单；为空时严格强制同源（Origin.Host == Host）
+	readLimit      int64
+	writeWait      time.Duration
+	pongWait       time.Duration
+	pingPeriod     time.Duration
+	sendBufSize    int
+}
+
+// globalCenter 持有进程中通过 UseWebSocket 挂载的默认消息中心实例，供会话吊销时即时踢断在线 WS 连接。
+var globalCenter atomic.Pointer[PnChatCenter]
+
+// KickGlobalUsers 断开指定 userID 列表在默认 WebSocket 消息中心上的所有连接。
+func KickGlobalUsers(userIDs []string) {
+	center := globalCenter.Load()
+	if center == nil {
+		return
+	}
+	for _, uid := range userIDs {
+		center.KickByUserID(uid)
+	}
+}
+
+// NewPnChatCenter 创建 WebSocket 消息中心实例。
+func NewPnChatCenter() *PnChatCenter {
+	return &PnChatCenter{
+		clients:     make(map[string]*client),
+		register:    make(chan *client),
+		unregister:  make(chan *client, 64),
+		broadcast:   make(chan wsBroadcastItem, wsHubBufferSize),
+		sendCh:      make(chan hubSendReq, wsHubBufferSize),
+		kickUserCh:  make(chan string, 64),
+		kickKeyCh:   make(chan string, 64),
+		done:        make(chan struct{}),
+		readLimit:   wsReadLimit,
+		writeWait:   wsWriteWait,
+		pongWait:    wsPongWait,
+		pingPeriod:  wsPingPeriod,
+		sendBufSize: wsSendBufferSize,
+	}
+}
+
+// Reg 兼容导出的客户端登记方法（仅供外部手动集成时使用，WebSocket 接入流程由 Hub 自动登记）。
 func (c *PnChatCenter) Reg(sKey string, connection *websocket.Conn) {
 	log.Println("Reg:", sKey)
-	cli := client{
-		Key:  sKey,
-		Conn: connection,
+	cli := newClient(sKey, "", nil, connection, c.sendBufSize)
+	c.clientsMu.Lock()
+	old := c.clients[sKey]
+	c.clients[sKey] = cli
+	c.clientsMu.Unlock()
+	if old != nil && old != cli {
+		old.closeConn()
 	}
-	c.clients.Store(sKey, &cli)
 }
 
+// UnReg 兼容导出的客户端注销方法；若 Hub 正在运行则经 Hub 通道安全关闭并移除，避免并发写通道竞态。
 func (c *PnChatCenter) UnReg(sKey string) {
 	log.Println("UnReg:", sKey)
-	c.clients.Delete(sKey)
+	select {
+	case c.kickKeyCh <- sKey:
+	case <-c.done:
+	default:
+		c.clientsMu.Lock()
+		if old, ok := c.clients[sKey]; ok {
+			delete(c.clients, sKey)
+			old.closeConn()
+		}
+		c.clientsMu.Unlock()
+	}
 }
 
-//MsgInfo["wstype"] = 2
-//MsgInfo["msgtype"] = "sysnotice"
-//MsgInfo["msgevent"] = "login"
-//MsgInfo["msgdata"] = userInfo
-//MsgInfo["sender"] = "system"
-//MsgInfo["target"] = WsConn.Key
+// KickByUserID 断开指定 userID 名下的全部 WebSocket 连接（可用于账号禁用、改密或强踢下线）。
+func (c *PnChatCenter) KickByUserID(userID string) {
+	if userID == "" {
+		return
+	}
+	select {
+	case c.kickUserCh <- userID:
+	case <-c.done:
+	}
+}
+
 /*
+消息约定：
 wstype:
-1:点对点
-2:广播
-
+  1: 点对点
+  2: 广播
 msgtype:
-sysnotice
-sysmail
-usermsg 用户消息
-
+  sysnotice / sysmail / usermsg
 msgevent:
-login 登录
-logout 登出
-chatmsg 聊天消息
-onlinelist 在线列表
-
+  login / logout / chatmsg / onlinelist
 sender: 发送人
-target: 接受人
-target=all 所有人
-
+target: 接收人（target=all 表示广播给所有在线客户端）
 msgdata: 消息内容
 */
 
-func (c *PnChatCenter) WsSendMsg(msgtype, msgevent, sender, target string, msgData interface{}) {
-	var message string
-	if target == "all" {
-		//发送用户登录信息给所有人
-		c.clients.Range(func(key string, value interface{}) bool {
-			//log.Println("WsConn: ", WsConn)
-			//log.Println("WsConn: ", WsConn)
-			cli := value.(*client)
-			userInfo := make(map[string]interface{})
-			if msgevent == "login" {
-				userInfo = msgData.(map[string]interface{})
-				usersid := userInfo["usersid"].(string)
-				userInfo["self"] = cli.Key == usersid
-				msgData = userInfo
-			}
-			MsgInfo := make(map[string]interface{})
-			MsgInfo["msgtype"] = msgtype
-			MsgInfo["msgevent"] = msgevent
-			MsgInfo["msgdata"] = msgData
-			MsgInfo["sender"] = sender
-			MsgInfo["target"] = target
-			message, _ = util.ToJSON(MsgInfo)
-			if err := cli.Conn.WriteMessage(websocket.TextMessage, []byte(message)); err != nil {
-				log.Println("write error:", err)
-				cli.Conn.WriteMessage(websocket.CloseMessage, []byte{})
-				cli.Conn.Close()
-				go func() {
-					c.clients.Delete(cli.Key)
-				}()
-			}
-			return true
-		})
+// WsSendMsg 并发安全的消息投递入口：将消息放入 Hub 命令通道，由 Hub 统一分发至目标连接的有界发送队列。
+func (c *PnChatCenter) WsSendMsg(msgtype, msgevent, sender, target string, msgData any) {
+	select {
+	case c.sendCh <- hubSendReq{
+		msgType:  msgtype,
+		msgEvent: msgevent,
+		sender:   sender,
+		target:   target,
+		msgData:  msgData,
+	}:
+	case <-c.done:
+	}
+}
 
-		//c.clients.Lock.RLock()
-		//LClients := c.clients.Objs
-		//c.clients.Lock.RUnlock()
-		//for _, WsConn := range LClients {
-		//	//log.Println("WsConn: ", WsConn)
-		//	cli := WsConn.(*client)
-		//	userInfo := make(map[string]interface{})
-		//	if msgevent == "login" {
-		//		userInfo = msgData.(map[string]interface{})
-		//		usersid := userInfo["usersid"].(string)
-		//		userInfo["self"] = cli.Key == usersid
-		//		msgData = userInfo
-		//	}
-		//	MsgInfo := make(map[string]interface{})
-		//	MsgInfo["msgtype"] = msgtype
-		//	MsgInfo["msgevent"] = msgevent
-		//	MsgInfo["msgdata"] = msgData
-		//	MsgInfo["sender"] = sender
-		//	MsgInfo["target"] = target
-		//	message, _ = util.ToJSON(MsgInfo)
-		//	if err := cli.Conn.WriteMessage(websocket.TextMessage, []byte(message)); err != nil {
-		//		log.Println("write error:", err)
-		//		cli.Conn.WriteMessage(websocket.CloseMessage, []byte{})
-		//		cli.Conn.Close()
-		//		c.clients.Del(cli.Key)
-		//	}
-		//}
-	} else {
-		v, ok := c.clients.Load(target)
-		if !ok {
+// WsGetOnlineList 返回当前在线客户端 key 列表快照，始终返回非 nil 切片。
+func (c *PnChatCenter) WsGetOnlineList() map[string]any {
+	c.clientsMu.RLock()
+	onlinelist := make([]string, 0, len(c.clients))
+	for _, cli := range c.clients {
+		onlinelist = append(onlinelist, cli.Key)
+	}
+	c.clientsMu.RUnlock()
+	slices.Sort(onlinelist)
+	return map[string]any{
+		"onlinelist": onlinelist,
+	}
+}
+
+// Start 将 Hub 登记到指定任务管理器的常驻协程池中，保证进程优雅退出时自动收尾并等待连接关闭。
+// 可重复调用，仅首次生效。
+func (c *PnChatCenter) Start(tasks *pntask.Manager) error {
+	var startErr error
+	c.startOnce.Do(func() {
+		if tasks == nil {
+			tasks = core.GConfig.Tasks
+		}
+		if tasks == nil {
+			startErr = fmt.Errorf("任务管理器未初始化，无法启动 WebSocket Hub")
 			return
 		}
-		cli := v.(*client)
-		MsgInfo := make(map[string]interface{})
-		MsgInfo["msgtype"] = msgtype
-		MsgInfo["msgevent"] = msgevent
-		MsgInfo["msgdata"] = msgData
-		MsgInfo["sender"] = sender
-		MsgInfo["target"] = target
-		message, _ = util.ToJSON(MsgInfo)
-		if err := cli.Conn.WriteMessage(websocket.TextMessage, []byte(message)); err != nil {
-			log.Println("write error:", err)
-			cli.Conn.WriteMessage(websocket.CloseMessage, []byte{})
-			cli.Conn.Close()
-			c.clients.Delete(cli.Key)
-		}
-		//给发送人推消息
-		v, ok = c.clients.Load(sender)
-		if ok && v != nil {
-			cli2 := v.(*client)
-			if err := cli2.Conn.WriteMessage(websocket.TextMessage, []byte(message)); err != nil {
-				log.Println("write error:", err)
-				cli2.Conn.WriteMessage(websocket.CloseMessage, []byte{})
-				cli2.Conn.Close()
-				c.clients.Delete(cli2.Key)
-			}
-		}
-	}
-}
-
-func (c *PnChatCenter) WsGetOnlineList() map[string]interface{} {
-	userOnlineList := make(map[string]interface{})
-	var onlinelist []string
-
-	c.clients.Range(func(key string, value interface{}) bool {
-		cli := value.(*client)
-		onlinelist = append(onlinelist, cli.Key)
-		return true
+		startErr = tasks.Go("ws-chat-hub", func(_ context.Context) error {
+			c.runHub(tasks.Quit())
+			return nil
+		})
 	})
-
-	//c.clients.Lock.RLock()
-	//defer c.clients.Lock.RUnlock()
-	//for _, WsConn := range c.clients.Objs {
-	//	cli := WsConn.(*client)
-	//	onlinelist = append(onlinelist, cli.Key)
-	//}
-
-	userOnlineList["onlinelist"] = onlinelist
-	return userOnlineList
+	return startErr
 }
 
-func (c *PnChatCenter) runHub() {
+// enterConn 在停机标记检查通过后登记一个活跃连接协程，保证不会与 pumpWG.Wait 并发。
+func (c *PnChatCenter) enterConn() bool {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	if c.stopping {
+		return false
+	}
+	c.pumpWG.Add(1)
+	return true
+}
+
+// runHub 是唯一允许修改 c.clients、向 cli.Send 投递消息与调用 cli.closeSend 的协程。
+// 绝不在本协程中执行任何网络读写，遇到慢消费者立即踢出并关闭其 Send 通道。
+func (c *PnChatCenter) runHub(quit <-chan struct{}) {
+	defer func() {
+		// 停机收尾：先阻止新连接进入并关闭 done，再关闭所有在线客户端，最后等待所有读写协程退出
+		c.stateMu.Lock()
+		c.stopping = true
+		c.stateMu.Unlock()
+		close(c.done)
+		c.closeAllClients()
+		c.pumpWG.Wait()
+	}()
+
 	for {
 		select {
-		//赋值 register <- c
-		//读取 <-register
-		case connection := <-c.register:
-			//log.Println("connection registered")
-			tokenList := connection.Locals("tokenList").(models.SysTokenList)
-			sKey := fmt.Sprintf("%s%d", tokenList.UserId, tokenList.Id)
-			c.Reg(sKey, connection)
+		case <-quit:
+			return
 
-			//发送用户登录信息给所有人
-			userInfo := make(map[string]interface{})
-			userInfo["usersid"] = sKey
-			userInfo["UserId"] = tokenList.UserId
-			userInfo["Roles"] = tokenList.Roles
-			//userInfo["ParentRoleCode"] = tokenList.ParentRoleCode
-			userInfo["self"] = false
-			c.WsSendMsg("sysnotice", "login", "system", "all", userInfo)
+		case cli := <-c.register:
+			c.regClient(cli)
+			c.broadcastLoginNotice(cli)
+			c.dispatchMsg("sysnotice", "onlinelist", "system", "all", c.WsGetOnlineList())
 
-			userOnlineList := c.WsGetOnlineList()
-			c.WsSendMsg("sysnotice", "onlinelist", "system", "all", userOnlineList)
-
-		case message := <-c.broadcast:
-			log.Println("message received:", message)
-
-			MsgInfo := make(map[string]interface{})
-			err := json.Unmarshal([]byte(message), &MsgInfo)
-			if err != nil {
-				log.Errorln(err)
+		case cli := <-c.unregister:
+			if c.unregClient(cli) {
+				c.dispatchMsg("sysnotice", "logout", "system", "all", wsLogoutNotice{
+					UserSid: cli.Key,
+					UserId:  cli.UserId,
+					Roles:   cli.Roles,
+				})
+				c.dispatchMsg("sysnotice", "onlinelist", "system", "all", c.WsGetOnlineList())
 			}
 
-			if _, ok := MsgInfo["msgtype"]; !ok {
-				log.Errorln("未找到 msgtype")
-				continue
-			}
-			if _, ok := MsgInfo["msgevent"]; !ok {
-				log.Errorln("未找到 msgevent")
-				continue
-			}
-			if _, ok := MsgInfo["sender"]; !ok {
-				log.Errorln("未找到 sender")
-				continue
-			}
-			if _, ok := MsgInfo["target"]; !ok {
-				log.Errorln("未找到 target")
-				continue
-			}
-			if _, ok := MsgInfo["msgdata"]; !ok {
-				log.Errorln("未找到 msgdata")
-				continue
-			}
+		case item := <-c.broadcast:
+			c.handleClientFrame(item)
 
-			msgtype := MsgInfo["msgtype"].(string)
-			msgevent := MsgInfo["msgevent"].(string)
-			sender := MsgInfo["sender"].(string)
-			target := MsgInfo["target"].(string)
-			msgdata := MsgInfo["msgdata"].(string)
-			c.WsSendMsg(msgtype, msgevent, sender, target, msgdata)
+		case req := <-c.sendCh:
+			c.dispatchMsg(req.msgType, req.msgEvent, req.sender, req.target, req.msgData)
 
-		case connection := <-c.unregister:
-			//log.Println("connection unregistered")
+		case userID := <-c.kickUserCh:
+			c.kickByUserID(userID)
 
-			// Remove the client from the hub
-			tokenList := connection.Locals("tokenList").(models.SysTokenList)
-			sKey := fmt.Sprintf("%s%d", tokenList.UserId, tokenList.Id)
-			c.UnReg(sKey)
-
-			//发送用户登出信息给所有人
-			userInfo := make(map[string]interface{})
-			userInfo["usersid"] = sKey
-			userInfo["UserId"] = tokenList.UserId
-			userInfo["Roles"] = tokenList.Roles
-			//userInfo["ParentRoleCode"] = tokenList.ParentRoleCode
-			c.WsSendMsg("sysnotice", "logout", "system", "all", userInfo)
-
-			userOnlineList := c.WsGetOnlineList()
-			c.WsSendMsg("sysnotice", "onlinelist", "system", "all", userOnlineList)
+		case sKey := <-c.kickKeyCh:
+			c.kickByKey(sKey)
 		}
 	}
 }
 
-func (c *PnChatCenter) UseWebSocket(app *fiber.App) {
-	app.Use("/ws", func(ctx fiber.Ctx) error {
-		var AccessToken string
-		ReqHeaders := ctx.GetReqHeaders()
-		//log.Println("ReqHeaders: ", ReqHeaders)
-		if _, ok := ReqHeaders[SecWebsocketProtocol]; ok {
-			AccessToken = ReqHeaders[SecWebsocketProtocol][0]
-		}
-		//log.Println("AccessToken: ", AccessToken)
-		token, err := jwt.ParseWithClaims(AccessToken, &authmodels.LoginClaims{}, func(token *jwt.Token) (interface{}, error) {
-			return []byte(authmodels.SecretKey), nil
+// regClient 登记新连接；若存在同 Key 旧连接，先关闭旧连接发送队列使其平滑下线，不阻塞 Hub。
+func (c *PnChatCenter) regClient(cli *client) {
+	c.clientsMu.Lock()
+	old := c.clients[cli.Key]
+	c.clients[cli.Key] = cli
+	c.clientsMu.Unlock()
+	if old != nil && old != cli {
+		old.closeSend()
+	}
+	log.Println("Reg:", cli.Key)
+}
+
+// unregClient 仅当在线表当前指向 cli 本身时才删除，避免重连后的旧连接延迟注销误删新连接。
+func (c *PnChatCenter) unregClient(cli *client) bool {
+	c.clientsMu.Lock()
+	cur, ok := c.clients[cli.Key]
+	removed := ok && cur == cli
+	if removed {
+		delete(c.clients, cli.Key)
+	}
+	c.clientsMu.Unlock()
+	cli.closeSend()
+	if removed {
+		log.Println("UnReg:", cli.Key)
+	}
+	return removed
+}
+
+func (c *PnChatCenter) kickClient(cli *client) {
+	removed := false
+	c.clientsMu.Lock()
+	if cur, ok := c.clients[cli.Key]; ok && cur == cli {
+		delete(c.clients, cli.Key)
+		removed = true
+	}
+	c.clientsMu.Unlock()
+	cli.closeSend()
+	if removed {
+		c.dispatchMsg("sysnotice", "logout", "system", "all", wsLogoutNotice{
+			UserSid: cli.Key,
+			UserId:  cli.UserId,
+			Roles:   cli.Roles,
 		})
-		if err != nil || !token.Valid {
+		c.dispatchMsg("sysnotice", "onlinelist", "system", "all", c.WsGetOnlineList())
+	}
+}
+
+func (c *PnChatCenter) kickByKey(sKey string) {
+	c.clientsMu.Lock()
+	cli, ok := c.clients[sKey]
+	if ok {
+		delete(c.clients, sKey)
+	}
+	c.clientsMu.Unlock()
+	if ok && cli != nil {
+		cli.closeSend()
+		c.dispatchMsg("sysnotice", "logout", "system", "all", wsLogoutNotice{
+			UserSid: cli.Key,
+			UserId:  cli.UserId,
+			Roles:   cli.Roles,
+		})
+		c.dispatchMsg("sysnotice", "onlinelist", "system", "all", c.WsGetOnlineList())
+	}
+}
+
+func (c *PnChatCenter) kickByUserID(userID string) {
+	var victims []*client
+	c.clientsMu.Lock()
+	for k, cli := range c.clients {
+		if cli.UserId == userID {
+			delete(c.clients, k)
+			victims = append(victims, cli)
+		}
+	}
+	c.clientsMu.Unlock()
+	for _, cli := range victims {
+		cli.closeSend()
+		c.dispatchMsg("sysnotice", "logout", "system", "all", wsLogoutNotice{
+			UserSid: cli.Key,
+			UserId:  cli.UserId,
+			Roles:   cli.Roles,
+		})
+	}
+	if len(victims) > 0 {
+		c.dispatchMsg("sysnotice", "onlinelist", "system", "all", c.WsGetOnlineList())
+	}
+}
+
+func (c *PnChatCenter) closeAllClients() {
+	c.clientsMu.Lock()
+	all := make([]*client, 0, len(c.clients))
+	for k, cli := range c.clients {
+		all = append(all, cli)
+		delete(c.clients, k)
+	}
+	c.clientsMu.Unlock()
+	for _, cli := range all {
+		cli.closeSend()
+		cli.closeConn()
+	}
+}
+
+// enqueue 向单个客户端的非阻塞发送队列投递数据；队列满表明慢消费者积压，直接踢出保护 Hub 与其余客户端。
+func (c *PnChatCenter) enqueue(cli *client, payload []byte) {
+	select {
+	case cli.Send <- payload:
+	default:
+		log.Warnf("websocket 慢消费者队列已满，断开连接 key=%s", cli.Key)
+		c.kickClient(cli)
+	}
+}
+
+func (c *PnChatCenter) snapshotClients() []*client {
+	c.clientsMu.RLock()
+	list := make([]*client, 0, len(c.clients))
+	for _, cli := range c.clients {
+		list = append(list, cli)
+	}
+	c.clientsMu.RUnlock()
+	return list
+}
+
+func (c *PnChatCenter) broadcastLoginNotice(joined *client) {
+	for _, cli := range c.snapshotClients() {
+		payload, err := util.ToJSON(wsOutboundMsg{
+			MsgType:  "sysnotice",
+			MsgEvent: "login",
+			MsgData: wsLoginNotice{
+				UserSid: joined.Key,
+				UserId:  joined.UserId,
+				Roles:   joined.Roles,
+				Self:    cli.Key == joined.Key,
+			},
+			Sender: "system",
+			Target: "all",
+		})
+		if err != nil {
+			log.Errorf("websocket 序列化登录通知失败: %v", err)
+			continue
+		}
+		c.enqueue(cli, []byte(payload))
+	}
+}
+
+// handleClientFrame 解析并校验客户端上行文本帧。
+// 强类型解析杜绝类型断言 panic；强制使用服务端认证的 item.from.Key 作为 sender，
+// 拒绝客户端伪造 sysnotice 或 login/logout/onlinelist 系统保留事件。
+func (c *PnChatCenter) handleClientFrame(item wsBroadcastItem) {
+	var msg wsInboundMsg
+	if err := json.Unmarshal(item.raw, &msg); err != nil {
+		log.Warnf("websocket 忽略非法 JSON 消息 key=%s: %v", item.from.Key, err)
+		return
+	}
+	if msg.MsgType == "" || msg.MsgEvent == "" || msg.Target == "" || msg.MsgData == "" {
+		log.Warnf("websocket 忽略缺少必填字段的消息 key=%s", item.from.Key)
+		return
+	}
+	if msg.MsgType == "sysnotice" || msg.MsgEvent == "login" || msg.MsgEvent == "logout" || msg.MsgEvent == "onlinelist" {
+		log.Warnf("websocket 拒绝客户端伪造系统事件 key=%s type=%s event=%s", item.from.Key, msg.MsgType, msg.MsgEvent)
+		return
+	}
+	// 强制以已认证的客户端标识覆盖 sender，杜绝客户端冒充 system 或他人身份
+	c.dispatchPlainMsg(msg.MsgType, msg.MsgEvent, item.from.Key, msg.Target, msg.MsgData)
+}
+
+func (c *PnChatCenter) dispatchMsg(msgtype, msgevent, sender, target string, msgData any) {
+	if target == "all" {
+		// 兼容外部直接调 WsSendMsg("sysnotice", "login", ...) 且 msgData 为 map[string]any 的旧调用，
+		// 每接收者克隆一份 map，避免原地修改入参或对非 map 值做危险断言。
+		if msgevent == "login" {
+			if srcMap, ok := msgData.(map[string]any); ok {
+				usersid, hasSid := srcMap["usersid"].(string)
+				if hasSid {
+					for _, cli := range c.snapshotClients() {
+						cloned := maps.Clone(srcMap)
+						cloned["self"] = cli.Key == usersid
+						payload, err := util.ToJSON(wsOutboundMsg{
+							MsgType:  msgtype,
+							MsgEvent: msgevent,
+							MsgData:  cloned,
+							Sender:   sender,
+							Target:   target,
+						})
+						if err != nil {
+							log.Errorf("websocket 序列化消息失败: %v", err)
+							continue
+						}
+						c.enqueue(cli, []byte(payload))
+					}
+					return
+				}
+			}
+		}
+	}
+	c.dispatchPlainMsg(msgtype, msgevent, sender, target, msgData)
+}
+
+func (c *PnChatCenter) dispatchPlainMsg(msgtype, msgevent, sender, target string, msgData any) {
+	payloadStr, err := util.ToJSON(wsOutboundMsg{
+		MsgType:  msgtype,
+		MsgEvent: msgevent,
+		MsgData:  msgData,
+		Sender:   sender,
+		Target:   target,
+	})
+	if err != nil {
+		log.Errorf("websocket 序列化消息失败: %v", err)
+		return
+	}
+	payload := []byte(payloadStr)
+
+	if target == "all" {
+		for _, cli := range c.snapshotClients() {
+			c.enqueue(cli, payload)
+		}
+		return
+	}
+
+	c.clientsMu.RLock()
+	targetCli := c.clients[target]
+	senderCli := c.clients[sender]
+	c.clientsMu.RUnlock()
+
+	if targetCli == nil {
+		return
+	}
+	c.enqueue(targetCli, payload)
+	// 给发送人回推一份（若发送人与接收人相同则只发一次）
+	if senderCli != nil && senderCli != targetCli {
+		c.enqueue(senderCli, payload)
+	}
+}
+
+func (c *PnChatCenter) serveConn(con *websocket.Conn) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Errorf("websocket 连接处理异常恢复: %v", r)
+		}
+	}()
+
+	tokenList, ok := con.Locals("tokenList").(models.SysTokenList)
+	if !ok {
+		_ = con.Close()
+		return
+	}
+	if !c.enterConn() {
+		_ = con.Close()
+		return
+	}
+	defer c.pumpWG.Done()
+
+	sKey := fmt.Sprintf("%s%d", tokenList.UserId, tokenList.Id)
+	cli := newClient(sKey, tokenList.UserId, tokenList.Roles, con, c.sendBufSize)
+
+	// 无缓冲 register：成功投递即代表 Hub 已完成接管，之后必由 Hub 负责关闭 cli.Send
+	select {
+	case c.register <- cli:
+	case <-c.done:
+		cli.closeConn()
+		return
+	}
+
+	var writeWG sync.WaitGroup
+	writeWG.Add(1)
+	go func() {
+		defer writeWG.Done()
+		defer func() {
+			if r := recover(); r != nil {
+				log.Errorf("websocket 写协程异常恢复 key=%s: %v", cli.Key, r)
+				cli.closeConn()
+			}
+		}()
+		c.writePump(cli)
+	}()
+
+	defer func() {
+		select {
+		case c.unregister <- cli:
+		case <-c.done:
+		}
+		cli.closeConn()
+		writeWG.Wait()
+	}()
+
+	c.readPump(cli)
+}
+
+func (c *PnChatCenter) readPump(cli *client) {
+	cli.Conn.SetReadLimit(c.readLimit)
+	_ = cli.Conn.SetReadDeadline(time.Now().Add(c.pongWait))
+	cli.Conn.SetPongHandler(func(string) error {
+		return cli.Conn.SetReadDeadline(time.Now().Add(c.pongWait))
+	})
+
+	for {
+		messageType, message, err := cli.Conn.ReadMessage()
+		if err != nil {
+			if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseNormalClosure, websocket.CloseAbnormalClosure) {
+				log.Warnf("websocket 读取异常 key=%s: %v", cli.Key, err)
+			}
+			return
+		}
+		if messageType == websocket.TextMessage {
+			select {
+			case c.broadcast <- wsBroadcastItem{from: cli, raw: bytes.Clone(message)}:
+			case <-c.done:
+				return
+			case <-cli.closed:
+				return
+			}
+		} else {
+			log.Printf("websocket 忽略非文本帧 key=%s type=%d", cli.Key, messageType)
+		}
+	}
+}
+
+func (c *PnChatCenter) writePump(cli *client) {
+	ticker := time.NewTicker(c.pingPeriod)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case msg, ok := <-cli.Send:
+			if !ok {
+				// 发送队列已关闭：使用短超时尝试通知对端优雅断开，随即关闭底层连接
+				closeWait := min(c.writeWait, time.Second)
+				_ = cli.Conn.SetWriteDeadline(time.Now().Add(closeWait))
+				_ = cli.Conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseGoingAway, ""))
+				cli.closeConn()
+				return
+			}
+			_ = cli.Conn.SetWriteDeadline(time.Now().Add(c.writeWait))
+			if err := cli.Conn.WriteMessage(websocket.TextMessage, msg); err != nil {
+				log.Warnf("websocket 写入失败 key=%s: %v", cli.Key, err)
+				cli.closeConn()
+				return
+			}
+
+		case <-ticker.C:
+			_ = cli.Conn.SetWriteDeadline(time.Now().Add(c.writeWait))
+			if err := cli.Conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+				cli.closeConn()
+				return
+			}
+		}
+	}
+}
+
+// isLoopbackHostPort 判断 host 或 host:port 的主机部分是否为本机环回地址（localhost / 127.0.0.0/8 / ::1）。
+func isLoopbackHostPort(hostport string) bool {
+	h := strings.TrimSpace(hostport)
+	if h == "" {
+		return false
+	}
+	if parsedHost, _, err := net.SplitHostPort(h); err == nil {
+		h = parsedHost
+	} else {
+		h = strings.Trim(h, "[]")
+	}
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+// checkWSOrigin 校验浏览器 WebSocket 握手的 Origin 头，防止跨站 WebSocket 劫持（CSWSH）：
+//   - 无 Origin 头（原生/命令行客户端）放行；
+//   - 同源请求（Origin 的 host 与请求 Host 一致，忽略大小写）始终放行；
+//   - Origin 与 Host 同为本机环回地址时放行（兼容本地前端开发代理如 localhost:8848 -> 127.0.0.1:9001，同时仍拦截外站跨源请求本机服务）；
+//   - 其余跨源请求仅在精确命中 AllowedOrigins 白名单时放行（不接受 "*" 通配）。
+func (c *PnChatCenter) checkWSOrigin(ctx fiber.Ctx) bool {
+	origin := strings.TrimSpace(ctx.Get("Origin"))
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	reqHost := ctx.Host()
+	if strings.EqualFold(u.Host, reqHost) {
+		return true
+	}
+	if isLoopbackHostPort(u.Host) && isLoopbackHostPort(reqHost) {
+		return true
+	}
+	for _, allowed := range c.AllowedOrigins {
+		if allowed != "*" && strings.EqualFold(strings.TrimSpace(allowed), origin) {
+			return true
+		}
+	}
+	return false
+}
+
+// UseWebSocket 精确挂载 GET /ws 鉴权中间件与升级路由（不再使用宽泛的 app.Use("/ws") 误拦截 /ws/*），
+// 并将 Hub 注册进全局任务管理器与全局会话踢出钩子。
+func (c *PnChatCenter) UseWebSocket(app *fiber.App) {
+	globalCenter.Store(c)
+	utils.SetKickUsersHook(KickGlobalUsers)
+
+	wsAuth := func(ctx fiber.Ctx) error {
+		if !c.checkWSOrigin(ctx) {
+			log.Warnf("websocket 拒绝非允许来源 Origin=%q Host=%q ip=%s", ctx.Get("Origin"), ctx.Host(), ctx.IP())
+			return ctx.Status(fiber.StatusForbidden).JSON(fiber.Map{
+				"code":    utils.Resp_code_authFail30002,
+				"message": "非法的 WebSocket 来源",
+			})
+		}
+
+		// 优先支持标准 Authorization: Bearer，同时兼容浏览器子协议 Sec-Websocket-Protocol
+		subProtoToken := strings.Clone(ctx.Get(SecWebsocketProtocol))
+		accessToken := middleware.TokenFromRequest(ctx)
+		usedSubProto := false
+		if accessToken == "" && subProtoToken != "" {
+			accessToken = subProtoToken
+			usedSubProto = true
+		}
+
+		payload, err := middleware.ParseJWT(accessToken, false)
+		if err != nil {
 			pageResp := fiber.Map{
 				"code":    utils.Resp_code_loginFail10010,
 				"message": utils.RespCodeEnum(utils.Resp_code_loginFail10010).CodeParse(),
@@ -309,17 +788,17 @@ func (c *PnChatCenter) UseWebSocket(app *fiber.App) {
 			return ctx.Status(fiber.StatusUnauthorized).JSON(pageResp)
 		}
 
-		payload := token.Claims.(*authmodels.LoginClaims)
-		//log.Println("payload:================", payload)
-		//读取tokenlist
+		// 读取 tokenlist，使用带超时的请求上下文
 		db, err := core.GConfig.GetMainDB()
 		if err != nil {
 			return err
 		}
+		dbCtx, cancel := context.WithTimeout(ctx.Context(), wsDBTimeout)
+		defer cancel()
+
 		tokenList := models.SysTokenList{}
-		err = db.Get(&tokenList, "select * from db_sys_tokenlist where token_id=$1", payload.ID)
+		err = db.GetContext(dbCtx, &tokenList, "select * from db_sys_tokenlist where token_id=$1", payload.ID)
 		if err != nil {
-			//log.Println(err)
 			pageResp := fiber.Map{
 				"code":    utils.Resp_code_loginFail10009,
 				"message": utils.RespCodeEnum(utils.Resp_code_loginFail10009).CodeParse(),
@@ -327,12 +806,12 @@ func (c *PnChatCenter) UseWebSocket(app *fiber.App) {
 			return ctx.Status(fiber.StatusUnauthorized).JSON(pageResp)
 		}
 
-		//更新tokenList
-		tokenList.UpdatedAt = time.Now()
-		tokenList.Ip = ctx.IP() //只记地址,不带端口;和鉴权中间件是同一个取法
-		_, err = db.Exec("update db_sys_tokenlist set updated_at=$1,ip=$2 where token_id=$3", time.Now(), tokenList.Ip, payload.ID)
+		// 更新 tokenList；Ip 显式深拷贝，避免 websocket.Conn.capture 浅拷贝结构体后与 fasthttp 缓冲区产生悬垂引用
+		now := time.Now()
+		tokenList.UpdatedAt = now
+		tokenList.Ip = strings.Clone(ctx.IP()) // 只记地址，不带端口；和鉴权中间件是同一个取法
+		_, err = db.ExecContext(dbCtx, "update db_sys_tokenlist set updated_at=$1,ip=$2 where token_id=$3", now, tokenList.Ip, payload.ID)
 		if err != nil {
-			//log.Println(err)
 			pageResp := fiber.Map{
 				"code":    utils.Resp_code_loginFail10009,
 				"message": utils.RespCodeEnum(utils.Resp_code_loginFail10009).CodeParse(),
@@ -340,52 +819,27 @@ func (c *PnChatCenter) UseWebSocket(app *fiber.App) {
 			return ctx.Status(fiber.StatusUnauthorized).JSON(pageResp)
 		}
 
-		//ws不需要页面权限判断
+		// ws 不需要页面权限判断
 		tokenList.UserMenuSet = []string{}
-		//tokenList.UserPowerSet = []string{}
 
-		// IsWebSocketUpgrade returns true if the client
-		// requested upgrade to the WebSocket protocol.
 		if websocket.IsWebSocketUpgrade(ctx) {
-			//SecWebsocketProtocol
-			ctx.Response().Header.Set(SecWebsocketProtocol, AccessToken)
+			// 仅当客户端经由 Sec-Websocket-Protocol 传递时才按 RFC 6455 回显协议名；Bearer 方式不向响应头回显令牌
+			if usedSubProto {
+				ctx.Response().Header.Set(SecWebsocketProtocol, subProtoToken)
+			}
 			ctx.Locals("allowed", true)
 			ctx.Locals("tokenList", tokenList)
 			return ctx.Next()
 		}
 
-		//return fiber.ErrUpgradeRequired
 		return ctx.SendStatus(fiber.StatusUpgradeRequired)
-	})
+	}
 
-	go c.runHub()
+	if err := c.Start(core.GConfig.Tasks); err != nil {
+		log.Errorf("启动 WebSocket Hub 失败: %v", err)
+	}
 
-	app.Get("/ws", websocket.New(func(con *websocket.Conn) {
-		// When the function returns, unregister the client and close the connection
-		defer func() {
-			c.unregister <- con
-			con.Close()
-		}()
-
-		// Register the client
-		c.register <- con
-
-		for {
-			messageType, message, err := con.ReadMessage()
-			if err != nil {
-				if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
-					log.Println("read error:", err)
-				}
-				return // Calls the deferred function, i.e. closes the connection on error
-			}
-
-			if messageType == websocket.TextMessage {
-				// Broadcast the received message
-				c.broadcast <- string(message)
-			} else {
-				log.Println("websocket message received of type", messageType)
-			}
-		}
+	app.Get("/ws", wsAuth, websocket.New(func(con *websocket.Conn) {
+		c.serveConn(con)
 	}))
-
 }

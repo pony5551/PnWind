@@ -30,28 +30,30 @@ import (
 // -------------------------------------------------------------------------
 
 type SysConfig struct {
-	ProcessDone     chan bool
-	Conf            *viper.Viper
-	DeviceId        int64 // 节点号（0 到 1023）：Boot 第 1 步按它创建雪花 ID 生成器
-	ServerAddr      string
-	ProxyProtocol   bool     // PROXY 协议：服务前面有负载均衡时，用它取得真实的客户端地址,开启后只采用来自 ProxyTrusted 这些网段的 PROXY 头，其他来源的一律忽略，防止伪造来源地址。
-	ProxyTrusted    []string // 可信代理的 IP 或网段（例如 10.0.0.0/8）：只采用它们发来的 PROXY 协议头
-	PprofAddr       string   // 性能剖析（pprof）的监听地址（例如 127.0.0.1:6060）：空着不开；单独一个端口，只能是本机地址
-	SysApiEnabled   bool
-	OpenDataDelete  bool
-	Debug           bool
-	Fiber           fiber.Config
-	IdGen           *pnlibs.PnIDGenerator                                     // 雪花 ID 生成器，Boot 第 1 步按 DeviceId 创建，在这之前是 nil
-	Tasks           *pntask.Manager                                           // 任务管理：定时任务和常驻的后台协程（见 pntask）；退出时 Boot 一直等它们结束
-	DbPool          *pnlibs.PnObjects[string, *database.DBConn]               //数据连接池
-	PagePool        *pnlibs.PnObjects[string, *pnlibs.PnObjects[string, any]] // 页面对象池，每组路由一个，key 为路由的名字
-	Routers         []router.Router
-	Services        []service.Service                 // 服务插件：随进程启动和退出的独立功能（见 core/service）；开始接收连接之前，Boot 按顺序调它们的 Setup
-	SysConfigCache  *pnlibs.PnObjects[string, string] // 系统参数缓存：参数表读进内存的一份，key 为 "分组.参数名"，例如 web.pageSize
-	PreSetup        func(app *fiber.App)              // 中间件注册钩子，在业务路由之前执行
-	Setup           func(app *fiber.App)              // 兜底路由钩子，在业务路由之后执行
-	SetupViewEngine func(e any)
-	SysExtension    *pnlibs.PnObjects[string, any] // 系统扩展：由各个模块自己定义的结构体，Boot 里按模块的顺序建好放进来，供模块间互相调用
+	ProcessDone      chan bool
+	Conf             *viper.Viper
+	DeviceId         int64 // 节点号（0 到 1023）：Boot 第 1 步按它创建雪花 ID 生成器
+	ServerAddr       string
+	ProxyProtocol    bool     // PROXY 协议：服务前面有负载均衡时，用它取得真实的客户端地址,开启后只采用来自 ProxyTrusted 这些网段的 PROXY 头，其他来源的一律忽略，防止伪造来源地址。
+	ProxyTrusted     []string // 可信代理的 IP 或网段（例如 10.0.0.0/8）：只采用它们发来的 PROXY 协议头
+	TrustProxyHeader string   // 可选的 L7 HTTP 反向代理真实 IP 头（如 X-Forwarded-For、X-Real-IP）；开启时必须同时配置合法的 TrustedProxies，且不可与 ProxyProtocol 同时开启
+	TrustedProxies   []string // L7 反向代理可信 IP 或网段清单（例如 10.0.0.0/8、127.0.0.1/32）：只信任清单内代理发来的 TrustProxyHeader
+	PprofAddr        string   // 性能剖析（pprof）的监听地址（例如 127.0.0.1:6060）：空着不开；单独一个端口，只能是本机地址
+	SysApiEnabled    bool
+	OpenDataDelete   bool
+	Debug            bool
+	Fiber            fiber.Config
+	IdGen            *pnlibs.PnIDGenerator                                     // 雪花 ID 生成器，Boot 第 1 步按 DeviceId 创建，在这之前是 nil
+	Tasks            *pntask.Manager                                           // 任务管理：定时任务和常驻的后台协程（见 pntask）；退出时 Boot 一直等它们结束
+	DbPool           *pnlibs.PnObjects[string, *database.DBConn]               //数据连接池
+	PagePool         *pnlibs.PnObjects[string, *pnlibs.PnObjects[string, any]] // 页面对象池，每组路由一个，key 为路由的名字
+	Routers          []router.Router
+	Services         []service.Service                 // 服务插件：随进程启动和退出的独立功能（见 core/service）；开始接收连接之前，Boot 按顺序调它们的 Setup
+	SysConfigCache   *pnlibs.PnObjects[string, string] // 系统参数缓存：参数表读进内存的一份，key 为 "分组.参数名"，例如 web.pageSize
+	PreSetup         func(app *fiber.App)              // 中间件注册钩子，在业务路由之前执行
+	Setup            func(app *fiber.App)              // 兜底路由钩子，在业务路由之后执行
+	SetupViewEngine  func(e any)
+	SysExtension     *pnlibs.PnObjects[string, any] // 系统扩展：由各个模块自己定义的结构体，Boot 里按模块的顺序建好放进来，供模块间互相调用
 }
 
 // LoadConfig 读取配置文件 path（例如 ./conf/dbconfig.json），放进 c.Conf。
@@ -91,8 +93,10 @@ func (c *SysConfig) initIdGen() error {
 
 // 解析数据库配置：dbs 下每一项是一个库，逐个连接，放进 DbPool。
 // 写错的、连不上的不在第一个就停，全部看完一起返回：启动一次就知道一共有哪几处要改。
+// 只要有任意一个库失败，就把本次已成功打开的连接全部关闭并移除，避免调用方重试或单测中泄漏连接池。
 func (c *SysConfig) dbsParser(dbsMap map[string]any) error {
 	var errs []error
+	var opened []string
 	for _, k := range slices.Sorted(maps.Keys(dbsMap)) { // 按库的标签排好再连：顺序固定，同一个故障每次的结果一样
 		v2, isOk := dbsMap[k].(map[string]any)
 		if !isOk {
@@ -105,16 +109,25 @@ func (c *SysConfig) dbsParser(dbsMap map[string]any) error {
 		// 各项按路径从 viper 取，不从 v2 里取：v2 的键全是小写，值的类型跟着配置文件走（JSON 的数字是 float64）；
 		// viper 取出来统一成字符串、整数，没写的是空串、0，不会因为少写一项、把端口写成数字就 panic
 		get := func(name string) string { return c.Conf.GetString("dbs." + k + "." + name) }
+		// 可选的 PostgreSQL 单句超时（毫秒）：不配置或 <= 0 时不限制（与 PG 原生 statement_timeout=0 语义一致）；配置为正整数时写入连接串
+		stmtTimeoutMs := c.Conf.GetInt("dbs." + k + ".statementTimeoutMs")
+		if stmtTimeoutMs < 0 {
+			stmtTimeoutMs = 0
+		}
 		dbc := database.DBConn{DBConf: database.DBConfig{
-			DBTag:      k,
-			DBDriver:   get("DBDriver"),
-			DBHost:     get("DBHost"),
-			DBPort:     get("DBPort"),
-			DBUser:     get("DBUser"),
-			DBPass:     get("DBPass"),
-			DBName:     get("DBName"),
-			MaxConnNum: c.Conf.GetInt("dbs." + k + ".maxConnNum"), // 这两项可以不写：0 表示用默认值
-			MaxIdleNum: c.Conf.GetInt("dbs." + k + ".maxIdleNum"),
+			DBTag:              k,
+			DBDriver:           get("DBDriver"),
+			DBHost:             get("DBHost"),
+			DBPort:             get("DBPort"),
+			DBUser:             get("DBUser"),
+			DBPass:             get("DBPass"),
+			DBName:             get("DBName"),
+			MaxConnNum:         c.Conf.GetInt("dbs." + k + ".maxConnNum"), // 这两项可以不写：0 表示用默认值
+			MaxIdleNum:         c.Conf.GetInt("dbs." + k + ".maxIdleNum"), // 同上
+			StatementTimeoutMs: stmtTimeoutMs,
+			DBSSLMode:          get("DBSSLMode"),
+			DBSSLRootCert:      get("DBSSLRootCert"),
+			DBTLS:              c.Conf.GetBool("dbs." + k + ".DBTLS"),
 		}}
 		var missing []string
 		for _, item := range [][2]string{{"DBHost", dbc.DBConf.DBHost}, {"DBPort", dbc.DBConf.DBPort}, {"DBUser", dbc.DBConf.DBUser}, {"DBName", dbc.DBConf.DBName}} {
@@ -127,6 +140,13 @@ func (c *SysConfig) dbsParser(dbsMap map[string]any) error {
 			continue
 		}
 
+		if !database.IsLoopbackHost(dbc.DBConf.DBHost) {
+			if dbc.DBConf.DBDriver == "postgres" && (dbc.DBConf.DBSSLMode == "" || dbc.DBConf.DBSSLMode == "disable") {
+				log.Warnf("数据库 [%s] 连接非本机地址且未开启 TLS，生产环境建议配置 DBSSLMode=require 或 verify-full", k)
+			} else if dbc.DBConf.DBDriver == "clickhouse" && !dbc.DBConf.DBTLS {
+				log.Warnf("数据库 [%s] 连接非本机地址且未开启 TLS，生产环境建议配置 DBTLS=true", k)
+			}
+		}
 		log.Printf("连接数据库: [%s],[%s],[%s]", k, dbc.DBConf.DBDriver, dbc.DBConf.DBName)
 		db, err := dbc.DBOpen()
 		if err != nil {
@@ -135,6 +155,16 @@ func (c *SysConfig) dbsParser(dbsMap map[string]any) error {
 		}
 		dbc.DB = db
 		c.DbPool.Store(k, &dbc)
+		opened = append(opened, k)
+	}
+	if len(errs) > 0 {
+		// 只要有任何一个库初始化失败，回收本次已打开的连接池
+		for _, k := range opened {
+			if conn, ok := c.DbPool.Load(k); ok && conn != nil {
+				_ = conn.DBClose()
+			}
+			c.DbPool.Delete(k)
+		}
 	}
 	return errors.Join(errs...)
 }

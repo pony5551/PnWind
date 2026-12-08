@@ -312,8 +312,11 @@ func (m *Manager) fireDue() (wait time.Duration, skipped []string, stopped bool)
 			}
 			t.next = t.sched.next(now)
 		}
-		if d := t.next.Sub(now); d < wait {
-			wait = d
+		// 若 t.next 已变为零值（五年内不再触发），跳过时间差计算，避免出现极大负值触发多余立即唤醒
+		if !t.next.IsZero() {
+			if d := t.next.Sub(now); d < wait {
+				wait = d
+			}
 		}
 	}
 	return wait, skipped, false

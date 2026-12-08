@@ -19,9 +19,9 @@ func (c *SysTokenListCont) Page_list(pnctx *pncontext.PnContext) error {
 	}
 	dataRoot := new(SysTokenListListRoot)
 	dataRoot.Data.List = []SysTokenListListItem{}
-	dataRoot.Data.PageSize = sParams.PageSize
-	dataRoot.Data.CurrentPage = sParams.CurrentPage
-	c.SVC.ReadList(pnctx, dataRoot, sParams)
+	if err := c.SVC.ReadList(pnctx, dataRoot, sParams); err != nil {
+		return err
+	}
 	return pnctx.RespOK(dataRoot.Data, "")
 }
 

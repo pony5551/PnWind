@@ -1,16 +1,17 @@
 package sysmgr
 
 import (
+	"database/sql"
+	"errors"
 	"fmt"
+
 	"github.com/pony5551/PnWind/core/pageservice"
 	"github.com/pony5551/PnWind/core/pncontext"
-	log "github.com/pony5551/PnWind/core/pnlogrus"
 	"github.com/pony5551/PnWind/core/util"
 	"github.com/pony5551/PnWind/syscore/utils"
 	"github.com/pony5551/PnWind/sysmgr/models"
-	"strconv"
-	"strings"
 
+	"github.com/jmoiron/sqlx"
 	pg "github.com/lib/pq"
 )
 
@@ -30,28 +31,37 @@ type SysAdminListRoot struct {
 	Data SysAdminListData
 }
 
-// ReadList 查询用户列表（分页）
-func (c *SysAdminService) ReadList(pnctx *pncontext.PnContext, dataRoot *SysAdminListRoot, params models.SysAdminSearchParams) {
+// ReadList 查询用户列表（分页），结合服务端可信 DataScope 实施部门隔离，所有数据库错误向上返回给 ErrorHandler。
+func (c *SysAdminService) ReadList(pnctx *pncontext.PnContext, dataRoot *SysAdminListRoot, params models.SysAdminSearchParams) error {
 	if pnctx.DB == nil {
-		return
+		return fmt.Errorf("数据库连接未初始化")
 	}
-	if params.PageSize == 0 {
-		params.PageSize = 20
-	}
-	if params.CurrentPage == 0 {
-		params.CurrentPage = 1
-	}
-	nOffset := (params.PageSize * params.CurrentPage) - params.PageSize
-	dbParams := map[string]interface{}{
-		"pageSize": params.PageSize,
-		"offset":   nOffset,
+	limit, offset := params.Normalize(models.DefaultPageSize)
+	dbParams := map[string]any{
+		"pageSize": limit,
+		"offset":   offset,
 	}
 
-	//超级管理员可见全部用户(含已删除),其他用户仅见未删除
+	ctx, cancel := pnctx.DBContext()
+	defer cancel()
+
+	// 解析服务端可信部门可见范围（绝不信任客户端入参代替服务端权限过滤）
+	scope, err := utils.ResolveAdminScope(ctx, pnctx.DB, pnctx)
+	if err != nil {
+		return err
+	}
+
+	// 超级管理员可见全部用户(含已删除)，其他用户仅见未删除且处于其可见部门范围内的数据
 	strWhere := " WHERE deleted_at IS NULL"
-	if pnctx.TokenList != nil && pnctx.TokenList.GetUserId() == "superadmin" {
+	if scope.IsSuperAdmin {
 		strWhere = " WHERE 1=1"
 	}
+	scopeClause, err := utils.ScopeDeptClause(scope, "dept_id", dbParams)
+	if err != nil {
+		return err
+	}
+	strWhere += scopeClause
+
 	if params.Username != "" {
 		dbParams["username"] = utils.EscapeLikeParam(params.Username)
 		strWhere += ` AND (username LIKE :username ESCAPE '\' OR real_name LIKE :username ESCAPE '\')`
@@ -70,183 +80,455 @@ func (c *SysAdminService) ReadList(pnctx *pncontext.PnContext, dataRoot *SysAdmi
 	}
 
 	// 查询总数
-	strSQL1 := "SELECT COUNT(*) AS totalrecord FROM db_sys_admin" + strWhere
-	rows1, err := pnctx.DB.NamedQuery(strSQL1, dbParams)
+	strSQL1 := "SELECT COUNT(*) FROM db_sys_admin" + strWhere
+	total, err := utils.NamedCount(ctx, pnctx.DB, strSQL1, dbParams)
 	if err != nil {
-		log.Errorln(err)
-		return
+		return err
 	}
-	defer rows1.Close()
-	for rows1.Next() {
-		sl, err := rows1.SliceScan()
-		if err != nil {
-			continue
-		}
-		dataRoot.Data.Total = uint64(sl[0].(int64))
-	}
+	dataRoot.Data.Total = total
 
 	// 查询列表
 	strSQL := "SELECT id, user_id, username, real_name, gender, avatar, dept_id, " +
 		"roles, phone, email, status, created_at, deleted_at " +
 		"FROM db_sys_admin" + strWhere +
 		" ORDER BY id DESC LIMIT :pageSize OFFSET :offset"
-	rows, err := pnctx.DB.NamedQuery(strSQL, dbParams)
+	rows, err := pnctx.DB.NamedQueryContext(ctx, strSQL, dbParams)
 	if err != nil {
-		log.Errorln(err)
-		return
+		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var v models.SysAdmin
 		if err = rows.StructScan(&v); err != nil {
-			log.Errorln(err)
-			return
+			return err
 		}
 		dataRoot.Data.List = append(dataRoot.Data.List, v)
 	}
+	if err = rows.Err(); err != nil {
+		return err
+	}
 	dataRoot.Data.PageSize = params.PageSize
 	dataRoot.Data.CurrentPage = params.CurrentPage
+	return nil
 }
 
-// Insert 新增用户
-func (c *SysAdminService) Insert(pnctx *pncontext.PnContext, form *models.SysAdminForm) (err error) {
-	// 生成 user_id
-	type maxRow struct {
-		MaxId int64 `db:"maxid"`
+// Insert 新增用户：
+//   - 使用数据库序列 db_sys_admin_id_seq 原子分配主键与 user_id，杜绝并发新增撞键；
+//   - 校验头像白名单、服务端部门可见范围及 RBAC 角色可分配性（防越级赋权）；
+//   - 未填写密码时使用 crypto/rand 生成 16 位高熵随机密码（取代可预测的 userId+"888"），
+//     并对前端约定的三重 MD5 串再做服务端 bcrypt 加盐慢哈希后入库；返回仅展示一次的随机初始密码（自定义密码时返回空串）。
+func (c *SysAdminService) Insert(pnctx *pncontext.PnContext, form *models.SysAdminForm) (generatedPwd string, err error) {
+	if err = ValidateAvatar(form.Avatar); err != nil {
+		return "", err
 	}
-	var mr maxRow
-	_ = pnctx.DB.Get(&mr, "SELECT COALESCE(MAX(id),100000) AS maxid FROM db_sys_admin")
-	userId := fmt.Sprintf("u%d", mr.MaxId+1)
-
-	// 密码：三重 MD5（默认 userId+"888"）
-	pass := form.Password
-	if pass == "" {
-		pass = userId + "888"
-	}
-	hashed := util.Md5(util.Md5(util.Md5(pass)))
-
 	roles := []string(form.Roles)
 	if roles == nil {
 		roles = []string{}
 	}
 
-	// 创建时间 created_at 由表上的默认值填
-	_, err = pnctx.DB.Exec(
-		`INSERT INTO db_sys_admin
-		(roles, user_id, username, real_name, gender, password,
-		 phone, email, status, avatar, dept_id, created_ip)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
-		pg.Array(roles), userId, form.Username, form.RealName, form.Gender, hashed,
-		form.Phone, form.Email, form.Status, form.Avatar, form.DeptId, pnctx.IP(),
-	)
-	return c.dupErr(err)
+	pass := form.Password
+	if pass == "" {
+		generatedPwd, err = utils.RandomPassword(16)
+		if err != nil {
+			return "", err
+		}
+		pass = generatedPwd
+	}
+	// 与前端登录协议保持兼容：前端提交明文的三重 MD5，服务端对其再做随机盐 bcrypt 慢哈希入库
+	clientHash := util.Md5(util.Md5(util.Md5(pass)))
+	storedHash, err := utils.HashPassword(clientHash)
+	if err != nil {
+		return "", err
+	}
+
+	err = pnctx.Tx(func(tx *sqlx.Tx) error {
+		ctx, cancel := pnctx.DBContext()
+		defer cancel()
+
+		scope, err := utils.ResolveAdminScope(ctx, tx, pnctx)
+		if err != nil {
+			return err
+		}
+		if !utils.CheckDeptInScope(scope, form.DeptId) {
+			return pncontext.NewError(utils.Resp_code_authFail30002, "无权在超出自身部门范围的部门下新增管理员")
+		}
+		if err := ensureRolesAssignable(ctx, tx, pnctx, 0, roles); err != nil {
+			return err
+		}
+
+		var nextId int64
+		if err := tx.GetContext(ctx, &nextId, "SELECT nextval('db_sys_admin_id_seq')"); err != nil {
+			return err
+		}
+		userId := fmt.Sprintf("u%d", nextId)
+
+		// 创建时间 created_at 由表上的默认值填；显式写入与序列一致的 id 和 user_id
+		_, err = tx.ExecContext(ctx,
+			`INSERT INTO db_sys_admin
+			(id, roles, user_id, username, real_name, gender, password,
+			 phone, email, status, avatar, dept_id, created_ip)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+			nextId, pg.Array(roles), userId, form.Username, form.RealName, form.Gender, storedHash,
+			form.Phone, form.Email, form.Status, form.Avatar, form.DeptId, pnctx.IP(),
+		)
+		return c.dupErr(err)
+	})
+	if err != nil {
+		return "", err
+	}
+	return generatedPwd, nil
 }
 
-// dupErr 用户名和别的管理员重复时，换成说得出原因的提示；别的错误原样返回
+// dupErr 用户名或用户编号与别的管理员重复时，换成说得出原因的提示；别的错误原样返回
 func (c *SysAdminService) dupErr(err error) error {
-	return utils.DupErr(err, map[string]string{"db_sys_admin_username_key": "用户名已存在"})
+	return utils.DupErr(err, map[string]string{
+		"db_sys_admin_username_key": "用户名已存在",
+		"db_sys_admin_user_id_key":  "用户编号冲突，请重试",
+	})
 }
 
-// Update 修改用户（不更改密码）
-func (c *SysAdminService) Update(pnctx *pncontext.PnContext, form *models.SysAdminForm) (err error) {
+// Update 修改用户（不更改密码）：
+//   - 事务内行锁读取原记录，保护 superadmin 不被非超管修改，校验原/新部门均在 DataScope 内；
+//   - 若请求尝试修改 roles，须额外持有 m_sysadmin:rolesave 权限并通过 RBAC 子集守卫，防借编辑接口越权提权；
+//   - 若请求尝试修改 status，须额外持有 m_sysadmin:switch 权限且禁止停用 superadmin；
+//   - 状态变为非启用或角色变更时，在同一事务内立即吊销旧令牌并在提交后踢断对应 WebSocket 会话。
+func (c *SysAdminService) Update(pnctx *pncontext.PnContext, form *models.SysAdminForm) error {
 	if form.Id <= 0 {
 		return fmt.Errorf("id不能为空")
 	}
+	if err := ValidateAvatar(form.Avatar); err != nil {
+		return err
+	}
 	roles := []string(form.Roles)
 	if roles == nil {
 		roles = []string{}
 	}
-	_, err = pnctx.DB.Exec(
-		`UPDATE db_sys_admin SET
-		 username=$1, real_name=$2, gender=$3,
-		 phone=$4, email=$5, status=$6,
-		 roles=$7, avatar=$8, dept_id=$9
-		 WHERE id=$10`,
-		form.Username, form.RealName, form.Gender,
-		form.Phone, form.Email, form.Status,
-		pg.Array(roles), form.Avatar, form.DeptId,
-		form.Id,
-	)
-	err = c.dupErr(err)
-	if err == nil && form.Status != 1 {
-		err = c.dropTokens(pnctx, form.Id)
+
+	var kicked []string
+	err := pnctx.Tx(func(tx *sqlx.Tx) error {
+		ctx, cancel := pnctx.DBContext()
+		defer cancel()
+
+		type adminSnap struct {
+			UserId string         `db:"user_id"`
+			DeptId int64          `db:"dept_id"`
+			Status int            `db:"status"`
+			Roles  pg.StringArray `db:"roles"`
+		}
+		var cur adminSnap
+		if err := tx.GetContext(ctx, &cur, "SELECT user_id, dept_id, status, roles FROM db_sys_admin WHERE id=$1 FOR UPDATE", form.Id); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return pncontext.NewError(utils.Resp_code_paramParsel20002, "管理员不存在")
+			}
+			return err
+		}
+
+		// 保护 superadmin 及权限高于当前操作者的管理员账号不被越权修改
+		if err := ensureNotProtectedAdmin(ctx, tx, pnctx, []int64{form.Id}, true); err != nil {
+			return err
+		}
+
+		scope, err := utils.ResolveAdminScope(ctx, tx, pnctx)
+		if err != nil {
+			return err
+		}
+		if !utils.CheckDeptInScope(scope, cur.DeptId) || !utils.CheckDeptInScope(scope, form.DeptId) {
+			return pncontext.NewError(utils.Resp_code_authFail30002, "无权操作超出自身部门范围的管理员")
+		}
+
+		rolesChanged := !sameStringSet(roles, []string(cur.Roles))
+		statusChanged := form.Status != cur.Status
+
+		if rolesChanged {
+			if cur.UserId == superAdminUserID {
+				return pncontext.NewError(utils.Resp_code_authFail30002, "超级管理员角色受保护，禁止修改")
+			}
+			if !callerHasPerm(pnctx, "m_sysadmin:rolesave") {
+				return pncontext.NewError(utils.Resp_code_authFail30002, "您没有修改管理员角色的权限")
+			}
+			if err := ensureRolesAssignable(ctx, tx, pnctx, form.Id, roles); err != nil {
+				return err
+			}
+		}
+		if statusChanged {
+			if cur.UserId == superAdminUserID && form.Status != 1 {
+				return pncontext.NewError(utils.Resp_code_authFail30002, "超级管理员账号受保护，禁止停用或禁用")
+			}
+			if !callerHasPerm(pnctx, "m_sysadmin:switch") {
+				return pncontext.NewError(utils.Resp_code_authFail30002, "您没有切换管理员状态的权限")
+			}
+		}
+
+		_, err = tx.ExecContext(ctx,
+			`UPDATE db_sys_admin SET
+			 username=$1, real_name=$2, gender=$3,
+			 phone=$4, email=$5, status=$6,
+			 roles=$7, avatar=$8, dept_id=$9
+			 WHERE id=$10`,
+			form.Username, form.RealName, form.Gender,
+			form.Phone, form.Email, form.Status,
+			pg.Array(roles), form.Avatar, form.DeptId,
+			form.Id,
+		)
+		if err = c.dupErr(err); err != nil {
+			return err
+		}
+		if form.Status != 1 || rolesChanged {
+			kicked, err = utils.DropAdminTokensByIDs(ctx, tx, form.Id)
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
-	return
+	utils.NotifyKickUsers(kicked)
+	return nil
 }
 
-// Delete 批量逻辑删除用户（deleted_at 记下删除时间；已经删除的不再改，留着第一次删除的时间）
-func (c *SysAdminService) Delete(pnctx *pncontext.PnContext, ids []int64) (err error) {
+// Delete 批量逻辑删除用户（deleted_at 记下删除时间；已经删除的不再改，留着第一次删除的时间）。
+// 保护 superadmin、校验部门数据范围，并在同一事务内吊销在线令牌与踢断 WS，使用 ANY($1) 参数化数组。
+func (c *SysAdminService) Delete(pnctx *pncontext.PnContext, ids []int64) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	idStrs := make([]string, len(ids))
-	for i, id := range ids {
-		idStrs[i] = strconv.FormatInt(id, 10)
+	var kicked []string
+	err := pnctx.Tx(func(tx *sqlx.Tx) error {
+		ctx, cancel := pnctx.DBContext()
+		defer cancel()
+
+		if err := ensureNotProtectedAdmin(ctx, tx, pnctx, ids, false); err != nil {
+			return err
+		}
+		scope, err := utils.ResolveAdminScope(ctx, tx, pnctx)
+		if err != nil {
+			return err
+		}
+		if !scope.Unrestricted {
+			var deptIDs []int64
+			if err := tx.SelectContext(ctx, &deptIDs, "SELECT dept_id FROM db_sys_admin WHERE id = ANY($1)", pg.Array(ids)); err != nil {
+				return err
+			}
+			for _, d := range deptIDs {
+				if !utils.CheckDeptInScope(scope, d) {
+					return pncontext.NewError(utils.Resp_code_authFail30002, "无权删除超出自身部门范围的管理员")
+				}
+			}
+		}
+
+		if _, err := tx.ExecContext(ctx,
+			"UPDATE db_sys_admin SET deleted_at=CURRENT_TIMESTAMP WHERE deleted_at IS NULL AND id = ANY($1)",
+			pg.Array(ids),
+		); err != nil {
+			return err
+		}
+		kicked, err = utils.DropAdminTokensByIDs(ctx, tx, ids...)
+		return err
+	})
+	if err != nil {
+		return err
 	}
-	_, err = pnctx.DB.Exec(
-		fmt.Sprintf("UPDATE db_sys_admin SET deleted_at=CURRENT_TIMESTAMP WHERE deleted_at IS NULL AND id IN (%s)", strings.Join(idStrs, ",")),
-	)
-	if err == nil {
-		err = c.dropTokens(pnctx, ids...)
-	}
-	return
+	utils.NotifyKickUsers(kicked)
+	return nil
 }
 
-// SwitchState 切换用户启用/停用状态
-func (c *SysAdminService) SwitchState(pnctx *pncontext.PnContext, id int64, state int) (err error) {
-	_, err = pnctx.DB.Exec("UPDATE db_sys_admin SET status=$1 WHERE id=$2", state, id)
-	if err == nil && state != 1 {
-		err = c.dropTokens(pnctx, id)
+// SwitchState 切换用户启用/停用状态：保护 superadmin、校验部门范围；停用时在同一事务内使既有令牌与 WS 立即失效。
+func (c *SysAdminService) SwitchState(pnctx *pncontext.PnContext, id int64, state int) error {
+	var kicked []string
+	err := pnctx.Tx(func(tx *sqlx.Tx) error {
+		ctx, cancel := pnctx.DBContext()
+		defer cancel()
+
+		if err := ensureNotProtectedAdmin(ctx, tx, pnctx, []int64{id}, false); err != nil {
+			return err
+		}
+		scope, err := utils.ResolveAdminScope(ctx, tx, pnctx)
+		if err != nil {
+			return err
+		}
+		if !scope.Unrestricted {
+			var deptID int64
+			if err := tx.GetContext(ctx, &deptID, "SELECT dept_id FROM db_sys_admin WHERE id=$1", id); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return pncontext.NewError(utils.Resp_code_paramParsel20002, "管理员不存在")
+				}
+				return err
+			}
+			if !utils.CheckDeptInScope(scope, deptID) {
+				return pncontext.NewError(utils.Resp_code_authFail30002, "无权切换超出自身部门范围的管理员状态")
+			}
+		}
+
+		if _, err := tx.ExecContext(ctx, "UPDATE db_sys_admin SET status=$1 WHERE id=$2", state, id); err != nil {
+			return err
+		}
+		if state != 1 {
+			kicked, err = utils.DropAdminTokensByIDs(ctx, tx, id)
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
-	return
+	utils.NotifyKickUsers(kicked)
+	return nil
 }
 
-// dropTokens 删掉这些管理员的令牌行：他们已经登录的令牌立刻失效。
-// 管理员不再是启用状态（status 不是 1）或者被删除之后调：鉴权只查令牌表，不删的话旧令牌能一直用到过期。
-// 先改管理员表、再删令牌：这中间来登录的已经被拒了，不会留下新令牌。
-func (c *SysAdminService) dropTokens(pnctx *pncontext.PnContext, ids ...int64) error {
-	_, err := pnctx.DB.Exec(`DELETE FROM db_sys_tokenlist WHERE user_type=1
-		AND user_id IN (SELECT user_id FROM db_sys_admin WHERE id = ANY($1))`, pg.Array(ids)) // user_type 1 = 管理员
-	return err
-}
-
-// ResetPwd 重置用户的登录密码、二次密码：给了哪个改哪个，空串的不动
-// 两个值都由前端完成三重 MD5 后提交（与登录比对、用户管理页重置密码口径一致），此处直接入库不再加密
-func (c *SysAdminService) ResetPwd(pnctx *pncontext.PnContext, id int64, newPwd, newPwd2 string) (err error) {
+// ResetPwd 重置用户的登录密码、二次密码：给了哪个改哪个，空串的不动。
+// 两个值由前端提交三重 MD5 串，服务端统一经 bcrypt 加盐慢哈希入库，并在同一事务内立即吊销该管理员的既有在线会话。
+func (c *SysAdminService) ResetPwd(pnctx *pncontext.PnContext, id int64, newPwd, newPwd2 string) error {
 	if newPwd == "" && newPwd2 == "" {
 		return fmt.Errorf("密码不能为空")
 	}
-	_, err = pnctx.DB.Exec(`UPDATE db_sys_admin SET password=COALESCE(NULLIF($1,''),password),
-		password2=COALESCE(NULLIF($2,''),password2) WHERE id=$3`, newPwd, newPwd2, id)
-	return
+	var hashed1, hashed2 string
+	var err error
+	if newPwd != "" {
+		hashed1, err = utils.HashPassword(newPwd)
+		if err != nil {
+			return pncontext.NewError(utils.Resp_code_paramParsel20002, err.Error())
+		}
+	}
+	if newPwd2 != "" {
+		hashed2, err = utils.HashPassword(newPwd2)
+		if err != nil {
+			return pncontext.NewError(utils.Resp_code_paramParsel20002, err.Error())
+		}
+	}
+
+	var kicked []string
+	err = pnctx.Tx(func(tx *sqlx.Tx) error {
+		ctx, cancel := pnctx.DBContext()
+		defer cancel()
+
+		// superadmin 密码仅允许本人重置，严禁次级管理员接管超管
+		if err := ensureNotProtectedAdmin(ctx, tx, pnctx, []int64{id}, true); err != nil {
+			return err
+		}
+		scope, err := utils.ResolveAdminScope(ctx, tx, pnctx)
+		if err != nil {
+			return err
+		}
+		if !scope.Unrestricted {
+			var deptID int64
+			if err := tx.GetContext(ctx, &deptID, "SELECT dept_id FROM db_sys_admin WHERE id=$1", id); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return pncontext.NewError(utils.Resp_code_paramParsel20002, "管理员不存在")
+				}
+				return err
+			}
+			if !utils.CheckDeptInScope(scope, deptID) {
+				return pncontext.NewError(utils.Resp_code_authFail30002, "无权重置超出自身部门范围的管理员密码")
+			}
+		}
+
+		if _, err := tx.ExecContext(ctx, `UPDATE db_sys_admin SET password=COALESCE(NULLIF($1,''),password),
+			password2=COALESCE(NULLIF($2,''),password2) WHERE id=$3`, hashed1, hashed2, id); err != nil {
+			return err
+		}
+		// 改密后立即吊销所有旧令牌与在线 WebSocket 连接
+		kicked, err = utils.DropAdminTokensByIDs(ctx, tx, id)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	utils.NotifyKickUsers(kicked)
+	return nil
 }
 
-// SetAvatar 保存 base64 头像
-func (c *SysAdminService) SetAvatar(pnctx *pncontext.PnContext, id int64, avatar string) (err error) {
-	_, err = pnctx.DB.Exec("UPDATE db_sys_admin SET avatar=$1 WHERE id=$2", avatar, id)
-	return
+// SetAvatar 保存 base64 头像（校验图片格式白名单、保护 superadmin 及部门数据范围）
+func (c *SysAdminService) SetAvatar(pnctx *pncontext.PnContext, id int64, avatar string) error {
+	if err := ValidateAvatar(avatar); err != nil {
+		return err
+	}
+	ctx, cancel := pnctx.DBContext()
+	defer cancel()
+
+	if err := ensureNotProtectedAdmin(ctx, pnctx.DB, pnctx, []int64{id}, true); err != nil {
+		return err
+	}
+	scope, err := utils.ResolveAdminScope(ctx, pnctx.DB, pnctx)
+	if err != nil {
+		return err
+	}
+	if !scope.Unrestricted {
+		var deptID int64
+		if err := pnctx.DB.GetContext(ctx, &deptID, "SELECT dept_id FROM db_sys_admin WHERE id=$1", id); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return pncontext.NewError(utils.Resp_code_paramParsel20002, "管理员不存在")
+			}
+			return err
+		}
+		if !utils.CheckDeptInScope(scope, deptID) {
+			return pncontext.NewError(utils.Resp_code_authFail30002, "无权修改超出自身部门范围的管理员头像")
+		}
+	}
+
+	_, err = pnctx.DB.ExecContext(ctx, "UPDATE db_sys_admin SET avatar=$1 WHERE id=$2", avatar, id)
+	return err
 }
 
-// RoleSave 保存用户角色分配（更新 roles TEXT[]）
-func (c *SysAdminService) RoleSave(pnctx *pncontext.PnContext, id int64, roles []string) (err error) {
+// RoleSave 保存用户角色分配（更新 roles TEXT[]）：
+// 保护 superadmin、校验部门范围与 RBAC 子集可分配性，并在同一事务内立即吊销目标管理员旧令牌与 WS。
+func (c *SysAdminService) RoleSave(pnctx *pncontext.PnContext, id int64, roles []string) error {
 	if roles == nil {
 		roles = []string{}
 	}
-	_, err = pnctx.DB.Exec("UPDATE db_sys_admin SET roles=$1 WHERE id=$2", pg.Array(roles), id)
-	return
+	var kicked []string
+	err := pnctx.Tx(func(tx *sqlx.Tx) error {
+		ctx, cancel := pnctx.DBContext()
+		defer cancel()
+
+		if err := ensureNotProtectedAdmin(ctx, tx, pnctx, []int64{id}, false); err != nil {
+			return err
+		}
+		scope, err := utils.ResolveAdminScope(ctx, tx, pnctx)
+		if err != nil {
+			return err
+		}
+		if !scope.Unrestricted {
+			var deptID int64
+			if err := tx.GetContext(ctx, &deptID, "SELECT dept_id FROM db_sys_admin WHERE id=$1", id); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return pncontext.NewError(utils.Resp_code_paramParsel20002, "管理员不存在")
+				}
+				return err
+			}
+			if !utils.CheckDeptInScope(scope, deptID) {
+				return pncontext.NewError(utils.Resp_code_authFail30002, "无权分配超出自身部门范围的管理员角色")
+			}
+		}
+		if err := ensureRolesAssignable(ctx, tx, pnctx, id, roles); err != nil {
+			return err
+		}
+
+		if _, err := tx.ExecContext(ctx, "UPDATE db_sys_admin SET roles=$1 WHERE id=$2", pg.Array(roles), id); err != nil {
+			return err
+		}
+		kicked, err = utils.DropAdminTokensByIDs(ctx, tx, id)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	utils.NotifyKickUsers(kicked)
+	return nil
 }
 
 // RoleList 获取启用角色列表（用于前端下拉选择）
 // parentId > 0 时只返回指定上级角色的子角色，否则返回全部
 func (c *SysAdminService) RoleList(pnctx *pncontext.PnContext, parentId int64) (list []models.SysRoleSimple, err error) {
 	list = []models.SysRoleSimple{}
+	ctx, cancel := pnctx.DBContext()
+	defer cancel()
 	if parentId > 0 {
-		err = pnctx.DB.Select(&list,
-			"SELECT id, name, code FROM db_sys_role WHERE status=1 AND parent_id=$1 ORDER BY sort ASC, id ASC",
+		err = pnctx.DB.SelectContext(ctx, &list,
+			"SELECT id, name, code FROM db_sys_role WHERE status=1 AND parent_id=$1 ORDER BY sort ASC, id ASC LIMIT 10000",
 			parentId)
 	} else {
-		err = pnctx.DB.Select(&list,
-			"SELECT id, name, code FROM db_sys_role WHERE status=1 ORDER BY sort ASC, id ASC")
+		err = pnctx.DB.SelectContext(ctx, &list,
+			"SELECT id, name, code FROM db_sys_role WHERE status=1 ORDER BY sort ASC, id ASC LIMIT 10000")
 	}
 	return
 }
@@ -254,7 +536,9 @@ func (c *SysAdminService) RoleList(pnctx *pncontext.PnContext, parentId int64) (
 // DeptList 获取全部部门（前端自行构建树结构）
 func (c *SysAdminService) DeptList(pnctx *pncontext.PnContext) (list []models.SysDept, err error) {
 	list = []models.SysDept{}
-	err = pnctx.DB.Select(&list,
-		"SELECT id, parent_id, name, sort, status FROM db_sys_dept ORDER BY sort ASC, id ASC")
+	ctx, cancel := pnctx.DBContext()
+	defer cancel()
+	err = pnctx.DB.SelectContext(ctx, &list,
+		"SELECT id, parent_id, name, sort, status FROM db_sys_dept ORDER BY sort ASC, id ASC LIMIT 10000")
 	return
 }

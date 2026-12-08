@@ -10,9 +10,11 @@ type SysSysConfigValue struct {
 }
 
 func GetWebApiStatus(pnctx *pncontext.PnContext) (string, error) {
+	ctx, cancel := pnctx.DBContext()
+	defer cancel()
 	var configVal []SysSysConfigValue
 	strSQL := "select value from db_sys_config where sort='web' and key='apistatus'"
-	err := pnctx.DB.Select(&configVal, strSQL)
+	err := pnctx.DB.SelectContext(ctx, &configVal, strSQL)
 	if err != nil {
 		return "", err
 	}
@@ -23,9 +25,11 @@ func GetWebApiStatus(pnctx *pncontext.PnContext) (string, error) {
 }
 
 func GetWebVar(pnctx *pncontext.PnContext, key string) (string, error) {
+	ctx, cancel := pnctx.DBContext()
+	defer cancel()
 	var configVal []SysSysConfigValue
 	strSQL := "select value from db_sys_config where sort='web' and key=$1"
-	err := pnctx.DB.Select(&configVal, strSQL, key)
+	err := pnctx.DB.SelectContext(ctx, &configVal, strSQL, key)
 	if err != nil {
 		return "", err
 	}

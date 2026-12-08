@@ -1,6 +1,7 @@
 package sysmgr
 
 import (
+	"encoding/json"
 	"strconv"
 	"strings"
 	"time"
@@ -104,15 +105,23 @@ func (c *SysMenusCont) Page_add(pnctx *pncontext.PnContext) error {
 // fixAuths 整理表单里的权限标识 auths，新增、修改都先过它：
 // 没传、传的是 JSON 的 null，都存成 JSON 的空串 ""（和前端不填时传的一样）：这一列存了 NULL，
 // 读菜单时那一行读不出来，所有人的菜单就都取不到了；
-// 按钮（MenuType 3）的 name 取自 auths（去掉引号），所以按钮的 auths 不能没有、不能是空串。
+// 按钮（MenuType 3）的 auths 必须是合法 JSON 字符串，严格反序列化校验后赋给 name，拒绝数组/对象乱入。
 func fixAuths(dataForm *models.MenusForm) error {
 	if len(dataForm.Auths) == 0 || string(dataForm.Auths) == "null" {
 		dataForm.Auths = []byte(`""`)
 	}
 	if dataForm.MenuType == 3 {
-		dataForm.Name = strings.ReplaceAll(string(dataForm.Auths), `"`, ``)
-		if strings.TrimSpace(dataForm.Name) == "" {
+		var authStr string
+		if err := json.Unmarshal(dataForm.Auths, &authStr); err != nil {
+			return pncontext.NewError(utils.Resp_code_paramParsel20002, "按钮权限标识必须为合法字符串")
+		}
+		dataForm.Name = strings.TrimSpace(authStr)
+		if dataForm.Name == "" {
 			return pncontext.NewError(utils.Resp_code_paramParsel20002, "权限标识不能为空")
+		}
+		// 规范化回写为标准 JSON 字符串，防止残留空白或非法转义
+		if encoded, err := json.Marshal(dataForm.Name); err == nil {
+			dataForm.Auths = encoded
 		}
 	}
 	return nil

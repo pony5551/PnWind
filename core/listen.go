@@ -45,6 +45,28 @@ func listen(addr string, useProxy bool, trusted []string) (*readyListener, error
 	return &readyListener{Listener: ln, ready: make(chan struct{})}, nil
 }
 
+// parseTrustedPrefixes 解析并校验可信代理 IP/网段清单；ProxyProtocol 与 L7 TrustProxyHeader 共用同一套校验逻辑。
+// 清单为空或存在非法地址时返回错误，防止代理头伪造保护被静默绕过。
+func parseTrustedPrefixes(fieldName string, trusted []string) ([]netip.Prefix, error) {
+	if len(trusted) == 0 {
+		return nil, fmt.Errorf("没有配置 %s（可信代理的 IP 或网段）", fieldName)
+	}
+	prefixes := make([]netip.Prefix, len(trusted))
+	for i, s := range trusted {
+		p, err := netip.ParsePrefix(s)
+		if err != nil { // 不是网段，按单个 IP 算：只含它自己的网段
+			ip, ipErr := netip.ParseAddr(s)
+			if ipErr != nil {
+				return nil, fmt.Errorf("%s 里的 %q 不是合法的 IP 或网段，应当形如 10.0.0.8 或 10.0.0.0/8", fieldName, s)
+			}
+			ip = ip.Unmap()
+			p = netip.PrefixFrom(ip, ip.BitLen())
+		}
+		prefixes[i] = p
+	}
+	return prefixes, nil
+}
+
 // trustedPolicy 按可信代理的清单生成 PROXY 协议的连接策略：
 // 来自清单里的地址的连接，采用 PROXY 头里的客户端地址（没带头的照常按普通连接处理）；
 // 其他连接忽略 PROXY 头，按连接本身的地址处理。
@@ -53,18 +75,9 @@ func trustedPolicy(trusted []string) (proxyproto.ConnPolicyFunc, error) {
 	if len(trusted) == 0 {
 		return nil, errors.New("开启了 ProxyProtocol，但没有配置 ProxyTrusted（可信代理的 IP 或网段）")
 	}
-	prefixes := make([]netip.Prefix, len(trusted))
-	for i, s := range trusted {
-		p, err := netip.ParsePrefix(s)
-		if err != nil { // 不是网段，按单个 IP 算：只含它自己的网段
-			ip, ipErr := netip.ParseAddr(s)
-			if ipErr != nil {
-				return nil, fmt.Errorf("ProxyTrusted 里的 %q 不是合法的 IP 或网段，应当形如 10.0.0.8 或 10.0.0.0/8", s)
-			}
-			ip = ip.Unmap()
-			p = netip.PrefixFrom(ip, ip.BitLen())
-		}
-		prefixes[i] = p
+	prefixes, err := parseTrustedPrefixes("ProxyTrusted", trusted)
+	if err != nil {
+		return nil, err
 	}
 	return func(opts proxyproto.ConnPolicyOptions) (proxyproto.Policy, error) {
 		if tcp, isOk := opts.Upstream.(*net.TCPAddr); isOk {

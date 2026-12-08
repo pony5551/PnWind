@@ -83,6 +83,9 @@ func DefaultConfig() Config {
 	}
 }
 
+// epochMu 保护底层 snowflake 包全局变量 sf.Epoch 的并发写入。
+var epochMu sync.Mutex
+
 // NewPnIDGenerator 创建新的ID生成器
 func NewPnIDGenerator(config Config) (*PnIDGenerator, error) {
 	// 验证节点ID是否在有效范围内
@@ -90,13 +93,13 @@ func NewPnIDGenerator(config Config) (*PnIDGenerator, error) {
 		return nil, fmt.Errorf("%w: node ID %d is invalid", ErrInvalidNodeID, config.NodeID)
 	}
 
-	// 设置自定义epoch
+	// 持锁设置自定义 epoch 并创建节点，避免多实例并发初始化产生数据竞争
+	epochMu.Lock()
 	if config.Epoch > 0 {
 		sf.Epoch = config.Epoch
 	}
-
-	// 创建snowflake节点
 	node, err := sf.NewNode(config.NodeID)
+	epochMu.Unlock()
 	if err != nil {
 		return nil, fmt.Errorf("create snowflake node failed: %w", err)
 	}
@@ -266,9 +269,9 @@ func (g *PnIDGenerator) GetStats() map[string]any {
 		"retry_delay":          g.config.RetryDelay.String(),
 		"max_wait_time":        g.config.MaxWaitTime.String(),
 		"stopped":              atomic.LoadInt32(&g.stopped) == 1,
-		"generated_count":      g.metrics.GeneratedCount,
-		"error_count":          g.metrics.ErrorCount,
-		"clock_backward_count": g.metrics.ClockBackwardCount,
+		"generated_count":      atomic.LoadInt64(&g.metrics.GeneratedCount),
+		"error_count":          atomic.LoadInt64(&g.metrics.ErrorCount),
+		"clock_backward_count": atomic.LoadInt64(&g.metrics.ClockBackwardCount),
 		"last_generated_time":  g.metrics.LastGeneratedTime.Format(time.RFC3339),
 	}
 }

@@ -21,8 +21,8 @@ type SysLogOpt struct {
 // SysLogOptSearchParams 操作日志列表搜索参数。
 // 起止时间要带时区（例如 2026-11-15T00:00:00+08:00）：不带时区的话，数据库按它自己的时区去理解，和页面上选的差出几个小时
 type SysLogOptSearchParams struct {
-	CurrentPage uint64 `json:"currentPage" default:"1"`
-	PageSize    uint64 `json:"pageSize"    default:"100"`
+	CurrentPage int64  `json:"currentPage" default:"1"   validate:"gte=0,lte=100000" label:"当前页码"`
+	PageSize    int64  `json:"pageSize"    default:"100" validate:"gte=0,lte=1000"   label:"每页条数"`
 	UserType    int16  `json:"user_type"   validate:"oneof=0 1 2" label:"用户类型"` // 0 = 不过滤
 	UserId      string `json:"user_id"`
 	Type        string `json:"type"`

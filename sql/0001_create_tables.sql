@@ -8,8 +8,8 @@ CREATE TABLE db_sys_admin (
     id            bigint       NOT NULL DEFAULT nextval('db_sys_admin_id_seq'),
     user_id       varchar(50)  NOT NULL,               -- 管理员的用户 id，令牌表、操作日志表里记的就是它
     username      varchar(100) NOT NULL,               -- 登录名
-    password      varchar(50)  NOT NULL,
-    password2     varchar(50)  NOT NULL DEFAULT '',    -- 二次密码；空串表示没有单独设置，等同登录密码
+    password      varchar(255) NOT NULL,               -- 服务端 bcrypt 慢哈希摘要
+    password2     varchar(255) NOT NULL DEFAULT '',    -- 二次密码（bcrypt 摘要）；空串表示没有单独设置，等同登录密码
     real_name     varchar(100) NOT NULL DEFAULT '',
     gender        smallint     NOT NULL DEFAULT -1,
     avatar        text         NOT NULL DEFAULT '',

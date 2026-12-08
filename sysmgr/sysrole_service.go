@@ -1,9 +1,8 @@
 package sysmgr
 
 import (
-	"fmt"
-	"strconv"
-	"strings"
+	"database/sql"
+	"errors"
 
 	"github.com/pony5551/PnWind/core/pageservice"
 	"github.com/pony5551/PnWind/core/pncontext"
@@ -11,6 +10,7 @@ import (
 	"github.com/pony5551/PnWind/syscore/utils"
 	"github.com/pony5551/PnWind/sysmgr/models"
 
+	"github.com/jmoiron/sqlx"
 	pg "github.com/lib/pq"
 )
 
@@ -23,29 +23,52 @@ type SysRoleMenuSet struct {
 	MenuSet pg.StringArray `db:"menuset" json:"menuset"`
 }
 
-// MenuSetGet 获取角色已配置的菜单集合
-func (c *SysRoleService) MenuSetGet(pnctx *pncontext.PnContext, dataForm *models.DataIdForm, JsonItem interface{}) (err error) {
+// MenuSetGet 获取角色已配置的菜单集合（强类型参数消除裸类型断言）。
+func (c *SysRoleService) MenuSetGet(pnctx *pncontext.PnContext, dataForm *models.DataIdForm, out *SysRoleMenuSet) (err error) {
+	ctx, cancel := pnctx.DBContext()
+	defer cancel()
 	var role models.SysRole
-	if err = pnctx.DB.Get(&role, "select * from db_sys_role where id=$1", dataForm.Id); err != nil {
+	if err = pnctx.DB.GetContext(ctx, &role, "select * from db_sys_role where id=$1", dataForm.Id); err != nil {
 		return
 	}
-	JsonItem.(*SysRoleMenuSet).MenuSet = role.MenuSet
+	if out != nil {
+		out.MenuSet = role.MenuSet
+	}
 	return
 }
 
-// MenuSetSave 保存角色菜单权限配置。menuset 是空数组就是清空这个角色的全部权限
-func (c *SysRoleService) MenuSetSave(pnctx *pncontext.PnContext, dataForm *models.SysRole_MenuSetSaveForm) (err error) {
-	dbParams := util.StructToMap(*dataForm, "db")
-	_, err = pnctx.DB.NamedExec("UPDATE db_sys_role set menuset=:menuset where id=:id;", dbParams)
-	return err
+// MenuSetSave 保存角色菜单权限配置。menuset 是空数组就是清空这个角色的全部权限。
+// 事务内校验 RBAC 权限子集约束与目标角色可编辑性，并立即吊销持有该角色的在线令牌与 WS 会话使权限变更秒级生效。
+func (c *SysRoleService) MenuSetSave(pnctx *pncontext.PnContext, dataForm *models.SysRole_MenuSetSaveForm) error {
+	var kicked []string
+	err := pnctx.Tx(func(tx *sqlx.Tx) error {
+		ctx, cancel := pnctx.DBContext()
+		defer cancel()
+
+		if err := ensureRoleMenuAssignable(ctx, tx, pnctx, dataForm.Id, []string(dataForm.MenuSet)); err != nil {
+			return err
+		}
+		dbParams := util.StructToMap(*dataForm, "db")
+		if _, err := tx.NamedExecContext(ctx, "UPDATE db_sys_role set menuset=:menuset where id=:id;", dbParams); err != nil {
+			return err
+		}
+		var err error
+		kicked, err = utils.DropTokensByRoleIDs(ctx, tx, dataForm.Id)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	utils.NotifyKickUsers(kicked)
+	return nil
 }
 
-// ReadAll 查询所有角色（全量，不分页，前端自行处理树结构）
+// ReadAll 查询所有角色（全量，不分页，前端自行处理树结构），附带 LIMIT 10000 兜底防异常大表 OOM。
 func (c *SysRoleService) ReadAll(pnctx *pncontext.PnContext, list *[]models.SysRole, params models.SysRoleSearchParams) error {
 	if pnctx.DB == nil {
 		return nil
 	}
-	dbParams := map[string]interface{}{}
+	dbParams := map[string]any{}
 	strWhere := " WHERE 1=1"
 	if params.Name != "" {
 		dbParams["name"] = utils.EscapeLikeParam(params.Name)
@@ -59,8 +82,12 @@ func (c *SysRoleService) ReadAll(pnctx *pncontext.PnContext, list *[]models.SysR
 		dbParams["status"] = params.Status
 		strWhere += " AND status=:status"
 	}
-	strSQL := "SELECT * FROM db_sys_role" + strWhere + " ORDER BY parent_id ASC, sort ASC, id ASC"
-	rows, err := pnctx.DB.NamedQuery(strSQL, dbParams)
+	strSQL := "SELECT * FROM db_sys_role" + strWhere + " ORDER BY parent_id ASC, sort ASC, id ASC LIMIT 10000"
+
+	ctx, cancel := pnctx.DBContext()
+	defer cancel()
+
+	rows, err := pnctx.DB.NamedQueryContext(ctx, strSQL, dbParams)
 	if err != nil {
 		return err
 	}
@@ -72,16 +99,21 @@ func (c *SysRoleService) ReadAll(pnctx *pncontext.PnContext, list *[]models.SysR
 		}
 		*list = append(*list, v)
 	}
-	return nil
+	return rows.Err()
 }
 
 // Insert 新增角色。创建时间 created_at 由表上的默认值填
 func (c *SysRoleService) Insert(pnctx *pncontext.PnContext, dataForm *models.SysRoleForm) (err error) {
+	if !isSuperAdmin(pnctx) && dataForm.Code == superAdminRoleCode {
+		return pncontext.NewError(utils.Resp_code_authFail30002, "无权创建超级管理员角色编码")
+	}
+	ctx, cancel := pnctx.DBContext()
+	defer cancel()
 	dbParams := util.StructToMap(*dataForm, "db")
 	sqlStr := `
 INSERT INTO db_sys_role (parent_id, name, code, sort, status, remark)
 VALUES (:parent_id, :name, :code, :sort, :status, :remark);`
-	_, err = pnctx.DB.NamedExec(sqlStr, dbParams)
+	_, err = pnctx.DB.NamedExecContext(ctx, sqlStr, dbParams)
 	return c.dupErr(err)
 }
 
@@ -90,36 +122,94 @@ func (c *SysRoleService) dupErr(err error) error {
 	return utils.DupErr(err, map[string]string{"db_sys_role_code_key": "角色编码已存在"})
 }
 
-// Update 修改角色：只改已有的角色，id 不存在回"角色不存在"，不会新增。创建时间、菜单权限不动。
-// 备注传空串表示不改，库里原来的备注留着（GenerateUpsertSQL 生成语句时，值是空串的文本列不进语句）
+// Update 修改角色：只改已有的角色，id 不存在回"角色不存在"，不会新增。
+// 创建时间、菜单权限不动；备注传空串表示不改，库里原来的备注留着（GenerateUpsertSQL/BuildUpsertSQL 生成语句时，值是空串的文本列不进语句）。
+// 事务内行锁确认存在 + RBAC 保护 + 防树环路校验；当角色被停用或编码变更时，立即吊销持有原角色编码的在线令牌与 WS 会话。
 func (c *SysRoleService) Update(pnctx *pncontext.PnContext, dataForm *models.SysRoleForm) error {
-	var err error
-	var id int64
-	sqlStr := `SELECT id FROM db_sys_role WHERE id=$1;`
-	if err = pnctx.DB.Get(&id, sqlStr, dataForm.Id); err != nil {
-		return pncontext.NewError(utils.Resp_code_paramParsel20002, "角色不存在")
+	var kicked []string
+	err := pnctx.Tx(func(tx *sqlx.Tx) error {
+		ctx, cancel := pnctx.DBContext()
+		defer cancel()
+
+		type roleSnap struct {
+			Id     int64  `db:"id"`
+			Code   string `db:"code"`
+			Status int16  `db:"status"`
+		}
+		var cur roleSnap
+		if err := tx.GetContext(ctx, &cur, "SELECT id, code, status FROM db_sys_role WHERE id=$1 FOR UPDATE", dataForm.Id); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return pncontext.NewError(utils.Resp_code_paramParsel20002, "角色不存在")
+			}
+			return err
+		}
+		if cur.Code == superAdminRoleCode && (dataForm.Status != 1 || dataForm.Code != superAdminRoleCode) {
+			return pncontext.NewError(utils.Resp_code_authFail30002, "超级管理员角色不能停用或修改编码")
+		}
+		if err := ensureRoleEditable(ctx, tx, pnctx, dataForm.Id); err != nil {
+			return err
+		}
+		if !isSuperAdmin(pnctx) && dataForm.Code == superAdminRoleCode {
+			return pncontext.NewError(utils.Resp_code_authFail30002, "无权使用超级管理员角色编码")
+		}
+		if err := checkNoTreeCycle(ctx, tx, "db_sys_role", dataForm.Id, dataForm.ParentId); err != nil {
+			return err
+		}
+
+		dbParams := util.StructToMap(*dataForm, "db")
+		fields := []string{"id", "parent_id", "name", "code", "sort", "status", "remark", "created_at"}
+		strSQL, err := utils.BuildUpsertSQL("db_sys_role", fields, dbParams,
+			[]string{"id"}, []string{"created_at"}, []string{})
+		if err != nil {
+			return err
+		}
+		if _, err := tx.NamedExecContext(ctx, strSQL, dbParams); err != nil {
+			return c.dupErr(err)
+		}
+		if dataForm.Status != 1 || dataForm.Code != cur.Code {
+			kicked, err = utils.DropTokensByRoleCode(ctx, tx, cur.Code)
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
-	// id 存在就更新
-	dbParams := util.StructToMap(*dataForm, "db")
-	fields := []string{"id", "parent_id", "name", "code", "sort", "status", "remark", "created_at"}
-	strSQL := utils.GenerateUpsertSQL("db_sys_role", fields, dbParams,
-		[]string{"id"}, []string{"created_at"}, []string{})
-	if _, err = pnctx.DB.NamedExec(strSQL, dbParams); err != nil {
-		return c.dupErr(err)
-	}
-	return err
+	utils.NotifyKickUsers(kicked)
+	return nil
 }
 
-// Delete 批量删除角色（ids 为强类型 []int64，安全拼接 SQL）
-func (c *SysRoleService) Delete(pnctx *pncontext.PnContext, ids []int64) (err error) {
+// Delete 批量删除角色：校验 RBAC 保护并在同一事务内吊销关联在线令牌与 WS 会话，使用 ANY($1) 参数化数组。
+func (c *SysRoleService) Delete(pnctx *pncontext.PnContext, ids []int64) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	idStrs := make([]string, len(ids))
-	for i, id := range ids {
-		idStrs[i] = strconv.FormatInt(id, 10)
+	var kicked []string
+	err := pnctx.Tx(func(tx *sqlx.Tx) error {
+		ctx, cancel := pnctx.DBContext()
+		defer cancel()
+
+		var hasSuperRole bool
+		if err := tx.GetContext(ctx, &hasSuperRole, "SELECT EXISTS(SELECT 1 FROM db_sys_role WHERE id = ANY($1) AND code = $2)", pg.Array(ids), superAdminRoleCode); err != nil {
+			return err
+		}
+		if hasSuperRole {
+			return pncontext.NewError(utils.Resp_code_authFail30002, "超级管理员角色受保护，不能删除")
+		}
+		if err := ensureRoleEditable(ctx, tx, pnctx, ids...); err != nil {
+			return err
+		}
+		var err error
+		kicked, err = utils.DropTokensByRoleIDs(ctx, tx, ids...)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, "delete from db_sys_role where id = any($1)", pg.Array(ids))
+		return err
+	})
+	if err != nil {
+		return err
 	}
-	sqlStr := fmt.Sprintf("delete from db_sys_role where id in (%s);", strings.Join(idStrs, ","))
-	_, err = pnctx.DB.Exec(sqlStr)
-	return err
+	utils.NotifyKickUsers(kicked)
+	return nil
 }

@@ -34,14 +34,40 @@ var (
 	logFile = &dayFile{logDir: defaultDir(), keepDays: defaultKeepDays}
 	// fileOnly 为真时只写日志文件，不写控制台（SetFileOnly 设置）
 	fileOnly atomic.Bool
-	// sugar 全局日志。InitZapLog 之前只写控制台，之后加上日志文件
-	sugar = newSugar(false, nil)
+	// cleaning 防止跨日频繁写日志时重复并发触发 removeExpired
+	cleaning atomic.Bool
+	// sugar 全局日志，使用 atomic.Pointer 保证并发安全；InitZapLog 之前只写控制台，之后加上日志文件
+	sugar atomic.Pointer[zap.SugaredLogger]
 )
 
-// InitZapLog 建立全局日志（控制台加日志文件）。只在启动时调用一次：core 包的 init 里。
+func init() {
+	sugar.Store(newSugar(false, nil))
+}
+
+func logger() *zap.SugaredLogger {
+	if l := sugar.Load(); l != nil {
+		return l
+	}
+	return zap.NewNop().Sugar()
+}
+
+// InitZapLog 建立全局日志（控制台加日志文件）。并发安全，通常在 core 包的 init 里调用一次。
 // isdebug 为真时每条日志带调用位置，Error 以上带调用栈。
 func InitZapLog(isdebug bool) {
-	sugar = newSugar(isdebug, logFile)
+	sugar.Store(newSugar(isdebug, logFile))
+}
+
+// Close 关闭当前打开的日志文件句柄，供优雅退出收尾调用。重复调用安全。
+func Close() error {
+	logFile.mu.Lock()
+	defer logFile.mu.Unlock()
+	if logFile.out == nil {
+		return nil
+	}
+	err := logFile.out.Close()
+	logFile.out = nil
+	logFile.day = 0
+	return err
 }
 
 // SetDir 定下日志文件放在哪个目录（下面还是一个个日期目录），并确认这个目录能用：
@@ -153,9 +179,20 @@ func (f *dayFile) write(now time.Time, p []byte) (int, error) {
 	y, m, d := now.Date()
 	if day := y*10000 + int(m)*100 + d; day != f.day {
 		if f.out != nil { // 换了一天（不是进程的第一条日志）
-			f.out.Close()
-			// 另起协程：清理的时候要写日志，写日志又要等这把锁
-			go removeExpired(f.logDir, f.keepDays, now)
+			_ = f.out.Close()
+			// 另起协程：清理的时候要写日志，写日志又要等这把锁；用原子标志防重入并加 recover 兜底
+			if cleaning.CompareAndSwap(false, true) {
+				dir, keep := f.logDir, f.keepDays
+				go func() {
+					defer cleaning.Store(false)
+					defer func() {
+						if r := recover(); r != nil {
+							fmt.Fprintf(os.Stderr, "pnlogrus removeExpired panic: %v\n", r)
+						}
+					}()
+					removeExpired(dir, keep, now)
+				}()
+			}
 		}
 		name := filepath.Join(f.logDir, now.Format(dayLayout), fileName)
 		_ = touch(name) // 建不出来不在这里管：下面 lumberjack 写的时候会再试，写不进去由它报
@@ -254,30 +291,30 @@ func defaultDir() string {
 // Fatal 一组写完日志后直接结束进程：不执行 defer，不等后台任务，任何时候调用都绕过优雅退出。
 // -------------------------------------------------------------------------
 
-func Print(args ...any)                 { sugar.Info(args...) }
-func Printf(format string, args ...any) { sugar.Infof(format, args...) }
-func Println(args ...any)               { sugar.Infoln(args...) }
+func Print(args ...any)                 { logger().Info(args...) }
+func Printf(format string, args ...any) { logger().Infof(format, args...) }
+func Println(args ...any)               { logger().Infoln(args...) }
 
-func Debug(args ...any)                 { sugar.Debug(args...) }
-func Debugf(format string, args ...any) { sugar.Debugf(format, args...) }
-func Debugln(args ...any)               { sugar.Debugln(args...) }
+func Debug(args ...any)                 { logger().Debug(args...) }
+func Debugf(format string, args ...any) { logger().Debugf(format, args...) }
+func Debugln(args ...any)               { logger().Debugln(args...) }
 
-func Info(args ...any)                 { sugar.Info(args...) }
-func Infof(format string, args ...any) { sugar.Infof(format, args...) }
-func Infoln(args ...any)               { sugar.Infoln(args...) }
+func Info(args ...any)                 { logger().Info(args...) }
+func Infof(format string, args ...any) { logger().Infof(format, args...) }
+func Infoln(args ...any)               { logger().Infoln(args...) }
 
-func Warn(args ...any)                 { sugar.Warn(args...) }
-func Warnf(format string, args ...any) { sugar.Warnf(format, args...) }
-func Warnln(args ...any)               { sugar.Warnln(args...) }
+func Warn(args ...any)                 { logger().Warn(args...) }
+func Warnf(format string, args ...any) { logger().Warnf(format, args...) }
+func Warnln(args ...any)               { logger().Warnln(args...) }
 
-func Error(args ...any)                 { sugar.Error(args...) }
-func Errorf(format string, args ...any) { sugar.Errorf(format, args...) }
-func Errorln(args ...any)               { sugar.Errorln(args...) }
+func Error(args ...any)                 { logger().Error(args...) }
+func Errorf(format string, args ...any) { logger().Errorf(format, args...) }
+func Errorln(args ...any)               { logger().Errorln(args...) }
 
-func Panic(args ...any)                 { sugar.Panic(args...) }
-func Panicf(format string, args ...any) { sugar.Panicf(format, args...) }
-func Panicln(args ...any)               { sugar.Panicln(args...) }
+func Panic(args ...any)                 { logger().Panic(args...) }
+func Panicf(format string, args ...any) { logger().Panicf(format, args...) }
+func Panicln(args ...any)               { logger().Panicln(args...) }
 
-func Fatal(args ...any)                 { sugar.Fatal(args...) }
-func Fatalf(format string, args ...any) { sugar.Fatalf(format, args...) }
-func Fatalln(args ...any)               { sugar.Fatalln(args...) }
+func Fatal(args ...any)                 { logger().Fatal(args...) }
+func Fatalf(format string, args ...any) { logger().Fatalf(format, args...) }
+func Fatalln(args ...any)               { logger().Fatalln(args...) }

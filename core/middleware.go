@@ -17,13 +17,23 @@ import (
 // 基础中间件（Boot 建好 Fiber 实例之后、PreSetup 之前挂上）
 //
 // 顺序不能换：
-//   1. recoverPanic 外面一层 panic 兜底：兜的是下面两层，以及访问日志里调用的错误出口
-//   2. requestID    请求编号：每个请求一个，写进响应头 X-Request-ID，之后的日志都带上它
-//   3. accessLog    访问日志：包住后面的全部处理；处理函数 return 的错误在这里交给统一的错误出口转成响应，
-//                   再记下最终的状态码和耗时
-//   4. recoverPanic 里面一层 panic 兜底：处理函数 panic 时转成错误交给第 3 步，进程不退出。
-//                   它在访问日志的里面，panic 的请求才有访问日志和最终的状态码
+//   1. recoverPanic    外面一层 panic 兜底：兜的是下面各层，以及访问日志里调用的错误出口
+//   2. securityHeaders 安全响应头：默认下发 X-Content-Type-Options / X-Frame-Options / Referrer-Policy
+//   3. requestID       请求编号：每个请求一个，写进响应头 X-Request-ID，之后的日志都带上它
+//   4. accessLog       访问日志：包住后面的全部处理；处理函数 return 的错误在这里交给统一的错误出口转成响应，
+//                      再记下最终的状态码和耗时
+//   5. recoverPanic    里面一层 panic 兜底：处理函数 panic 时转成错误交给第 4 步，进程不退出。
+//                      它在访问日志的里面，panic 的请求才有访问日志和最终的状态码
 // -------------------------------------------------------------------------
+
+// securityHeaders 下发基础 Web 安全响应头（防 MIME 嗅探、防点击劫持、控制 Referer 泄露）。
+// 挂在 accessLog 之前，确保正常响应、静态文件与统一错误响应均携带安全头，同时允许下游路由按需覆盖。
+func securityHeaders(ctx fiber.Ctx) error {
+	ctx.Set("X-Content-Type-Options", "nosniff")
+	ctx.Set("X-Frame-Options", "SAMEORIGIN")
+	ctx.Set("Referrer-Policy", "strict-origin-when-cross-origin")
+	return ctx.Next()
+}
 
 // requestID 请求编号中间件。之后用 ctx.RequestID() 取。
 //

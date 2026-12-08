@@ -2,6 +2,7 @@
 package middleware
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"path"
@@ -21,13 +22,21 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 )
 
-const (
-	// TokenLife 登录令牌的有效期。登录接口回给前端的 expires 用的是同一个值
-	TokenLife = 72 * time.Hour
+// TokenLife 登录令牌的有效期（默认 72 小时，可通过配置文件 TokenLifeHours 覆盖）。
+// 登录接口回给前端的 expires 与过期令牌清理使用同一个值。
+var TokenLife = 72 * time.Hour
 
-	superAdmin   = "superadmin"                // 超级管理员的 user_id：不查个人权限
-	mainMenuAct  = "m_sysmenus:getmainmenu"    // 取主菜单：登录了就能调，不查权限
-	sysConfigAct = "m_sysconfigs:getsysconfig" // 取系统参数：前端登录之后马上要用，登录了就能调，不查权限
+const (
+	superAdmin = "superadmin" // 超级管理员的 user_id：不查个人权限
+
+	// 免个人按钮权限豁免必须同时匹配完整页面路径后缀与 act，兼顾自定义 LoadRuters 前缀并防止跨模块末段碰撞。
+	mainMenuPageSuffix  = "/sysmgr/sysset/sysmenus"
+	mainMenuActName     = "getmainmenu"
+	sysConfigPageSuffix = "/sysmgr/sysset/sysconfigs"
+	sysConfigActName    = "getsysconfig"
+
+	authDBTimeout       = 15 * time.Second // 鉴权查库的单步超时
+	tokenTouchThreshold = time.Minute      // 活跃时间刷新节流间隔：同 IP 下每分钟最多写一次，减轻同行写锁竞争
 )
 
 // -------------------------------------------------------------------------
@@ -88,19 +97,19 @@ func TokenFromRequest(ctx fiber.Ctx) string {
 //
 //	1. 令牌：签名对、没有过期            不对：HTTP 401，令牌无效（-10010）
 //	2. 令牌还登记在令牌表里              已经退出或被踢下线：HTTP 401，未找到令牌（-10009）
-//	                                     同时记下这个令牌最近一次活动的时间和地址
-//	3. 这个操作在菜单表里登记了按钮行    没有登记：未配置权限（-30001）。取主菜单、取系统参数不用登记，登录了就能调
-//	4. 按钮行上要求记操作日志的          等请求处理完写一条操作日志（请求体怎么记见 logutils.Body）
+//	                                     同时按节流策略刷新最近活动时间和地址
+//	3. 这个操作在菜单表里登记了按钮行    没有登记：未配置权限（-30001）。取主菜单、取系统参数（完整路径匹配）登录即可调
+//	4. 按钮行上要求记操作日志的          等请求处理完写一条带结果标记（[成功]/[无权]/[失败]）的脱敏操作日志
 //	5. 个人权限：令牌的菜单权限里有它    没有：没有权限（-30002）。超级管理员不查
 //
 // 权限键是 m_<页面名>:<act>，例如 m_sysdept:add，和菜单表里按钮行的 name 一致。
 // -------------------------------------------------------------------------
 
-func IsAuthenticated(ctx fiber.Ctx) error {
+func IsAuthenticated(ctx fiber.Ctx) (retErr error) {
 	// 路由登记的地址是 <页面地址>/:act?（见 SysRouter.Setup），例如 /web/sysmgr/sysset/sysdept/:act?：
 	// 去掉最后一段是页面地址，act 是请求地址里的最后一段
 	pagePath := strings.ToLower(path.Dir(ctx.Route().Path))
-	act := ctx.Params("act")
+	act := strings.Clone(ctx.Params("act"))
 	pageAct := "m_" + path.Base(pagePath) + ":" + act
 
 	// 1. 令牌
@@ -109,30 +118,41 @@ func IsAuthenticated(ctx fiber.Ctx) error {
 		return respUnauthorized(ctx, utils.Resp_code_loginFail10010)
 	}
 
-	// 2. 令牌表：一条语句更新最近活动的时间和地址，同时把这一行读回来
+	// 2. 令牌表：先查令牌是否存在，再按节流策略（IP 变化或距上次刷新满 1 分钟）刷新活跃时间，避免高并发写锁放大
 	db, err := core.GConfig.GetMainDB()
 	if err != nil {
 		return err
 	}
-	ip := ctx.IP() // 只记地址，不带端口；令牌表和操作日志记的都是它
+	dbCtx, cancel := context.WithTimeout(ctx.Context(), authDBTimeout)
+	defer cancel()
+
+	ip := strings.Clone(ctx.IP()) // 只记地址，不带端口；令牌表和操作日志记的都是它
 	tokenList := models.SysTokenList{}
-	err = db.Get(&tokenList, `update db_sys_tokenlist set updated_at=$1, ip=$2 where token_id=$3
-		returning id, token_id, user_type, user_id, roles, menuset, ip, created_at, updated_at`,
-		time.Now(), ip, payload.ID)
+	err = db.GetContext(dbCtx, &tokenList, `select id, token_id, user_type, user_id, roles, menuset, ip, created_at, updated_at
+		from db_sys_tokenlist where token_id=$1`, payload.ID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return respUnauthorized(ctx, utils.Resp_code_loginFail10009)
 	}
 	if err != nil {
 		return err
 	}
+	now := time.Now()
+	if tokenList.Ip != ip || now.Sub(tokenList.UpdatedAt) >= tokenTouchThreshold {
+		tokenList.UpdatedAt = now
+		tokenList.Ip = ip
+		if _, err = db.ExecContext(dbCtx, "update db_sys_tokenlist set updated_at=$1, ip=$2 where token_id=$3", now, ip, payload.ID); err != nil {
+			log.Warnf("刷新令牌活跃时间失败 token_id=%s: %v", payload.ID, err)
+		}
+	}
 	pncontext.SetToken(ctx, &tokenList) // 存入页面对象：页面里的 pnctx.TokenList
 
-	// 3. 按钮行
-	if pageAct == mainMenuAct || pageAct == sysConfigAct {
+	// 3. 按钮行：仅完整匹配官方主菜单与系统参数页面路径后缀才豁免按钮行查表
+	if (strings.HasSuffix(pagePath, mainMenuPageSuffix) && act == mainMenuActName) ||
+		(strings.HasSuffix(pagePath, sysConfigPageSuffix) && act == sysConfigActName) {
 		return ctx.Next()
 	}
 	menuAuth := authmodels.SysMenuAuth{}
-	err = db.Get(&menuAuth, `select p.id, p.title, p.name as pageact, m.title as menutitle, m.path as menupath, p.loged
+	err = db.GetContext(dbCtx, &menuAuth, `select p.id, p.title, p.name as pageact, m.title as menutitle, m.path as menupath, p.loged
 		from db_sys_menus p inner join db_sys_menus m on (p.parent_id = m.id)
 		where p.menu_type = 3 and p.name = $1`, pageAct)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -143,7 +163,9 @@ func IsAuthenticated(ctx fiber.Ctx) error {
 	}
 	title := menuAuth.MenuTitle.String + "-" + menuAuth.Title.String // 例如 部门管理-添加
 
-	// 4. 操作日志：等这个请求处理完再写，被第 5 步拒绝的请求也记
+	// 4. 操作日志：等这个请求处理完再写，被第 5 步拒绝的请求也记；
+	// 通过 completed 标志识别下游 panic，并结合 retErr 与 pncontext.RespCode(ctx) 准确区分 [成功]/[无权]/[失败]
+	completed := false
 	if menuAuth.Loged {
 		logItem := logutils.SysOptLogItem{
 			UserType:  tokenList.UserType,
@@ -152,18 +174,45 @@ func IsAuthenticated(ctx fiber.Ctx) error {
 			Events:    act,
 			Details:   title,
 			PagePath:  pagePath,
-			PageQuery: string(ctx.Request().URI().QueryString()),
-			PageForm:  logutils.Body(ctx.BodyRaw()), // 请求体的原样，和页面里 pnctx.Bind 读的是同一份；不管 Content-Type 是什么都记
+			PageQuery: logutils.Query(string(ctx.Request().URI().QueryString())),
+			PageForm:  logutils.Body(ctx.BodyRaw()), // 请求体的原样（脱敏后），和页面里 pnctx.Bind 读的是同一份；不管 Content-Type 是什么都记
 			Ip:        ip,
 		}
-		defer logutils.DbInsertLogOpt(db, &logItem) // 写失败时它自己记日志
+		defer func() {
+			logItem.Details = title + auditOutcomeTag(completed, retErr, ctx)
+			_ = logutils.DbInsertLogOpt(db, &logItem) // 写失败时它自己记日志
+		}()
 	}
 
 	// 5. 个人权限：超级管理员不查；其他人的菜单权限里要有这个操作，精确匹配
 	if tokenList.UserId != superAdmin && !slices.Contains(tokenList.UserMenuSet, pageAct) {
+		completed = true
 		return pncontext.NewError(utils.Resp_code_authFail30002, "您没有【"+title+"】的操作权限")
 	}
-	return ctx.Next()
+	retErr = ctx.Next()
+	completed = true
+	return retErr
+}
+
+// auditOutcomeTag 根据执行是否正常返回、返回错误以及 RespOK/RespErr 记录的业务码生成审计后缀标签。
+func auditOutcomeTag(completed bool, err error, ctx fiber.Ctx) string {
+	if !completed {
+		return "[失败]"
+	}
+	if err != nil {
+		var bizErr *pncontext.Error
+		if errors.As(err, &bizErr) && bizErr.Code == utils.Resp_code_authFail30002 {
+			return "[无权]"
+		}
+		return "[失败]"
+	}
+	if code, ok := pncontext.RespCode(ctx); ok && code != 0 {
+		if code == utils.Resp_code_authFail30002 {
+			return "[无权]"
+		}
+		return "[失败]"
+	}
+	return "[成功]"
 }
 
 // respUnauthorized 令牌有问题时的响应：HTTP 状态码 401，响应体仍然是 {code, message, data}。

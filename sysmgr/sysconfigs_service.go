@@ -1,14 +1,15 @@
 package sysmgr
 
 import (
-	"fmt"
+	"strings"
+
+	"github.com/pony5551/PnWind/core"
 	"github.com/pony5551/PnWind/core/pageservice"
 	"github.com/pony5551/PnWind/core/pncontext"
-	log "github.com/pony5551/PnWind/core/pnlogrus"
 	"github.com/pony5551/PnWind/syscore/utils"
 	"github.com/pony5551/PnWind/sysmgr/models"
-	"strconv"
-	"strings"
+
+	pg "github.com/lib/pq"
 )
 
 type SysConfigsService struct {
@@ -21,15 +22,16 @@ type SysConfigsListData struct {
 	models.PageData
 }
 
-// ReadList 查询配置列表（支持 sort 过滤、分页）
+// ReadList 查询配置列表（支持 sort 过滤、分页）；完整检查 rows.StructScan 与 rows.Err() 不丢行、不吞错。
 func (c *SysConfigsService) ReadList(pnctx *pncontext.PnContext, aParams models.SysConfigSearchParams) (data SysConfigsListData, err error) {
+	limit, offset := aParams.Normalize(100)
 	data.PageSize = aParams.PageSize
 	data.CurrentPage = aParams.CurrentPage
 	data.List = []models.SysConfigItem{}
 
-	dbParams := map[string]interface{}{
-		"pageSize": aParams.PageSize,
-		"offset":   aParams.PageSize * (aParams.CurrentPage - 1),
+	dbParams := map[string]any{
+		"pageSize": limit,
+		"offset":   offset,
 		"sort":     aParams.Sort,
 	}
 
@@ -38,24 +40,19 @@ func (c *SysConfigsService) ReadList(pnctx *pncontext.PnContext, aParams models.
 		where += " AND a.sort = :sort"
 	}
 
+	ctx, cancel := pnctx.DBContext()
+	defer cancel()
+
 	countSQL := "SELECT count(*) FROM db_sys_config a" + where
-	countRows, err := pnctx.DB.NamedQuery(countSQL, dbParams)
+	total, err := utils.NamedCount(ctx, pnctx.DB, countSQL, dbParams)
 	if err != nil {
 		return
 	}
-	defer countRows.Close()
-	// 用 for 读到头，不用 if 只读一行：结果集读到头才把连接还回去。只读一行的话连接要占到函数返回，
-	// 下面的列表查询得再占一个，一个请求同时占两个连接
-	for countRows.Next() {
-		var total int64
-		if e := countRows.Scan(&total); e == nil {
-			data.Total = uint64(total)
-		}
-	}
+	data.Total = total
 
 	listSQL := "SELECT * FROM db_sys_config a" + where +
 		" ORDER BY sort, config_id ASC LIMIT :pageSize OFFSET :offset"
-	rows, err := pnctx.DB.NamedQuery(listSQL, dbParams)
+	rows, err := pnctx.DB.NamedQueryContext(ctx, listSQL, dbParams)
 	if err != nil {
 		return
 	}
@@ -63,9 +60,8 @@ func (c *SysConfigsService) ReadList(pnctx *pncontext.PnContext, aParams models.
 
 	for rows.Next() {
 		var v models.SysConfig
-		if e := rows.StructScan(&v); e != nil {
-			log.Errorln(e)
-			continue
+		if err = rows.StructScan(&v); err != nil {
+			return
 		}
 		data.List = append(data.List, models.SysConfigItem{
 			ConfigId:  v.ConfigId,
@@ -77,14 +73,22 @@ func (c *SysConfigsService) ReadList(pnctx *pncontext.PnContext, aParams models.
 			Expansion: v.Expansion.String,
 		})
 	}
+	if err = rows.Err(); err != nil {
+		return
+	}
 	return
 }
 
-// Insert 新增配置项（sort != 'sys'）。分组加键不能和已有的重复（唯一约束 db_sys_config_sort_key_key）
+// Insert 新增配置项（不允许新增 sort='sys' 的系统保留分组）。分组加键不能和已有的重复（唯一约束 db_sys_config_sort_key_key）
 func (c *SysConfigsService) Insert(pnctx *pncontext.PnContext, form *models.SysConfigAddForm) (err error) {
+	if strings.EqualFold(strings.TrimSpace(form.Sort), "sys") {
+		return pncontext.NewError(utils.Resp_code_paramParsel20002, "不允许新增 sys 系统分组配置")
+	}
+	ctx, cancel := pnctx.DBContext()
+	defer cancel()
 	sqlStr := `INSERT INTO db_sys_config (sort, key, value, remark, patrn, expansion)
                VALUES (:sort, :key, :value, :remark, :patrn, :expansion)`
-	_, err = pnctx.DB.NamedExec(sqlStr, map[string]interface{}{
+	_, err = pnctx.DB.NamedExecContext(ctx, sqlStr, map[string]any{
 		"sort":      form.Sort,
 		"key":       form.Key,
 		"value":     form.Value,
@@ -92,31 +96,48 @@ func (c *SysConfigsService) Insert(pnctx *pncontext.PnContext, form *models.SysC
 		"patrn":     form.Patrn,
 		"expansion": form.Expansion,
 	})
-	return utils.DupErr(err, map[string]string{"db_sys_config_sort_key_key": "这个分组里已经有这个键"})
+	if err != nil {
+		return utils.DupErr(err, map[string]string{"db_sys_config_sort_key_key": "这个分组里已经有这个键"})
+	}
+	c.refreshCache(pnctx)
+	return nil
 }
 
-// Update 修改配置值（系统项 sort='sys' 也允许修改值）
+// Update 修改配置值（系统项 sort='sys' 也允许修改值），修改后立即刷新系统参数缓存保持与库一致。
 func (c *SysConfigsService) Update(pnctx *pncontext.PnContext, form *models.SysConfigEditForm) (err error) {
+	ctx, cancel := pnctx.DBContext()
+	defer cancel()
 	sqlStr := "UPDATE db_sys_config SET value = :value WHERE config_id = :id"
-	_, err = pnctx.DB.NamedExec(sqlStr, map[string]interface{}{
+	_, err = pnctx.DB.NamedExecContext(ctx, sqlStr, map[string]any{
 		"value": form.Value,
 		"id":    form.ConfigId,
 	})
+	if err == nil {
+		c.refreshCache(pnctx)
+	}
 	return
 }
 
-// Delete 删除配置项（不允许删除 sort='sys' 的系统项）
+// Delete 删除配置项（不允许删除 sort='sys' 的系统项），使用 ANY($1) 参数化数组替代动态 IN 拼接，删除后刷新系统参数缓存。
 func (c *SysConfigsService) Delete(pnctx *pncontext.PnContext, ids []int64) (err error) {
 	if len(ids) == 0 {
 		return nil
 	}
-	idStrs := make([]string, len(ids))
-	for i, id := range ids {
-		idStrs[i] = strconv.FormatInt(id, 10)
+	ctx, cancel := pnctx.DBContext()
+	defer cancel()
+	_, err = pnctx.DB.ExecContext(ctx,
+		"DELETE FROM db_sys_config WHERE config_id = ANY($1) AND sort <> 'sys'",
+		pg.Array(ids),
+	)
+	if err == nil {
+		c.refreshCache(pnctx)
 	}
-	sqlStr := fmt.Sprintf(
-		"DELETE FROM db_sys_config WHERE config_id IN (%s) AND sort <> 'sys'",
-		strings.Join(idStrs, ","))
-	_, err = pnctx.DB.Exec(sqlStr)
 	return
+}
+
+// refreshCache 写操作完成后同步刷新全局系统参数缓存，确保 Page_getsysconfig 立即反映最新值。
+func (c *SysConfigsService) refreshCache(pnctx *pncontext.PnContext) {
+	if pnctx != nil && pnctx.DB != nil && core.GConfig != nil && core.GConfig.SysConfigCache != nil {
+		_ = utils.LoadSysConfig(pnctx.DB, core.GConfig.SysConfigCache)
+	}
 }

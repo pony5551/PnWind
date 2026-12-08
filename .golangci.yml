@@ -44,16 +44,12 @@ linters:
     # 下面几处不检查、也不格式化：
     #   core/validation/govalidator/  第三方库 asaskevich/govalidator 的副本
     #   core/pnlibs/                  项目自带的通用库，保持它自己的写法
-    #   core/pnamqp/                  还没有整理过的可选组件
-    #   core/util/、syscore/utils/、syscore/PnWebSocket/
-    #                                 还没有整理过的代码，暂时不检查
+    #   core/util/、syscore/utils/    存量工具集，待后续按计划分批整理
     paths:
       - core/validation/govalidator/
       - core/pnlibs/
-      - core/pnamqp/
       - core/util/
       - syscore/utils/
-      - syscore/PnWebSocket/
 
 # 格式以 gofmt 为准
 formatters:
@@ -63,7 +59,5 @@ formatters:
     paths:
       - core/validation/govalidator/
       - core/pnlibs/
-      - core/pnamqp/
       - core/util/
       - syscore/utils/
-      - syscore/PnWebSocket/
