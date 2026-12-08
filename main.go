@@ -17,11 +17,13 @@ import (
 	"github.com/pony5551/PnWind/syscore/PnWebSocket"
 	sys_middleware "github.com/pony5551/PnWind/syscore/middleware"
 	sys_routers "github.com/pony5551/PnWind/syscore/routers"
+	"github.com/pony5551/PnWind/syscore/service/authservice"
 	"github.com/pony5551/PnWind/syscore/utils"
 
 	// 页面所在的包：它们的 init() 里注册页面
 	_ "github.com/pony5551/PnWind/sysauth"
 	_ "github.com/pony5551/PnWind/sysmgr"
+	_ "github.com/pony5551/PnWind/sysuser"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/middleware/compress"
@@ -162,12 +164,11 @@ func main() {
 	// 服务
 	// -------------------------------------------------------------------------
 
-	// // 服务：登录的核心和两个业务模块，各在 syscore/service 下自己的包里，按这个顺序建好、启动
-	// core.GConfig.Services = append(core.GConfig.Services,
-	// 	authservice.Plugin{}, // 登录
-	// 	devservice.Plugin{},  // 设备管理
-	// 	kvmservice.Plugin{},  // KVM管理
-	// )
+	// 服务插件：在 syscore/service/ 下各自成包，按列表顺序建好、启动（见 core/CORE.md "服务插件"）。
+	// authservice 默认不启用 LDAP/OIDC，仅登记每日清理过期受信浏览器的定时任务；配置 Ldap/Oidc 后按需启用外部登录。
+	core.GConfig.Services = append(core.GConfig.Services,
+		authservice.Plugin{}, // 登录增强（LDAP/OIDC、受信浏览器过期清理）
+	)
 
 	// -------------------------------------------------------------------------
 	// HTTP 中间件配置（PreSetup）

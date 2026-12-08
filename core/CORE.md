@@ -339,7 +339,7 @@ type Service interface {
 }
 ```
 
-- `main.go` 里建好插件，在调 `Boot` 之前放进列表：`core.GConfig.Services = append(core.GConfig.Services, 插件)`。现在列表是空的。
+- `main.go` 里建好插件，在调 `Boot` 之前放进列表：`core.GConfig.Services = append(core.GConfig.Services, 插件)`。默认登记了登录增强插件 `authservice.Plugin{}`（默认不开启外部登录，仅登记每日清理过期受信浏览器的定时任务）。
 - `Boot` 在完成路由注册和 `Setup` 之后、开始监听接收连接之前，按列表顺序调每个插件的 `Setup(app)`；任一插件返回错误即终止启动（已登记的常驻协程由 `defer` 等其收尾）。
 - 插件在 `Setup` 里启动自己，要很快返回：常驻的部分用 `core.GConfig.Tasks.Go` 登记成常驻协程，看 `Quit()` 收尾，退出时内核一直等它返回（见"任务管理"）。`Setup` 执行期间收到退出信号，进程按系统默认立刻结束。
 - 需要挂载额外全局中间件或先于静态兜底生效的路由，仍建议放进 `PreSetup`。

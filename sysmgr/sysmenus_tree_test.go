@@ -6,6 +6,7 @@ import (
 	"math"
 	"testing"
 
+	"github.com/pony5551/PnWind/core/pncontext"
 	"github.com/pony5551/PnWind/syscore/utils"
 	"github.com/pony5551/PnWind/sysmgr/models"
 )
@@ -121,5 +122,39 @@ func TestPageParamsNormalize(t *testing.T) {
 				t.Fatalf("got (limit=%d, offset=%d), want (%d, %d)", limit, offset, tc.wantLimit, tc.wantOffset)
 			}
 		})
+	}
+}
+
+// TestMenuClassRolesAndAllow 验证双菜单分组下主菜单的 meta.roles（管理菜单 r_Admin、用户菜单 r_Users）
+// 及 menuAllow 仅对管理员通道的 superadmin 免过滤，防止普通用户同名绕过菜单权限裁剪。
+func TestMenuClassRolesAndAllow(t *testing.T) {
+	svc := &SysMenusService{}
+	menus := []models.SysMenus{
+		{Id: 1, MenuClass: models.MenuClassAdmin, MenuType: 0, ParentId: 0, Title: "管理页", Name: "m_admin_page", Path: "/admin", Auths: json.RawMessage(`""`)},
+		{Id: 2, MenuClass: models.MenuClassUser, MenuType: 0, ParentId: 0, Title: "用户页", Name: "m_user_page", Path: "/user", Auths: json.RawMessage(`""`)},
+	}
+
+	root := &SysMenusListRoot{Data: []SysMenusListItem{}}
+	svc.ReadLevelMenuMemForMain(nil, menus, root, 0, "", "", true, 0, nil)
+	if len(root.Data) != 2 {
+		t.Fatalf("期望 2 条菜单，实际 %d", len(root.Data))
+	}
+	adminMeta := root.Data[0]["meta"].(SysMenusListItemMate)
+	userMeta := root.Data[1]["meta"].(SysMenusListItemMate)
+	if roles := adminMeta["roles"].([]string); len(roles) != 1 || roles[0] != "r_Admin" {
+		t.Fatalf("管理菜单 meta.roles 期望 [r_Admin]，实际 %v", roles)
+	}
+	if roles := userMeta["roles"].([]string); len(roles) != 1 || roles[0] != "r_Users" {
+		t.Fatalf("用户菜单 meta.roles 期望 [r_Users]，实际 %v", roles)
+	}
+
+	adminSuper := &pncontext.PnContext{TokenList: &models.SysTokenList{UserType: models.UserTypeAdmin, UserId: "superadmin"}}
+	if got := menuAllow(adminSuper); got != nil {
+		t.Fatalf("管理员 superadmin 的 menuAllow 应返回 nil，实际 %v", got)
+	}
+	userSameID := &pncontext.PnContext{TokenList: &models.SysTokenList{UserType: models.UserTypeUser, UserId: "superadmin", UserMenuSet: []string{"m_myprofile"}}}
+	gotUser := menuAllow(userSameID)
+	if gotUser == nil || !gotUser["m_myprofile"] || gotUser["m_sysdept"] {
+		t.Fatalf("普通用户通道即使 user_id=superadmin 也必须按 UserMenuSet 过滤，实际 %v", gotUser)
 	}
 }

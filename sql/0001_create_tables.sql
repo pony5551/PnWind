@@ -1,4 +1,4 @@
--- PnWind 的系统表：管理员、角色、菜单、部门、参数、令牌、操作日志、用户，另有一张分区表演示。
+-- PnWind 的系统表：管理员（含受信浏览器）、角色、菜单、部门、参数、令牌、操作日志、用户，另有一张分区表演示。
 -- 在空库上执行本文件建表，再执行 0002_seed_data.sql 写入初始数据。
 -- 参数表的序列没有挂在列上，单独建立。
 
@@ -23,11 +23,16 @@ CREATE TABLE db_sys_admin (
     created_ip    varchar(100) NOT NULL,
     created_at    timestamptz  NOT NULL DEFAULT CURRENT_TIMESTAMP,
     deleted_at    timestamptz,                         -- NULL 表示没有删除
+    totp_secret   varchar(64)  NOT NULL DEFAULT '',    -- 两步验证的密钥（base32）；空串表示没有开
+    auth_src      varchar(16)  NOT NULL DEFAULT '',    -- 账号的来源：空串本地，ldap、oidc 是第一次外部登录时建的
+    ext_id        varchar(255) NOT NULL DEFAULT '',    -- 外部账号的标识：LDAP 的 DN、OIDC 的 sub；本地账号是空串
     CONSTRAINT db_sys_admin_pkey PRIMARY KEY (id),
     CONSTRAINT db_sys_admin_user_id_key UNIQUE (user_id),
     CONSTRAINT db_sys_admin_username_key UNIQUE (username)
 );
 ALTER SEQUENCE db_sys_admin_id_seq OWNED BY db_sys_admin.id;
+-- 一个外部账号只对应一行：外部登录按 (auth_src, ext_id) 找到它
+CREATE UNIQUE INDEX idx_db_sys_admin__auth_src_ext_id ON db_sys_admin USING btree (auth_src, ext_id) WHERE ext_id <> '';
 COMMENT ON TABLE db_sys_admin IS '管理员';
 COMMENT ON COLUMN db_sys_admin.user_id IS '用户id';
 COMMENT ON COLUMN db_sys_admin.username IS '登录名';
@@ -46,6 +51,36 @@ COMMENT ON COLUMN db_sys_admin.last_login_at IS '最近一次登录的时间';
 COMMENT ON COLUMN db_sys_admin.created_ip IS '创建时的ip';
 COMMENT ON COLUMN db_sys_admin.created_at IS '创建时间';
 COMMENT ON COLUMN db_sys_admin.deleted_at IS '删除时间，NULL 表示没有删除';
+COMMENT ON COLUMN db_sys_admin.totp_secret IS '两步验证的密钥（base32），空串表示没有开';
+COMMENT ON COLUMN db_sys_admin.auth_src IS '账号的来源：空串本地，ldap，oidc';
+COMMENT ON COLUMN db_sys_admin.ext_id IS '外部账号的标识：LDAP 的 DN、OIDC 的 sub';
+
+-- 受信浏览器：开了两步验证的账号登录时勾了"信任这个浏览器"，30 天内在这个浏览器上登录不用再输验证码。
+-- 浏览器的 cookie td 里是一个随机值，这里只存它的 sha256，库里的内容拿去也冒充不了。
+CREATE SEQUENCE db_sys_trusted_id_seq START WITH 1 INCREMENT BY 1 MINVALUE 1 MAXVALUE 9223372036854775807 CACHE 1;
+CREATE TABLE db_sys_trusted (
+    id           bigint       NOT NULL DEFAULT nextval('db_sys_trusted_id_seq'),
+    user_id      varchar(50)  NOT NULL,                -- 管理员表的 user_id
+    token_hash   varchar(64)  NOT NULL,                -- cookie 里那个随机值的 sha256（十六进制）
+    name         varchar(100) NOT NULL DEFAULT '',     -- 浏览器和系统，例如 Chrome · Windows，从 User-Agent 粗略认出来
+    ip           varchar(100) NOT NULL DEFAULT '',     -- 登记时的地址，不带端口
+    created_at   timestamptz  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    last_used_at timestamptz  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    expires_at   timestamptz  NOT NULL,
+    CONSTRAINT db_sys_trusted_pkey PRIMARY KEY (id),
+    CONSTRAINT db_sys_trusted_token_hash_key UNIQUE (token_hash)
+);
+ALTER SEQUENCE db_sys_trusted_id_seq OWNED BY db_sys_trusted.id;
+CREATE INDEX idx_db_sys_trusted__user_id ON db_sys_trusted USING btree (user_id);
+CREATE INDEX idx_db_sys_trusted__expires_at ON db_sys_trusted USING btree (expires_at);
+COMMENT ON TABLE db_sys_trusted IS '受信浏览器（两步验证）';
+COMMENT ON COLUMN db_sys_trusted.user_id IS '用户id';
+COMMENT ON COLUMN db_sys_trusted.token_hash IS 'cookie 里随机值的 sha256';
+COMMENT ON COLUMN db_sys_trusted.name IS '浏览器和系统';
+COMMENT ON COLUMN db_sys_trusted.ip IS '登记时的ip';
+COMMENT ON COLUMN db_sys_trusted.created_at IS '登记时间';
+COMMENT ON COLUMN db_sys_trusted.last_used_at IS '最近一次免验证码登录的时间';
+COMMENT ON COLUMN db_sys_trusted.expires_at IS '到期时间';
 
 -- 角色表。
 CREATE SEQUENCE db_sys_role_id_seq START WITH 1 INCREMENT BY 1 MINVALUE 1 MAXVALUE 9223372036854775807 CACHE 1;
@@ -73,9 +108,13 @@ COMMENT ON COLUMN db_sys_role.remark IS '备注';
 COMMENT ON COLUMN db_sys_role.menuset IS '权限键：菜单表里页面行、按钮行的 name';
 COMMENT ON COLUMN db_sys_role.created_at IS '创建时间';
 
+-- 菜单表。menu_class 是菜单分组：0 管理菜单（管理员登录后用），1 用户菜单（用户登录后用）。
+-- 登录校验按它把两种人隔开（syscore/middleware/auth_jwt.go）：管理员的令牌只能用 menu_class 0 的按钮行，
+-- 用户的令牌只能用 menu_class 1 的，角色里勾了另一组的权限键也用不了。下级菜单、按钮和它的上级在同一组。
 CREATE SEQUENCE db_sys_menus_id_seq START WITH 1 INCREMENT BY 1 MINVALUE 1 MAXVALUE 9223372036854775807 CACHE 1;
 CREATE TABLE db_sys_menus (
     id bigint NOT NULL DEFAULT nextval('db_sys_menus_id_seq'::regclass),
+    menu_class smallint NOT NULL DEFAULT 0,
     menu_type smallint NOT NULL DEFAULT 0,
     parent_id bigint NOT NULL DEFAULT 0,
     title character varying(255) NOT NULL,
@@ -109,6 +148,7 @@ CREATE INDEX idx_db_sys_menus_path ON db_sys_menus USING btree (path);
 CREATE INDEX idx_db_sys_menus_rank ON db_sys_menus USING btree (rank);
 COMMENT ON TABLE db_sys_menus IS '系统菜单路由配置表';
 COMMENT ON COLUMN db_sys_menus.id IS '主键 ID';
+COMMENT ON COLUMN db_sys_menus.menu_class IS '菜单分组：0=管理菜单，1=用户菜单';
 COMMENT ON COLUMN db_sys_menus.menu_type IS '菜单类型：0=菜单，1=iframe，2=外链，3=按钮';
 COMMENT ON COLUMN db_sys_menus.parent_id IS '父级菜单 ID，0 为根节点';
 COMMENT ON COLUMN db_sys_menus.title IS '菜单名称（兼容国际化，若为 key 需在 locales 中配置）';
@@ -232,7 +272,8 @@ COMMENT ON COLUMN db_sys_logopt.page_form IS '请求体';
 COMMENT ON COLUMN db_sys_logopt.ip IS 'ip';
 COMMENT ON COLUMN db_sys_logopt.created_at IS '操作时间';
 
--- 用户表。
+-- 用户表。用户用手机号、邮箱或用户名称加登录密码登录（sysauth/login_controller.go；同名的不能用名称登录），登录后用的是用户菜单（db_sys_menus.menu_class = 1）。
+-- password 存服务端 bcrypt 慢哈希摘要（兼容升级前的 32 位 MD5 并在登录时自动升级）；空串表示还没有设过密码，登不上（「用户管理」页的"重置密码"设）。
 CREATE SEQUENCE db_sys_users_id_seq START WITH 1 INCREMENT BY 1 MINVALUE 1 MAXVALUE 9223372036854775807 CACHE 1;
 CREATE SEQUENCE db_sys_users_user_id_seq START WITH 1 INCREMENT BY 1 MINVALUE 1 MAXVALUE 9223372036854775807 CACHE 1;
 CREATE TABLE db_sys_users (

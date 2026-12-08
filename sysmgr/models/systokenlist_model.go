@@ -25,6 +25,46 @@ func (t *SysTokenList) GetUserId() string  { return t.UserId }
 func (t *SysTokenList) GetUserType() int16 { return t.UserType }
 func (t *SysTokenList) GetRoles() []string { return []string(t.Roles) }
 
+// 登录的人是哪一种：令牌表、操作日志的 user_type。两种人各在各的表里，user_id 可能一样，认人要连它一起看
+const (
+	UserTypeAdmin int16 = 1 // 管理员（db_sys_admin）
+	UserTypeUser  int16 = 2 // 用户（db_sys_users）
+)
+
+// 菜单分组：菜单表的 menu_class
+const (
+	MenuClassAdmin int16 = 0 // 管理菜单：管理员登录后用
+	MenuClassUser  int16 = 1 // 用户菜单：用户登录后用
+)
+
+// MenuClass 这个令牌能用哪个菜单分组：管理员用管理菜单，用户用用户菜单；认不出是哪一种的返回 -1，哪一组都用不了。
+// 登录校验、取主菜单都按它：令牌只能用自己那一组的菜单和按钮，角色里勾了另一组的权限键也没用
+func (t *SysTokenList) MenuClass() int16 {
+	switch t.UserType {
+	case UserTypeAdmin:
+		return MenuClassAdmin
+	case UserTypeUser:
+		return MenuClassUser
+	}
+	return -1
+}
+
+// IsSuperAdmin 是不是超级管理员：管理员表里 user_id 是 superadmin 的那个账号，不查个人权限。
+// 要连 user_type 一起看：用户表里的人不算
+func (t *SysTokenList) IsSuperAdmin() bool {
+	return t.UserType == UserTypeAdmin && t.UserId == "superadmin"
+}
+
+// UserIdOf 当前登录的用户（用户管理里的用户）的编号，token 传 pnctx.TokenList；登录的不是用户（没有登录信息、是管理员）返回空串。
+// 用户菜单的接口用它取"是谁"、据此只碰他自己的数据。登录校验已经保证进得来的只有用户的令牌，这里再认一次类型，
+// 不靠那个前提：管理员表和用户表的 user_id 可能一样，把管理员的编号当成用户的编号去查，查到的就是别人的数据
+func UserIdOf(token any) string {
+	if t, isOk := token.(*SysTokenList); isOk && t != nil && t.UserType == UserTypeUser {
+		return t.UserId
+	}
+	return ""
+}
+
 // SysTokenListRow 管理列表查询专用结构（不 SELECT 大字段 menuset）。接口里的字段名和列名一样
 // user_type: 1=管理员, 2=用户
 type SysTokenListRow struct {

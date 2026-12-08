@@ -9,8 +9,8 @@ PnWind 是一个 Go 后端框架，用来快速搭建企业中后台的用户管
 - **轻量。** 内核只做基础设施：配置、数据库连接池、启动和优雅退出、基础中间件、日志、任务管理。代码平铺直叙，没有多余的抽象。
 - **上手快。** 一个页面三个文件（控制器、服务、结构体），照着现成的页面写。接口地址、参数校验、权限、操作日志都按约定自动对上。
 - **性能好。** HTTP 层是 Fiber v3（fasthttp），数据库用 sqlx 手写 SQL、参数化查询。
-- **登录与鉴权。** JWT 登录，一个账号只能有一处登录，权限细到按钮，操作日志入库。
-- **八个系统页面。** 基础设置、管理员、角色、菜单、部门、在线用户、操作日志、用户，带一套管理前端。
+- **登录与鉴权。** JWT 登录，支持管理员（`user_type=1`）与普通用户（`user_type=2`）双通道隔离及双菜单分组（管理菜单 `menu_class=0`、用户菜单 `menu_class=1`），一个账号只能有一处登录，权限细到按钮，操作日志入库；可选配置 LDAP、OIDC 外部认证，支持本地管理员两步验证（TOTP）与 30 天受信浏览器。
+- **八个系统页面与双个人中心。** 基础设置、管理员、角色、菜单、部门、在线用户、操作日志、用户，以及管理员个人中心（两步验证、受信浏览器）与普通用户个人中心（资料、自助改密），带一套管理前端。
 - **优雅退出。** 退出时等定时任务、后台协程和进行中的请求全部做完，不设超时。
 - **任务管理。** 按 cron 表达式定时执行的任务，和常驻的后台协程，都由内核管着。
 - **分区表管理。** 给按月分区的表提前建好后面几个月的分区，带一张演示表。
@@ -32,8 +32,9 @@ PnWind 是一个 Go 后端框架，用来快速搭建企业中后台的用户管
 |---|---|
 | `main.go` | 装配清单：读配置、连数据库、挂中间件和路由、登记定时任务、启动 |
 | `core/` | 内核，只做基础设施，不知道业务的约定。说明见 [core/CORE.md](core/CORE.md) |
-| `syscore/` | 业务层的公共部分：页面注册和分发（`routers`）、登录校验和权限（`middleware`）、操作日志（`logutils`）、响应码和助手函数（`utils`）、WebSocket（`PnWebSocket`） |
-| `sysauth/` | 登录、退出 |
+| `syscore/` | 业务层的公共部分：页面注册和分发（`routers`）、登录校验和权限（`middleware`）、操作日志（`logutils`）、响应码和助手函数（`utils`）、WebSocket（`PnWebSocket`）、登录增强服务插件（`service/authservice`） |
+| `sysauth/` | 管理员登录与退出（本地/LDAP/OIDC/两步验证/受信浏览器）、管理员个人中心（`/sysauth/profile`）、普通用户登录（`/sysuser/auth`） |
+| `sysuser/` | 普通用户端受鉴权页面（目前含用户个人中心 `/sysuser/myprofile`，`menu_class = 1`） |
 | `sysmgr/` | 八个系统页面；页面集中在 `sysmgr/00_registercontroller.go` 里注册 |
 | `sql/` | 建表（`0001_create_tables.sql`）、初始数据（`0002_seed_data.sql`） |
 | `conf/` | 配置文件 `dbconfig.json` |
@@ -76,6 +77,7 @@ _bin/
    | `LoadRuters` | 装哪几组路由，每一项是组名和地址前缀，例如 `{"name": "web", "prefix": "/web"}` |
    | `DeviceId` | 节点号（0 到 1023），用来生成雪花 ID，几个实例不能相同 |
    | `OpenDataDelete` | 是否开放删除数据 |
+   | `Ldap`、`Oidc` | 可选，外部认证配置节，默认都不启用；启用后启动期自动校验必填项与默认角色 |
 
    其余的（`ProxyProtocol`、`ProxyTrusted`、`PprofAddr`、`LogDir`、`LogFileOnly`、`LogKeepDays` 等）见 [core/CORE.md](core/CORE.md)。
 
@@ -110,8 +112,11 @@ _bin/
 
 路由按组装，一组一个地址前缀，由配置项 `LoadRuters` 决定。现在的页面都注册在 `web` 这一组，前缀是 `/web`。
 
-- **登录：** `POST /web/sysauth/auth/login`，请求体 `{"username": "...", "password": "..."}`。`password`（和下面的 `password2`）不是明文：是明文连做三次 MD5 之后的 32 位小写十六进制串，前端的登录页就是这样提交的，直接调接口时要自己先算（默认管理员的 `admin123` 算出来是 `105dad91250a07b716d6a714a3e676b8`）。响应的 `data.accessToken` 放进之后每个请求的 `Authorization: Bearer <令牌>` 头里。一个账号只能有一处登录：已经在别处登录着时回 `-10034`，带上二次密码 `password2` 再登录，会把那一处踢下线。退出是 `POST /web/sysauth/auth/logout`。
-- **页面：** `/web/<页面地址>/<act>`，例如部门列表是 `POST /web/sysmgr/sysset/sysdept/list`。默认仅允许 `POST`，仅显式声明 `AllowGet` 的只读接口（如 `getmainmenu`、`getsysconfig`）允许 `GET`。除了登录页，都要先登录，而且这个操作要在菜单表里配了权限（取主菜单 `getmainmenu`、取公开系统参数 `getsysconfig` 登录了就能调）。有哪些页面、每个页面有哪些 act，启动时会打印出来；当配置 `"Debug": true` 时，`GET /web/` 也返回这一份。
+- **登录：**
+  - 管理员登录：`POST /web/sysauth/auth/login`，请求体 `{"username": "...", "password": "..."}`（可选 `password2`、`auth:"ldap"`、`totp`、`remember`）。`password`（本地登录时和 `password2`）是明文连做三次 MD5 之后的 32 位小写十六进制串（默认管理员的 `admin123` 算出来是 `105dad91250a07b716d6a714a3e676b8`）。响应的 `data.accessToken` 放进之后每个请求的 `Authorization: Bearer <令牌>` 头里。一个账号只能有一处登录：已经在别处登录着时回 `-10034`，带上二次密码 `password2` 再登录，会把那一处踢下线。登录入口配置查询为 `POST /web/sysauth/auth/config`；启用 OIDC 时支持 `GET /web/sysauth/auth/oidclogin`、`GET /web/sysauth/auth/oidccallback` 与 `POST /web/sysauth/auth/oidcticket`。
+  - 普通用户登录：`POST /web/sysuser/auth/login`，请求体 `{"account": "...", "password": "..."}`（支持手机号、邮箱或唯一用户名称，登录后签发 `user_type=2` 令牌，仅可访问用户菜单 `menu_class=1` 的接口，后登录自动顶替在线会话）。
+  - 退出登录（管理员与普通用户共用）：`POST /web/sysauth/auth/logout`。
+- **页面：** `/web/<页面地址>/<act>`，例如部门列表是 `POST /web/sysmgr/sysset/sysdept/list`。默认仅允许 `POST`，仅显式声明 `AllowGet` 的只读接口（如 `getmainmenu`、`getsysconfig`、`oidclogin`、`oidccallback`）允许 `GET`。除了登录页，都要先登录，而且这个操作要在菜单表里配了权限且菜单分组与登录身份匹配（取主菜单 `getmainmenu`、取公开系统参数 `getsysconfig` 登录了就能调）。有哪些页面、每个页面有哪些 act，启动时会打印出来；当配置 `"Debug": true` 时，`GET /web/` 也返回这一份。
 - **响应：** 统一是 `{"code": 0, "message": "", "data": ...}`。`code` 为 0 表示成功，负数是错误码（定义在 `syscore/utils/mgr_define.go`）。业务上的错误 HTTP 状态码仍然是 200；令牌有问题（无效，或者已经退出、被顶替）是 401；地址不存在是 404。
 - **健康检查：** `GET /livez`、`GET /readyz`，不用登录。
 - **WebSocket：** `/ws`。
@@ -126,10 +131,10 @@ _bin/
 
 ## 测试
 
-项目带 16 个单元测试包，运行全量测试：
+项目带 18 个单元测试包，运行全量测试：
 
 ```sh
-go test ./core ./core/database ./core/pnlibs ./core/pnlogrus ./core/pnamqp ./core/pnpartmgr ./core/pntask ./core/util ./core/validation ./syscore/... ./sysauth/... ./sysmgr/...
+go test ./core ./core/database ./core/pnlibs ./core/pnlogrus ./core/pnamqp ./core/pnpartmgr ./core/pntask ./core/util ./core/validation ./syscore/... ./sysauth/... ./sysmgr/... ./sysuser/...
 ```
 
 其中连数据库的测试要设环境变量 `PNWIND_TEST_DSN`（形如 `postgres://账号:口令@地址:端口/库名`），没有设置时自动跳过。

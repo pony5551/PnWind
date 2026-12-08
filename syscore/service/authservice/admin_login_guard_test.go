@@ -1,4 +1,5 @@
-package sysauth
+// 文件职责：测试管理员登录防爆破守卫 AdminLoginGuard 的双维度锁定、别名归并、有界淘汰与自动解锁行为。
+package authservice
 
 import (
 	"fmt"
@@ -6,14 +7,14 @@ import (
 	"time"
 )
 
-// TestLoginGuardPairAndIPLock 验证 (IP, 账号) 锁定不远程锁死其他 IP、别名归并防轮换、独立双容量防跨表挤出淘汰及自动解锁。
-func TestLoginGuardPairAndIPLock(t *testing.T) {
+// TestAdminLoginGuardPairAndIPLock 验证 (IP, 账号) 锁定不远程锁死其他 IP、别名归并防轮换、独立双容量防跨表挤出淘汰及自动解锁。
+func TestAdminLoginGuardPairAndIPLock(t *testing.T) {
 	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
-	g := NewLoginGuard(100)
+	g := NewAdminLoginGuard(100)
 	g.nowFn = func() time.Time { return now }
 
 	// 1. 同一 IP 对同一账号（轮换别名但归并到同一规范 user_id）连续失败 5 次触发锁定
-	for i := 0; i < userFailLimit-1; i++ {
+	for i := 0; i < adminUserFailLimit-1; i++ {
 		g.RecordFailure("10.0.0.1", fmt.Sprintf("alias-%d", i), "superadmin")
 		if locked, _, _ := g.Check("10.0.0.1", "superadmin"); locked {
 			t.Fatalf("第 %d 次失败不应提前锁定", i+1)
@@ -30,13 +31,13 @@ func TestLoginGuardPairAndIPLock(t *testing.T) {
 	}
 
 	// 锁定期满后自动解锁
-	now = now.Add(userLockDur + time.Second)
+	now = now.Add(adminUserLockDur + time.Second)
 	if locked, _, _ := g.Check("10.0.0.1", "superadmin"); locked {
 		t.Fatal("锁定期满后应自动解锁")
 	}
 
 	// ResetAccount 同时清除登录名与规范 user_id 桶
-	for i := 0; i < userFailLimit-1; i++ {
+	for i := 0; i < adminUserFailLimit-1; i++ {
 		g.RecordFailure("10.0.0.3", "13800001111", "bob_id")
 	}
 	g.ResetAccount("10.0.0.3", "13800001111", "bob_id")
@@ -46,7 +47,7 @@ func TestLoginGuardPairAndIPLock(t *testing.T) {
 	}
 
 	// 2. 单 IP 针对不同随机账号 1 分钟内失败 20 次触发 IP 冷却
-	for i := 0; i < ipFailLimit; i++ {
+	for i := 0; i < adminIPFailLimit; i++ {
 		g.RecordFailure("192.168.10.9", fmt.Sprintf("rand-user-%d", i))
 	}
 	locked, _, reason = g.Check("192.168.10.9", "fresh-user")
@@ -55,9 +56,9 @@ func TestLoginGuardPairAndIPLock(t *testing.T) {
 	}
 
 	// 3. 独立双容量上限防跨表淘汰：撑满 pairBuckets 不能把 ipBuckets 里已锁定的 IP 挤掉
-	bounded := NewLoginGuard(30)
+	bounded := NewAdminLoginGuard(30)
 	bounded.nowFn = func() time.Time { return now }
-	for i := 0; i < ipFailLimit; i++ {
+	for i := 0; i < adminIPFailLimit; i++ {
 		bounded.RecordFailure("203.0.113.5", fmt.Sprintf("spray-%d", i))
 	}
 	// 用另一 IP 灌入 200 个随机账号撑满 pairBuckets
@@ -69,6 +70,6 @@ func TestLoginGuardPairAndIPLock(t *testing.T) {
 	}
 	ipSz, pairSz := bounded.Size()
 	if ipSz > 30 || pairSz > 30 {
-		t.Fatalf("LoginGuard 超出单表有界上限: ipSz=%d pairSz=%d", ipSz, pairSz)
+		t.Fatalf("AdminLoginGuard 超出单表有界上限: ipSz=%d pairSz=%d", ipSz, pairSz)
 	}
 }

@@ -21,6 +21,7 @@ type LoginClaims struct {
 
 type SysMenuAuth struct {
 	Id        int64          `db:"id"`
+	MenuClass int16          `db:"menu_class"` // 菜单分组：0 管理菜单，1 用户菜单
 	Title     sql.NullString `db:"title"`
 	PageAct   sql.NullString `db:"pageact"`
 	MenuTitle sql.NullString `db:"menutitle"`

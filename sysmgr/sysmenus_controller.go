@@ -27,15 +27,33 @@ func (c *SysMenusCont) parseMenuParams(pnctx *pncontext.PnContext) (parentId int
 	return
 }
 
-// loadMenuData 从数据库一次性加载全量菜单数据（菜单为树形结构，全量加载后在内存中递归组装）
-func (c *SysMenusCont) loadMenuData(pnctx *pncontext.PnContext) (menusData []models.SysMenus, err error) {
-	err = c.SVC.IntoTempMenu(pnctx, &menusData)
+// loadMenuData 从数据库一次性加载一个菜单分组的全部菜单（菜单为树形结构，全量加载后在内存中组装）；menuClass 见 IntoTempMenu
+func (c *SysMenusCont) loadMenuData(pnctx *pncontext.PnContext, menuClass int16) (menusData []models.SysMenus, err error) {
+	err = c.SVC.IntoTempMenu(pnctx, &menusData, menuClass)
 	return
 }
 
-// 获取主体菜单（用于前端路由渲染，含 meta 结构）：只给这个账号有权限的菜单和按钮，见 menuAllow
+// listClass 菜单管理页、角色管理页要看哪个菜单分组：地址参数 menuclass，不带或 0 是管理菜单，1 是用户菜单，all 是两组都要
+func listClass(pnctx *pncontext.PnContext) (int16, error) {
+	switch pnctx.Query("menuclass", "0") {
+	case "0":
+		return models.MenuClassAdmin, nil
+	case "1":
+		return models.MenuClassUser, nil
+	case "all":
+		return -1, nil
+	}
+	return 0, pncontext.NewError(utils.Resp_code_paramParsel20002, "菜单分组只能是 0、1 或者 all")
+}
+
+// 获取主体菜单（用于前端路由渲染，含 meta 结构）：只给登录的人自己那个菜单分组里（管理员是管理菜单，用户是用户菜单）、
+// 这个账号有权限的菜单和按钮，见 menuAllow
 func (c *SysMenusCont) Page_getmainmenu(pnctx *pncontext.PnContext) error {
-	menusData, err := c.loadMenuData(pnctx)
+	token, _ := pnctx.TokenList.(*models.SysTokenList) // 取主菜单要登录，登录校验放进来的就是它
+	if token == nil {
+		return pnctx.RespOK([]SysMenusListItem{}, "")
+	}
+	menusData, err := c.loadMenuData(pnctx, token.MenuClass())
 	if err != nil {
 		return err
 	}
@@ -55,7 +73,7 @@ func menuAllow(pnctx *pncontext.PnContext) map[string]bool {
 	if token == nil {
 		return map[string]bool{}
 	}
-	if token.UserId == "superadmin" {
+	if token.IsSuperAdmin() {
 		return nil
 	}
 	allow := make(map[string]bool, len(token.UserMenuSet))
@@ -65,9 +83,13 @@ func menuAllow(pnctx *pncontext.PnContext) map[string]bool {
 	return allow
 }
 
-// 获取菜单列表（用于菜单管理页面，含完整字段）
+// 获取菜单列表（用于菜单管理页面，含完整字段）。地址参数 menuclass 选菜单分组，见 listClass
 func (c *SysMenusCont) Page_menulist(pnctx *pncontext.PnContext) error {
-	menusData, err := c.loadMenuData(pnctx)
+	menuClass, err := listClass(pnctx)
+	if err != nil {
+		return err
+	}
+	menusData, err := c.loadMenuData(pnctx, menuClass)
 	if err != nil {
 		return err
 	}

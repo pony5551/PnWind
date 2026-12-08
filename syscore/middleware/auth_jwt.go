@@ -27,8 +27,6 @@ import (
 var TokenLife = 72 * time.Hour
 
 const (
-	superAdmin = "superadmin" // 超级管理员的 user_id：不查个人权限
-
 	// 免个人按钮权限豁免必须同时匹配完整页面路径后缀与 act，兼顾自定义 LoadRuters 前缀并防止跨模块末段碰撞。
 	mainMenuPageSuffix  = "/sysmgr/sysset/sysmenus"
 	mainMenuActName     = "getmainmenu"
@@ -109,7 +107,8 @@ func TokenFromRequest(ctx fiber.Ctx) string {
 //	                                     同时按节流策略刷新最近活动时间和地址
 //	3. 这个操作在菜单表里登记了按钮行    没有登记：未配置权限（-30001）。取主菜单、取系统参数（完整路径匹配）登录即可调
 //	4. 按钮行上要求记操作日志的          等请求处理完写一条带结果标记（[成功]/[无权]/[失败]）的脱敏操作日志
-//	5. 个人权限：令牌的菜单权限里有它    没有：没有权限（-30002）。超级管理员不查
+//	5. 个人权限：按钮行的菜单分组和登录的人对得上（管理菜单要管理员，用户菜单要用户），
+//	   而且令牌的菜单权限里有它          不然：没有权限（-30002）。超级管理员只免后一半，分组照样要对上
 //
 // 权限键是 m_<页面名>:<act>，例如 m_sysdept:add，和菜单表里按钮行的 name 一致。
 // -------------------------------------------------------------------------
@@ -161,7 +160,7 @@ func IsAuthenticated(ctx fiber.Ctx) (retErr error) {
 		return ctx.Next()
 	}
 	menuAuth := authmodels.SysMenuAuth{}
-	err = db.GetContext(dbCtx, &menuAuth, `select p.id, p.title, p.name as pageact, m.title as menutitle, m.path as menupath, p.loged
+	err = db.GetContext(dbCtx, &menuAuth, `select p.id, p.menu_class, p.title, p.name as pageact, m.title as menutitle, m.path as menupath, p.loged
 		from db_sys_menus p inner join db_sys_menus m on (p.parent_id = m.id)
 		where p.menu_type = 3 and p.name = $1`, pageAct)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -193,8 +192,11 @@ func IsAuthenticated(ctx fiber.Ctx) (retErr error) {
 		}()
 	}
 
-	// 5. 个人权限：超级管理员不查；其他人的菜单权限里要有这个操作，精确匹配
-	if tokenList.UserId != superAdmin && !slices.Contains(tokenList.UserMenuSet, pageAct) {
+	// 5. 个人权限。先看菜单分组：这一行是管理菜单的，登录的得是管理员；是用户菜单的，得是用户（令牌表的 user_type）。
+	//    对不上的一律拒绝，令牌的菜单权限里有这个操作也不行，超级管理员也不例外：两种人各用各的接口，谁也调不了另一组的。
+	//    分组对上以后：超级管理员不查；其他人的菜单权限里要有这个操作，精确匹配
+	if menuAuth.MenuClass != tokenList.MenuClass() ||
+		(!tokenList.IsSuperAdmin() && !slices.Contains(tokenList.UserMenuSet, pageAct)) {
 		completed = true
 		return pncontext.NewError(utils.Resp_code_authFail30002, "您没有【"+title+"】的操作权限")
 	}

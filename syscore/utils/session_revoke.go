@@ -55,7 +55,7 @@ func DropTokensByRoleCode(ctx context.Context, q tokenExecQuerier, roleCode stri
 	}
 	var uids []string
 	err := q.SelectContext(ctx, &uids, `DELETE FROM db_sys_tokenlist
-		WHERE user_id <> 'superadmin'
+		WHERE NOT (user_type = 1 AND user_id = 'superadmin')
 		  AND $1 = ANY(roles)
 		RETURNING user_id`, roleCode)
 	return uids, err
@@ -69,7 +69,7 @@ func DropTokensByRoleIDs(ctx context.Context, q tokenExecQuerier, roleIDs ...int
 	}
 	var uids []string
 	err := q.SelectContext(ctx, &uids, `DELETE FROM db_sys_tokenlist
-		WHERE user_id <> 'superadmin'
+		WHERE NOT (user_type = 1 AND user_id = 'superadmin')
 		  AND roles && (SELECT COALESCE(array_agg(code::text), '{}'::text[]) FROM db_sys_role WHERE id = ANY($1))
 		RETURNING user_id`, pg.Array(roleIDs))
 	return uids, err

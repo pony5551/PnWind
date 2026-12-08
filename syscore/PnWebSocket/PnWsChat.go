@@ -854,6 +854,14 @@ func (c *PnChatCenter) UseWebSocket(app *fiber.App) {
 			}
 			return ctx.Status(fiber.StatusUnauthorized).JSON(pageResp)
 		}
+		// 管理员通道（/ws）仅限管理员（user_type=1）接入，普通用户（user_type=2）一律拒绝
+		if tokenList.UserType != models.UserTypeAdmin {
+			pageResp := fiber.Map{
+				"code":    utils.Resp_code_authFail30002,
+				"message": utils.RespCodeEnum(utils.Resp_code_authFail30002).CodeParse(),
+			}
+			return ctx.Status(fiber.StatusForbidden).JSON(pageResp)
+		}
 
 		// 更新 tokenList；Ip 显式深拷贝，避免 websocket.Conn.capture 浅拷贝结构体后与 fasthttp 缓冲区产生悬垂引用
 		now := time.Now()

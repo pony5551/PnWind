@@ -36,8 +36,10 @@ PnWind：Go 中后台用户管理框架（Fiber v3 · sqlx · PostgreSQL），�
 | `syscore/middleware/` | 登录校验、权限、操作日志的入口（`auth_jwt.go`） |
 | `syscore/logutils/` | 操作日志入库 |
 | `syscore/utils/` | 响应码（`mgr_define.go`）、统一的错误出口（`ErrorHandler`）、页面常用的助手函数 |
-| `syscore/PnWebSocket/` | WebSocket（`/ws`） |
-| `sysauth/` | 登录、退出 |
+| `syscore/PnWebSocket/` | WebSocket（`/ws`，仅限管理员 `user_type=1` 接入） |
+| `syscore/service/authservice/` | 登录增强核心与服务插件：LDAP/OIDC 外部认证、TOTP 两步验证、受信浏览器登记与过期清理、管理员与用户登录限流及普通用户登录核对（`CheckLogin`） |
+| `sysauth/` | 管理员登录/退出（本地/LDAP/OIDC/TOTP/受信浏览器）、管理员个人中心（`/sysauth/profile`）、普通用户登录（`/sysuser/auth`） |
+| `sysuser/` | 普通用户端页面（用户个人中心 `/sysuser/myprofile`，`menu_class = 1`），注册在 `00_registercontroller.go` |
 | `sysmgr/` | 八个系统页面：`<页面>_controller.go`、`<页面>_service.go`，结构体在 `sysmgr/models/<页面>_model.go`，注册在 `00_registercontroller.go` |
 | `sql/` | `0001_create_tables.sql` 建表，`0002_seed_data.sql` 初始数据，`upgrade_<日期>_<表名>.sql` 升级脚本 |
 | `conf/` | 配置文件 `dbconfig.json`。运行时用的那一份里有数据库口令和签名密钥：内容不要输出，不要复制到别处 |
@@ -59,7 +61,7 @@ PnWind：Go 中后台用户管理框架（Fiber v3 · sqlx · PostgreSQL），�
 | `go build ./...` | 只检查编不编得过。交出去之前三个系统都要过：`GOOS` 设成 `windows`、`linux`、`darwin` 各编一遍（加 `CGO_ENABLED=0`） |
 | `gofmt -l <改过的文件>` | 检查格式，应当没有输出 |
 | `go vet <改过的包>` | 静态检查，连测试文件一起 |
-| `go test ./core ./core/database ./core/pnlibs ./core/pnlogrus ./core/pnamqp ./core/pnpartmgr ./core/pntask ./core/util ./core/validation ./syscore/... ./sysauth/... ./sysmgr/...` | 全量单元测试（16 个测试包）。连数据库的要设 `PNWIND_TEST_DSN`，没设时自动跳过。不要写成 `./core/...`：第三方库的副本 `core/validation/govalidator` 自己的测试代码过不了 `go test` 自带的 `go vet` 检查，会显示失败 |
+| `go test ./core ./core/database ./core/pnlibs ./core/pnlogrus ./core/pnamqp ./core/pnpartmgr ./core/pntask ./core/util ./core/validation ./syscore/... ./sysauth/... ./sysmgr/... ./sysuser/...` | 全量单元测试（18 个测试包）。连数据库的要设 `PNWIND_TEST_DSN`，没设时自动跳过。不要写成 `./core/...`：第三方库的副本 `core/validation/govalidator` 自己的测试代码过不了 `go test` 自带的 `go vet` 检查，会显示失败 |
 | `pnpm install`、`pnpm build`（在 `web/` 里） | 构建前端，产物在 `web/dist`，复制成 `_bin/public` |
 | `pnpm dev`（在 `web/` 里） | 前端开发服务器，8848 端口，`/web` 开头的请求转给 `http://127.0.0.1:9001` |
 
@@ -77,7 +79,7 @@ PnWind：Go 中后台用户管理框架（Fiber v3 · sqlx · PostgreSQL），�
 - **服务**（`<页面>_service.go`）：结构体内嵌 `pageservice.PageService`（页面服务的基类，在 `core/pageservice`；`core/service` 是服务插件的接口，不是它），方法的第一个参数是 `pnctx *pncontext.PnContext`，用 `pnctx.DB` 查库。SQL 手写，值一律走参数（批量条件用 `ANY($1)` + `pq.Array(...)`，动态表名/列名必须过 `utils.QuoteIdent`，手写 `WHERE` 含 `OR` 条件时必须显式加外层括号防止数据权限条件短路）；`LIKE` 的值先过 `utils.EscapeLikeParam`。需要部门数据隔离时调用 `utils.ResolveAdminScope` + `utils.ScopeDeptClause` / `utils.CheckDeptInScope`，严禁信任前端传入的部门/租户标识。口令存储一律走 `utils.HashPassword` / `utils.VerifyPassword`（bcrypt）。要事务用 `pnctx.Tx`。违反唯一约束的错误过 `utils.DupErr(err, map[约束名]提示)`，前端看到的是说得出原因的提示（见部门管理的 `dupErr`）。
 - **控制器**（`<页面>_controller.go`）：结构体内嵌 `controller.ControllerBase`。一个操作一个方法 `Page_<act>(pnctx *pncontext.PnContext) error`，act 是方法名去掉 `Page_` 再转成小写。方法里必须用强类型表单结构体配合 `pnctx.Bind(&表单)` 取参数并校验，严禁直接绑定 `map[string]any` 或将数据库实体结构体裸绑入库；成功 `pnctx.RespOK(数据, 提示)`，业务上不行 `pnctx.RespErr(错误码, 提示)`（错误码一律为负数，参见 `syscore/utils/mgr_define.go`）；别的错误直接 `return err`，由统一的错误出口转成响应、记日志。删除类操作（物理删除）先看 `core.GConfig.OpenDataDelete`。列表没有数据时返回 `[]`，不返回 `null`。
 - **注册**：`routers.RegisterController(core.GConfig, "web", 页面地址, 控制器)`；不用登录的页面用 `routers.RegisterPublicController`。接口地址是 `/web<页面地址>/<act>`，**默认仅允许 POST**；确需允许 GET 的只读接口须链式调用 `.AllowGet("act名")`，非白名单 GET 返回 `405`。不同路径的页面末段名称（`path.Base`）不可碰撞，否则启动期直接 panic。控制器写了 `PageMain` 方法时，这个页面的请求全部交给它，不按 act 分。
-- **权限**：每个 act 要在菜单表 `db_sys_menus` 里有一行按钮（`menu_type = 3`，`name` 是 `m_<页面地址的最后一段>:<act>`），没有的话登录校验回 `-30001` 未配置权限。这一行的 `loged` 为真才记操作日志。超级管理员（`user_id` 是 `superadmin` 的账号，不是角色 `r_AdminSuper`）之外的人，菜单权限里要有这个 `name`，否则回 `-30002`；菜单权限在登录时由账号的各个角色合起来，改了角色权限、改密、禁用或踢下线时会立即清理受影响账号的令牌并断开在线 WebSocket。取主菜单（`/web/sysmgr/sysset/sysmenus/getmainmenu`）、取公开系统参数（`/web/sysmgr/sysset/sysconfigs/getsysconfig`，仅返回 `sys.*`/`web.*` 白名单分组）例外，登录了就能调，参数表里仍不要放口令、密钥。主菜单只给账号有权限的：页面行或它下面某个按钮的 `name` 在菜单权限里，这个页面就给；目录要下面有给出去的菜单才给；`meta.auths` 只放有权限的按钮；超级管理员全给。新加的页面要在角色管理里给角色勾上，不然只有超级管理员看得到。手写 SQL 加菜单行时每一列都要给值（照 `0002` 的写法）：哪一列是 NULL，所有人的菜单都读不出来。
+- **权限**：每个 act 要在菜单表 `db_sys_menus` 里有一行按钮（`menu_type = 3`，`name` 是 `m_<页面地址的最后一段>:<act>`，`menu_class` 为 `0` 管理菜单或 `1` 用户菜单），没有的话登录校验回 `-30001` 未配置权限。这一行的 `loged` 为真才记操作日志。鉴权先核对 `menu_class` 与登录身份是否匹配（`user_type = 1` 管理员仅可访问 `menu_class = 0`，`user_type = 2` 普通用户仅可访问 `menu_class = 1`，超级管理员也不例外），再核对个人权限：超级管理员（`user_type = 1` 且 `user_id` 是 `superadmin` 的账号，不是角色 `r_AdminSuper`）之外的人，菜单权限里要有这个 `name`，否则回 `-30002`；菜单权限在登录时由账号的各个角色合起来，改了角色权限、改密、禁用或踢下线时会立即清理受影响账号的令牌并断开在线 WebSocket。取主菜单（`/web/sysmgr/sysset/sysmenus/getmainmenu`）、取公开系统参数（`/web/sysmgr/sysset/sysconfigs/getsysconfig`，仅返回 `sys.*`/`web.*` 白名单分组）例外，登录了就能调，参数表里仍不要放口令、密钥。主菜单只给登录者所属菜单分组内有权限的菜单：页面行或它下面某个按钮的 `name` 在菜单权限里，这个页面就给；目录要下面有给出去的菜单才给；`meta.auths` 只放有权限的按钮；`meta.roles` 按分组分别输出 `r_Admin` / `r_Users`；超级管理员在管理菜单组全给。新加的页面要在角色管理里给角色勾上，不然只有超级管理员看得到。手写 SQL 加菜单行时每一列都要给值（照 `0002` 的写法）：哪一列是 NULL，所有人的菜单都读不出来。
 - **前端**：照部门管理写。页面文件放在 `web/src/views/sysmgr/<组>/<页面>/`（`index.vue`、`form.vue`、`utils/`）；接口文件是 `web/src/api/sysmgr/<组>/<页面>.ts`，接口地址的常量加在 `web/src/api/sysmgr/sysmgr_define.ts` 里，请求的地址是常量后面接 `/<act>`。菜单表里页面那一行的 `path` 就是页面文件的位置（部门管理是 `/sysmgr/sysset/sysdept/index`，对应 `web/src/views/sysmgr/sysset/sysdept/index.vue`）；`index.vue` 里 `defineOptions` 的 `name` 要和菜单这一行的 `name` 一样（`m_sysdept`）。
 
 ## 数据库

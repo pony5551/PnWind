@@ -26,6 +26,15 @@ const (
 	Resp_code_loginFail10033 = -10033 //用户已停用
 	Resp_code_loginFail10034 = -10034 //该账号已在别处登录，要带二次密码再登录
 	Resp_code_loginFail10035 = -10035 //二次密码错误
+	Resp_code_loginFail10036 = -10036 //这个账号开了两步验证，要带两步验证码再登录
+	Resp_code_loginFail10037 = -10037 //两步验证码错误
+	Resp_code_loginFail10038 = -10038 //外部认证(LDAP、OIDC)失败，或者这个账号没有被允许登录
+	Resp_code_loginFail10039 = -10039 //两步验证码错的次数太多，这个账号的两步验证暂时锁着
+	Resp_code_loginFail10040 = -10040 //用户登录：账号或密码不正确（没有这个账号、密码不对、还没设过密码，回的是同一个）
+	Resp_code_loginFail10041 = -10041 //用户登录：失败的次数太多，这个账号或者这个来源地址暂时锁着
+	Resp_code_loginFail10042 = -10042 //用户登录：账号还在审核
+	Resp_code_loginFail10043 = -10043 //用户登录：账号已注销
+	Resp_code_loginFail10044 = -10044 //用户登录：这个账号的角色里没有用户菜单的权限
 	Resp_code_loginFail10004 = -10004 //生成token错误
 	Resp_code_loginFail10005 = -10005 //角色不存在
 	Resp_code_loginFail10006 = -10006 //数据库未连接
@@ -64,6 +73,24 @@ func (c RespCodeEnum) CodeParse() (msg string) {
 		return "该账号已在别处登录，请输入二次密码"
 	case Resp_code_loginFail10035:
 		return "二次密码错误"
+	case Resp_code_loginFail10036:
+		return "请输入两步验证码"
+	case Resp_code_loginFail10037:
+		return "两步验证码错误"
+	case Resp_code_loginFail10038:
+		return "外部认证失败，或者这个账号没有被允许登录"
+	case Resp_code_loginFail10039:
+		return "验证码错误次数过多，请 15 分钟后再试"
+	case Resp_code_loginFail10040:
+		return "账号或密码不正确"
+	case Resp_code_loginFail10041:
+		return "失败次数过多，请 15 分钟后再试"
+	case Resp_code_loginFail10042:
+		return "账号还在审核中，暂时不能登录"
+	case Resp_code_loginFail10043:
+		return "账号已注销"
+	case Resp_code_loginFail10044:
+		return "这个账号还没有开通权限，请联系管理员"
 	case Resp_code_loginFail10004:
 		return "生成token错误"
 	case Resp_code_loginFail10005:

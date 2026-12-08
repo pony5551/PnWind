@@ -42,9 +42,11 @@ var (
 	_ RbacQuerier = (*sqlx.Tx)(nil)
 )
 
-// IsSuperAdmin 判断当前请求操作者是否为超级管理员（user_id == SuperAdminUserID）。
+// IsSuperAdmin 判断当前请求操作者是否为超级管理员（同时核验 user_type=1 管理员与 user_id=superadmin，防普通用户同名越权）。
 func IsSuperAdmin(pnctx *pncontext.PnContext) bool {
-	return pnctx != nil && pnctx.TokenList != nil && pnctx.TokenList.GetUserId() == SuperAdminUserID
+	return pnctx != nil && pnctx.TokenList != nil &&
+		pnctx.TokenList.GetUserType() == models.UserTypeAdmin &&
+		pnctx.TokenList.GetUserId() == SuperAdminUserID
 }
 
 // CallerUserID 提取当前操作者的 user_id。

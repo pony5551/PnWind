@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/pony5551/PnWind/core/pncontext"
+	"github.com/pony5551/PnWind/sysmgr/models"
 
 	"github.com/jmoiron/sqlx"
 	pg "github.com/lib/pq"
@@ -46,7 +47,7 @@ func ResolveAdminScope(ctx context.Context, q scopeQuerier, pnctx *pncontext.PnC
 		UserId:       uid,
 		UserType:     pnctx.TokenList.GetUserType(),
 		Roles:        slices.Clone(pnctx.TokenList.GetRoles()),
-		IsSuperAdmin: uid == SuperAdminUserID,
+		IsSuperAdmin: pnctx.TokenList.GetUserType() == models.UserTypeAdmin && uid == SuperAdminUserID,
 	}
 	if scope.IsSuperAdmin {
 		scope.Unrestricted = true

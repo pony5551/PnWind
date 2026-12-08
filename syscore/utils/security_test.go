@@ -6,6 +6,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/pony5551/PnWind/core/pncontext"
+	"github.com/pony5551/PnWind/sysmgr/models"
+
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -170,5 +173,25 @@ func TestDataScopeClauseAndCheck(t *testing.T) {
 	}
 	if _, err := ScopeDeptClause(limited, "dept_id; DROP TABLE x", params); err == nil {
 		t.Fatal("恶意列名应当被 ScopeDeptClause 拒绝")
+	}
+}
+
+// TestIsSuperAdminRequiresAdminUserType 验证双用户模型下仅 user_type=1（管理员）且 user_id=superadmin 被视为超级管理员，
+// 防止普通用户（user_type=2）同名绕过后台 RBAC 保护。
+func TestIsSuperAdminRequiresAdminUserType(t *testing.T) {
+	adminSuper := &pncontext.PnContext{TokenList: &models.SysTokenList{UserType: models.UserTypeAdmin, UserId: SuperAdminUserID}}
+	if !IsSuperAdmin(adminSuper) {
+		t.Fatal("管理员通道 superadmin 应识别为超级管理员")
+	}
+	userSameID := &pncontext.PnContext{TokenList: &models.SysTokenList{UserType: models.UserTypeUser, UserId: SuperAdminUserID}}
+	if IsSuperAdmin(userSameID) {
+		t.Fatal("普通用户通道即使 user_id=superadmin 也不得被识别为超级管理员")
+	}
+	adminOther := &pncontext.PnContext{TokenList: &models.SysTokenList{UserType: models.UserTypeAdmin, UserId: "admin2"}}
+	if IsSuperAdmin(adminOther) {
+		t.Fatal("非 superadmin 管理员不应识别为超级管理员")
+	}
+	if IsSuperAdmin(nil) || IsSuperAdmin(&pncontext.PnContext{}) {
+		t.Fatal("空上下文或空令牌不应识别为超级管理员")
 	}
 }

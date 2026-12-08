@@ -1,6 +1,7 @@
 package sysmgr
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"slices"
@@ -28,13 +29,14 @@ type SysMenusListRoot struct {
 type SysMenusListItem map[string]interface{}
 type SysMenusListItemMate map[string]interface{}
 
-// IntoTempMenu 从数据库加载全量菜单数据（按 parent_id / rank 排序，便于后续树组装）。
+// IntoTempMenu 从数据库加载一个菜单分组的全部菜单（按 parent_id / rank 排序，便于后续树组装）。
+// menuClass 是菜单分组（models.MenuClassAdmin、MenuClassUser）；负数是两组都要（角色管理页配权限用）。
 // 携带请求上下文超时并附带 LIMIT 10000 兜底，防止慢查询或异常大表 OOM。
-func (c *SysMenusService) IntoTempMenu(pnctx *pncontext.PnContext, menusData *[]models.SysMenus) (err error) {
+func (c *SysMenusService) IntoTempMenu(pnctx *pncontext.PnContext, menusData *[]models.SysMenus, menuClass int16) (err error) {
 	ctx, cancel := pnctx.DBContext()
 	defer cancel()
-	strSQL := "select * from db_sys_menus where id<>4 order by parent_id asc, rank asc limit 10000"
-	return pnctx.DB.SelectContext(ctx, menusData, strSQL)
+	strSQL := "select * from db_sys_menus where id<>4 and ($1 < 0 or menu_class = $1) order by parent_id asc, rank asc limit 10000"
+	return pnctx.DB.SelectContext(ctx, menusData, strSQL, menuClass)
 }
 
 // buildMenuParentIndex 按 parent_id 建立 O(N) 邻接索引，保留 menusData 原有的 rank 顺序。
@@ -210,13 +212,18 @@ func (c *SysMenusService) buildMainMenuNodes(byParent map[int64][]models.SysMenu
 		directChildren := byParent[v.Id]
 		auths := collectChildAuths(directChildren, allow)
 
+		// 前端的路由守卫拿它和登录接口回的 roles 比：管理菜单要 r_Admin，用户菜单要 r_Users（两个登录接口各带自己的那一个）
+		menuRoles := []string{"r_Admin"}
+		if v.MenuClass == models.MenuClassUser {
+			menuRoles = []string{"r_Users"}
+		}
 		mnMeta := SysMenusListItemMate{
 			"title":        v.Title,
 			"icon":         v.Icon,
 			"extraIcon":    v.ExtraIcon,
 			"showLink":     v.ShowLink,
 			"showParent":   v.ShowParent,
-			"roles":        []string{"r_Admin"},
+			"roles":        menuRoles,
 			"keepAlive":    v.KeepAlive,
 			"frameSrc":     v.FrameSrc,
 			"frameLoading": v.FrameLoading,
@@ -251,18 +258,40 @@ func (c *SysMenusService) buildMainMenuNodes(byParent map[int64][]models.SysMenu
 	return result
 }
 
-// Insert 新增菜单
+// fixClass 定下这一行在哪个菜单分组：有上级的跟上级走（表单里填的不算），顶级的用表单里的。
+// 一棵菜单树要整个在一个分组里：登录校验按按钮行的分组认它是给管理员用的还是给用户用的（syscore/middleware 的 IsAuthenticated）。
+// 上级不存在时留着表单里的值（和原来一样，不在这里拦）
+func (c *SysMenusService) fixClass(ctx context.Context, q utils.TreeQuerier, dataForm *models.MenusForm) error {
+	if dataForm.ParentId == 0 {
+		return nil
+	}
+	var class int16
+	err := q.GetContext(ctx, &class, "select menu_class from db_sys_menus where id=$1", dataForm.ParentId)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	dataForm.MenuClass = class
+	return nil
+}
+
+// Insert 新增菜单。菜单分组见 fixClass
 func (c *SysMenusService) Insert(pnctx *pncontext.PnContext, dataForm *models.MenusForm) (err error) {
 	ctx, cancel := pnctx.DBContext()
 	defer cancel()
+	if err = c.fixClass(ctx, pnctx.DB, dataForm); err != nil {
+		return err
+	}
 	sqlStr := `
 INSERT INTO db_sys_menus (
-  menu_type, parent_id, title, name, path, component, rank, redirect,
+  menu_class, menu_type, parent_id, title, name, path, component, rank, redirect,
   icon, extra_icon, enter_transition, leave_transition, active_path, auths,
   frame_src, frame_loading, keep_alive, hidden_tag, fixed_tag, show_link,
   show_parent, loged, created_at, updated_at
 ) VALUES (
-  :menuType, :parentId, :title, :name, :path, :component, :rank, :redirect,
+  :menuClass, :menuType, :parentId, :title, :name, :path, :component, :rank, :redirect,
   :icon, :extraIcon, :enterTransition, :leaveTransition, :activePath, :auths,
   :frameSrc, :frameLoading, :keepAlive, :hiddenTag, :fixedTag, :showLink,
   :showParent, :loged, :createdAt, :updatedAt
@@ -283,7 +312,8 @@ func (c *SysMenusService) dupErr(err error, dataForm *models.MenusForm) error {
 	return utils.DupErr(err, map[string]string{"idx_db_sys_menus_name": msg})
 }
 
-// Update 修改菜单（事务内行锁校验存在性 + 祖先防环校验 + GenerateUpsertSQL，杜绝并发删行 TOCTOU 与树环路）。
+// Update 修改菜单（事务内行锁校验存在性 + 祖先防环校验 + 菜单分组同步 + BuildUpsertSQL，杜绝并发删行 TOCTOU 与树环路）。
+// 菜单分组见 fixClass；这一行下面的菜单、按钮（一层层往下）跟着它换到同一个分组，和改这一行在同一个事务里。
 func (c *SysMenusService) Update(pnctx *pncontext.PnContext, dataForm *models.MenusForm) error {
 	return pnctx.Tx(func(tx *sqlx.Tx) error {
 		ctx, cancel := pnctx.DBContext()
@@ -299,11 +329,14 @@ func (c *SysMenusService) Update(pnctx *pncontext.PnContext, dataForm *models.Me
 		if err := utils.CheckNoTreeCycle(ctx, tx, "db_sys_menus", dataForm.Id, int64(dataForm.ParentId)); err != nil {
 			return err
 		}
+		if err := c.fixClass(ctx, tx, dataForm); err != nil {
+			return err
+		}
 
 		dbParams := util.StructToMap(*dataForm, "db")
 		dbParams["auths"] = utils.JsonbParam(dataForm.Auths) // auths 是 jsonb 列，不能直接传 json.RawMessage
 		fields := []string{
-			"id", "menu_type", "parent_id", "title", "name", "path", "component",
+			"id", "menu_class", "menu_type", "parent_id", "title", "name", "path", "component",
 			"rank", "redirect", "icon", "extra_icon", "enter_transition", "leave_transition",
 			"active_path", "auths", "frame_src", "frame_loading", "keep_alive", "hidden_tag",
 			"fixed_tag", "show_link", "show_parent", "loged", "created_at", "updated_at",
@@ -316,7 +349,14 @@ func (c *SysMenusService) Update(pnctx *pncontext.PnContext, dataForm *models.Me
 		if _, err := tx.NamedExecContext(ctx, strSQL, dbParams); err != nil {
 			return c.dupErr(err, dataForm)
 		}
-		return nil
+		// 用 UNION（不是 UNION ALL）：上下级万一成了环也停得下来；这一行下面的菜单、按钮跟着它换到同一个菜单分组
+		_, err = tx.ExecContext(ctx, `WITH RECURSIVE sub(id) AS (
+				SELECT id FROM db_sys_menus WHERE parent_id = $1
+				UNION
+				SELECT m.id FROM db_sys_menus m JOIN sub s ON m.parent_id = s.id)
+			UPDATE db_sys_menus SET menu_class = $2 WHERE id IN (SELECT id FROM sub) AND menu_class <> $2`,
+			dataForm.Id, dataForm.MenuClass)
+		return err
 	})
 }
 
