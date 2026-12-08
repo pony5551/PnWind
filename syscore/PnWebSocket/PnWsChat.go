@@ -49,6 +49,8 @@ const (
 
 // client 表示一条已通过鉴权的 WebSocket 连接。
 // Send 通道仅允许由 Hub 协程写入与关闭（via closeSend），writePump 仅消费该通道。
+// sendClosed 标记 Send 通道是否已被 Hub 关闭，用于在同轮快照遍历及延迟踢出队列中
+// 彻底杜绝向已关闭 Send 通道投递引发的 `panic: send on closed channel`。
 type client struct {
 	Key    string
 	UserId string
@@ -58,6 +60,7 @@ type client struct {
 
 	sendCloseOnce sync.Once
 	connCloseOnce sync.Once
+	sendClosed    atomic.Bool
 	closed        chan struct{}
 }
 
@@ -76,8 +79,11 @@ func newClient(sKey, userID string, roles []string, conn *websocket.Conn, bufSiz
 }
 
 // closeSend 关闭客户端的发送队列与关闭信号，仅允许由 Hub 协程调用。
+// 必须在 close(cli.Send) 之前原子置位 sendClosed，确保同一协程内后续快照迭代或队列清理
+// 在任何 select 投递前都能识别该连接已关闭，杜绝 send on closed channel panic。
 func (cli *client) closeSend() {
 	cli.sendCloseOnce.Do(func() {
+		cli.sendClosed.Store(true)
 		close(cli.closed)
 		close(cli.Send)
 	})
@@ -156,6 +162,13 @@ type PnChatCenter struct {
 	startOnce sync.Once
 	done      chan struct{}
 	pumpWG    sync.WaitGroup
+
+	// 慢消费者延迟踢出队列（严格仅由 runHub 单协程独占读写，无需额外加锁）：
+	// 广播遍历快照期间遇到慢消费者只从在线表摘除、关闭 Send 并暂存至 pendingKicks，
+	// 待当前广播循环结束后由 drainPendingKicks 迭代发出 logout 与合并后的 onlinelist，
+	// 防止重入 dispatchMsg 导致外层旧快照向已关闭通道发送（send on closed channel）及 O(K^2) 广播放大。
+	pendingKicks  []*client
+	drainingKicks bool
 
 	// 可配置的超时、队列与安全策略参数（单测可覆盖为短超时以加速验证）
 	AllowedOrigins []string // 允许跨域升级 WebSocket 的 Origin 白名单；为空时严格强制同源（Origin.Host == Host）
@@ -388,7 +401,11 @@ func (c *PnChatCenter) unregClient(cli *client) bool {
 	return removed
 }
 
-func (c *PnChatCenter) kickClient(cli *client) {
+// evictSlowClient 在 runHub 协程内仅摘除在线表并关闭慢消费者 Send 通道，不递归发起广播；
+// 若该连接确实是当前在线表中的有效连接，则入队 pendingKicks，交由外层 drainPendingKicks 统一迭代通知。
+// 设计动机：若在此处直接调 dispatchMsg，内层广播踢出的其他慢消费者会提前 close(Send)，
+// 导致外层快照循环推进到该客户端时在 select { case cli.Send <- payload: } 触发确定性 panic。
+func (c *PnChatCenter) evictSlowClient(cli *client) {
 	removed := false
 	c.clientsMu.Lock()
 	if cur, ok := c.clients[cli.Key]; ok && cur == cli {
@@ -398,12 +415,33 @@ func (c *PnChatCenter) kickClient(cli *client) {
 	c.clientsMu.Unlock()
 	cli.closeSend()
 	if removed {
-		c.dispatchMsg("sysnotice", "logout", "system", "all", wsLogoutNotice{
-			UserSid: cli.Key,
-			UserId:  cli.UserId,
-			Roles:   cli.Roles,
-		})
-		c.dispatchMsg("sysnotice", "onlinelist", "system", "all", c.WsGetOnlineList())
+		c.pendingKicks = append(c.pendingKicks, cli)
+	}
+}
+
+// drainPendingKicks 以非递归迭代波次派发本轮广播期间被踢出慢消费者的 logout 通知与合并后的 onlinelist。
+// 严格仅由 runHub 单协程调用；drainingKicks 防止内层 dispatchPlainMsg 再次触发重入。
+// 每波次先全部发完该批 victims 的 logout，再统一只发一次 onlinelist，将级联开销从 O(K^2) 降为线性。
+func (c *PnChatCenter) drainPendingKicks() {
+	if c.drainingKicks || len(c.pendingKicks) == 0 {
+		return
+	}
+	c.drainingKicks = true
+	defer func() {
+		c.drainingKicks = false
+	}()
+
+	for len(c.pendingKicks) > 0 {
+		batch := c.pendingKicks
+		c.pendingKicks = nil
+		for _, cli := range batch {
+			c.dispatchPlainMsg("sysnotice", "logout", "system", "all", wsLogoutNotice{
+				UserSid: cli.Key,
+				UserId:  cli.UserId,
+				Roles:   cli.Roles,
+			})
+		}
+		c.dispatchPlainMsg("sysnotice", "onlinelist", "system", "all", c.WsGetOnlineList())
 	}
 }
 
@@ -462,13 +500,17 @@ func (c *PnChatCenter) closeAllClients() {
 	}
 }
 
-// enqueue 向单个客户端的非阻塞发送队列投递数据；队列满表明慢消费者积压，直接踢出保护 Hub 与其余客户端。
+// enqueue 向单个客户端的非阻塞发送队列投递数据；队列满表明慢消费者积压，摘除并登记待通知队列以保护 Hub 与其余客户端。
+// 调用契约：仅允许由 runHub 单协程调用；先检查 sendClosed 拦截同波次已被关闭的客户端，杜绝 send on closed channel。
 func (c *PnChatCenter) enqueue(cli *client, payload []byte) {
+	if cli == nil || cli.sendClosed.Load() {
+		return
+	}
 	select {
 	case cli.Send <- payload:
 	default:
 		log.Warnf("websocket 慢消费者队列已满，断开连接 key=%s", cli.Key)
-		c.kickClient(cli)
+		c.evictSlowClient(cli)
 	}
 }
 
@@ -502,6 +544,7 @@ func (c *PnChatCenter) broadcastLoginNotice(joined *client) {
 		}
 		c.enqueue(cli, []byte(payload))
 	}
+	c.drainPendingKicks()
 }
 
 // handleClientFrame 解析并校验客户端上行文本帧。
@@ -549,6 +592,7 @@ func (c *PnChatCenter) dispatchMsg(msgtype, msgevent, sender, target string, msg
 						}
 						c.enqueue(cli, []byte(payload))
 					}
+					c.drainPendingKicks()
 					return
 				}
 			}
@@ -575,6 +619,7 @@ func (c *PnChatCenter) dispatchPlainMsg(msgtype, msgevent, sender, target string
 		for _, cli := range c.snapshotClients() {
 			c.enqueue(cli, payload)
 		}
+		c.drainPendingKicks()
 		return
 	}
 
@@ -591,6 +636,7 @@ func (c *PnChatCenter) dispatchPlainMsg(msgtype, msgevent, sender, target string
 	if senderCli != nil && senderCli != targetCli {
 		c.enqueue(senderCli, payload)
 	}
+	c.drainPendingKicks()
 }
 
 func (c *PnChatCenter) serveConn(con *websocket.Conn) {

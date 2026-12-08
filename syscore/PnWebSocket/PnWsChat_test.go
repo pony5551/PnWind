@@ -385,3 +385,72 @@ func TestCheckWSOrigin(t *testing.T) {
 		t.Fatalf("外站 Origin 连本机服务应返回 403，got status=%v err=%v", respDevEvil.StatusCode, err)
 	}
 }
+
+// TestPnChatCenterMultipleSlowConsumersNoPanic 验证同一轮广播快照中存在多个已满慢消费者时，
+// Hub 采用非递归迭代踢出波次，不会触发 send on closed channel panic，且健康客户端可继续收发消息（MCH-01 回归）。
+func TestPnChatCenterMultipleSlowConsumersNoPanic(t *testing.T) {
+	center := NewPnChatCenter()
+	center.sendBufSize = 1
+
+	// 构造 3 个慢消费者（Send 缓冲已填满且无 writePump 消费）与 1 个健康客户端（大缓冲）
+	slow1 := newClient("slow1", "u_s1", []string{"r_Admin"}, nil, 1)
+	slow2 := newClient("slow2", "u_s2", []string{"r_Admin"}, nil, 1)
+	slow3 := newClient("slow3", "u_s3", []string{"r_Admin"}, nil, 1)
+	healthy := newClient("healthy", "u_ok", []string{"r_Admin"}, nil, 32)
+
+	slow1.Send <- []byte("prefill-1")
+	slow2.Send <- []byte("prefill-2")
+	slow3.Send <- []byte("prefill-3")
+
+	center.regClient(slow1)
+	center.regClient(slow2)
+	center.regClient(slow3)
+	center.regClient(healthy)
+
+	// 直接触发全员广播：旧实现在踢 slow1 时同步递归 dispatchMsg 踢掉 slow2 并 close(slow2.Send)，
+	// 外层快照循环迭代到 slow2 即确定性 panic: send on closed channel。
+	center.dispatchPlainMsg("usermsg", "chatmsg", "healthy", "all", "trigger-evict")
+
+	// 3 个慢消费者均应已从在线表摘除且 Send 已关闭
+	for _, sc := range []*client{slow1, slow2, slow3} {
+		if !sc.sendClosed.Load() {
+			t.Fatalf("慢消费者 %s 的 Send 通道应已关闭", sc.Key)
+		}
+	}
+	list := center.WsGetOnlineList()["onlinelist"].([]string)
+	if len(list) != 1 || list[0] != "healthy" {
+		t.Fatalf("在线表应仅保留健康客户端，实际: %v", list)
+	}
+
+	// 健康客户端应收到初始聊天帧、全部 3 条 logout 与合并后的 onlinelist（且后续广播依然正常工作）
+	center.dispatchPlainMsg("usermsg", "chatmsg", "healthy", "all", "after-evict")
+	var gotAfter bool
+	logoutCnt := 0
+	onlineCnt := 0
+	for len(healthy.Send) > 0 {
+		raw := <-healthy.Send
+		var m map[string]any
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatalf("健康客户端收到非法 JSON: %v", err)
+		}
+		switch m["msgevent"] {
+		case "logout":
+			logoutCnt++
+		case "onlinelist":
+			onlineCnt++
+		case "chatmsg":
+			if m["msgdata"] == "after-evict" {
+				gotAfter = true
+			}
+		}
+	}
+	if logoutCnt != 3 {
+		t.Fatalf("期望收到 3 条 logout 通知，实际 %d", logoutCnt)
+	}
+	if onlineCnt != 1 {
+		t.Fatalf("同波次慢消费者踢出应合并为 1 条 onlinelist，实际 %d", onlineCnt)
+	}
+	if !gotAfter {
+		t.Fatal("踢出多个慢消费者后健康客户端应能正常收到后续广播")
+	}
+}

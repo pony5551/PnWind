@@ -394,58 +394,74 @@ func (client *PnMQClient) changeChannel(channel *amqp.Channel) error {
 	return nil
 }
 
+// maxPushAttempts 限制 Push 单次调用的最大尝试次数（含首次发送），避免 broker 长期不可用时无限阻塞调用方（MCH-05）。
+const maxPushAttempts = 5
+
 // Push 可靠推送消息并等待该消息专属的 Publisher Confirmation。
-// 内部经 pushMu 串行化并使用 PublishWithDeferredConfirmWithContext，杜绝多协程确认错乱与 Timer 泄漏。
+// 内部仅在单次发布与等待确认期间持有 pushMu（串行化单 Channel 上的发布确认，杜绝并发帧交错），
+// 在退避等待期间主动释放 pushMu 并限制最多重试 maxPushAttempts 次，避免全站调用方长期死等（修复 MCH-05）。
 func (client *PnMQClient) Push(data []byte) error {
 	if !client.GetIsReady() {
 		return errNotConnected
 	}
 
-	client.pushMu.Lock()
-	defer client.pushMu.Unlock()
-
 	ticker := time.NewTicker(resendDelay)
 	defer ticker.Stop()
 
-	for {
+	var lastErr error
+	for attempt := 0; attempt < maxPushAttempts; attempt++ {
 		select {
 		case <-client.Done:
 			return errShutdown
 		default:
 		}
 
-		confirm, err := client.publishWithConfirm(data)
-		if err != nil {
-			log.Errorf("push failed. Retrying: %v", err)
-			select {
-			case <-client.Done:
-				return errShutdown
-			case <-ticker.C:
-			}
-			continue
-		}
-
-		waitCtx, cancel := context.WithTimeout(client.ctx, pushTimeout)
-		acked, waitErr := confirm.WaitContext(waitCtx)
-		cancel()
-		if waitErr != nil {
+		confirm, acked, waitErr, pubErr := client.pushOnceWithConfirm(data)
+		if pubErr != nil {
+			lastErr = pubErr
+			log.Errorf("push failed (%d/%d). Retrying: %v", attempt+1, maxPushAttempts, pubErr)
+		} else if waitErr != nil {
 			if client.isClosed() {
 				return errShutdown
 			}
 			log.Warnf("push confirmation failed: %v", waitErr)
 			return fmt.Errorf("push confirmation timeout: %w", waitErr)
-		}
-		if acked {
+		} else if acked {
 			log.Debugf("push confirmed [%d]", confirm.DeliveryTag)
 			return nil
+		} else {
+			lastErr = fmt.Errorf("push not acknowledged [%d]", confirm.DeliveryTag)
+			log.Warnf("push not acknowledged [%d] (%d/%d)", confirm.DeliveryTag, attempt+1, maxPushAttempts)
 		}
-		log.Warnf("push not acknowledged [%d]", confirm.DeliveryTag)
+
+		if attempt+1 >= maxPushAttempts {
+			break
+		}
 		select {
 		case <-client.Done:
 			return errShutdown
 		case <-ticker.C:
 		}
 	}
+	if lastErr == nil {
+		lastErr = errNotConnected
+	}
+	return lastErr
+}
+
+// pushOnceWithConfirm 在 pushMu 保护下执行单次带确认的发布并等待确认返回，确保不持锁退避睡眠。
+func (client *PnMQClient) pushOnceWithConfirm(data []byte) (confirm *amqp.DeferredConfirmation, acked bool, waitErr, pubErr error) {
+	client.pushMu.Lock()
+	defer client.pushMu.Unlock()
+
+	confirm, pubErr = client.publishWithConfirm(data)
+	if pubErr != nil {
+		return nil, false, nil, pubErr
+	}
+	waitCtx, cancel := context.WithTimeout(client.ctx, pushTimeout)
+	defer cancel()
+	acked, waitErr = confirm.WaitContext(waitCtx)
+	return confirm, acked, waitErr, nil
 }
 
 func (client *PnMQClient) publishWithConfirm(data []byte) (*amqp.DeferredConfirmation, error) {
@@ -486,10 +502,14 @@ func (client *PnMQClient) publishWithConfirm(data []byte) (*amqp.DeferredConfirm
 }
 
 // UnsafePush 不等待确认直接发布消息，保留原有导出签名。
+// 与 Push 共用 pushMu 串行化底层 amqp.Channel.PublishWithContext 写帧，防止并发写同一非线程安全 Channel 引发帧错乱（MCH-05）。
 func (client *PnMQClient) UnsafePush(data []byte) error {
 	if !client.GetIsReady() {
 		return errNotConnected
 	}
+
+	client.pushMu.Lock()
+	defer client.pushMu.Unlock()
 
 	client.m.RLock()
 	channel := client.Channel

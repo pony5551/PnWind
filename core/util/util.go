@@ -46,8 +46,19 @@ func RemoveRepeatElement(list []string) []string {
 	return newList
 }
 
-// 任意位置插入元素
+// 预编译正则表达式（包级只读），避免每次调用重复编译制造无谓 CPU 与堆垃圾（修复 MCH-39）。
+var (
+	reHttpServer = regexp.MustCompile(`(http|https)\:\/\/[^/\s]+`)
+	reDigitsOnly = regexp.MustCompile(`^\d+$`)
+)
+
+// 任意位置插入元素；对越界下标执行安全钳制（index<0 插头部，index>len 插尾部），防止切片越界 panic（修复 MCH-39）。
 func SliceInsertElement[T any](slice []T, item T, index int) []T {
+	if index < 0 {
+		index = 0
+	} else if index > len(slice) {
+		index = len(slice)
+	}
 	slice = append(slice[:index], append([]T{item}, slice[index:]...)...)
 	return slice
 }
@@ -289,12 +300,7 @@ func GetProcessName() string {
 }
 
 func GetHttpServerByUrl(AUrl string) string {
-	reg := regexp.MustCompile(`(http|https)\:\/\/[^/\s]+`)
-	if reg == nil {
-		return ""
-	}
-
-	result := reg.FindAllStringSubmatch(AUrl, -1)
+	result := reHttpServer.FindAllStringSubmatch(AUrl, -1)
 	if len(result) < 1 || len(result[0]) < 1 {
 		return ""
 	}
@@ -346,12 +352,9 @@ func FormatNumbers(input string) (string, error) {
 	// 将输入字符串分割成切片
 	numbers := strings.Split(input, ",")
 
-	// 正则表达式匹配数字
-	numberPattern := regexp.MustCompile(`^\d+$`)
-
-	// 用单引号包围每个数字并验证
+	// 用单引号包围每个数字并验证（复用包级预编译正则 reDigitsOnly，修复 MCH-39）
 	for i, num := range numbers {
-		if numberPattern.MatchString(num) {
+		if reDigitsOnly.MatchString(num) {
 			numbers[i] = fmt.Sprintf("'%s'", num)
 		} else {
 			return "", errors.New(fmt.Sprintf("'%s' is not a valid number", num))

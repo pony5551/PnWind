@@ -204,8 +204,11 @@ func Boot(c *SysConfig, exitFn func() error) error {
 	// 服务开始接收连接了，开始按时间表调度定时任务（见 pntask）
 	c.Tasks.StartTask()
 
-	// 监听信号 优雅退出http服务
-	pnlibs.ExitWatch("core.Boot",
+	// 监听信号与运行期主监听异常触发（MCH-04）：
+	// 严格保留既有无超时优雅退出顺序（Tasks.Stop -> exitFn -> app.Shutdown & DB关闭 -> pprof.stop，守住优雅退出绝对等待红线）；
+	// 若 app.Listener(ln) 在 ln.Ready() 之后于运行期意外退出，ExitWatch 会立即走同一套完整收尾并返回非 nil 错误，
+	// 防止主进程停在僵尸态不退出。
+	runErr := pnlibs.ExitWatch("core.Boot", listenErr,
 		// 先停任务调度，一直等正在执行的定时任务和常驻协程全部结束（无超时）。这期间 HTTP 还在线
 		func() error {
 			c.Tasks.Stop()
@@ -236,7 +239,7 @@ func Boot(c *SysConfig, exitFn func() error) error {
 
 	log.Warnln("系统退出.")
 	_ = log.Close()
-	return nil
+	return runErr
 }
 
 // applyTrustProxyConfig 校验并装配 L7 HTTP 反向代理信任链到 Fiber 配置中。
