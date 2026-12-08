@@ -20,6 +20,9 @@ export function useMenu() {
     title: ""
   });
 
+  /** 搜索栏的"菜单分组"：0 后台（管理菜单），1 用户（用户菜单）。列表、新增时默认的分组都按它 */
+  const menuClass = ref(0);
+
   const formRef = ref();
   const dataList = ref([]);
   const loading = ref(true);
@@ -116,7 +119,7 @@ export function useMenu() {
   async function onSearch() {
     // console.log("onSearch", form);
     loading.value = true;
-    const res = await actMenuList(); // 这里是返回一维数组结构，前端自行处理成树结构，返回格式要求：唯一id加父节点parentId，parentId取父节点id
+    const res = await actMenuList(undefined, menuClass.value === 1 ? "1" : "0"); // 这里是返回一维数组结构，前端自行处理成树结构，返回格式要求：唯一id加父节点parentId，parentId取父节点id
     if (res.code === 0) {
       let newData = res.data;
       if (!isAllEmpty(form.title)) {
@@ -155,6 +158,8 @@ export function useMenu() {
       props: {
         formInline: {
           id: row?.id ?? 0,
+          // 修改时是这一行的分组；新增时是当前切到的那一组
+          menuClass: row?.menuClass ?? menuClass.value,
           menuType: row?.menuType ?? 0,
           higherMenuOptions: formatHigherMenuOptions(cloneDeep(dataList.value)),
           parentId: row?.parentId ?? 0,
@@ -270,6 +275,8 @@ export function useMenu() {
 
   return {
     form,
+    /** 菜单分组 */
+    menuClass,
     loading,
     columns,
     dataList,

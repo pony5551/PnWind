@@ -53,7 +53,7 @@ const modules: Record<string, any> = import.meta.glob(
 const routes = [];
 
 // 只加载业务需要的静态路由，避免引入官方演示路由
-const whitemods = ["about.ts", "home.ts", "remaining.ts"];
+const whitemods = ["home.ts", "remaining.ts"];
 Object.keys(modules).forEach(key => {
   if (whitemods.includes(key.split("/").pop())) {
     routes.push(modules[key].default);

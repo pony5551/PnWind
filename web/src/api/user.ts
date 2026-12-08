@@ -25,6 +25,8 @@ export type UserResult = {
     expires: Date;
     tokenid: string;
     MenuSets: Array<any>;
+    /** 登录的是哪一种人：2 是用户（用户登录才有），管理员登录的结果里没有这一项，当 1 */
+    usertype?: number;
   };
 };
 
@@ -84,6 +86,39 @@ export const getLogin = (data?: object) => {
     data
   });
 };
+
+/** 登录页要显示哪些入口：LDAP 登录、单点登录（OIDC），以及单点登录是不是主入口 */
+export type AuthConfigResult = {
+  code: number;
+  message: string;
+  data?: { ldap: boolean; oidc: boolean; oidcPrimary: boolean };
+};
+
+/** 不用登录的接口不带令牌：本地留着过期的令牌时，默认的请求拦截会先去刷新它 */
+const noToken = { beforeRequestCallback: () => {} };
+
+/** 登录页的入口配置 */
+export const getAuthConfig = () => {
+  return http.request<AuthConfigResult>(
+    "post",
+    userauthUrl.concat("/config"),
+    { data: {} },
+    noToken
+  );
+};
+
+/** 单点登录回来后，用地址里的一次性票换回登录的数据（和登录接口的一样） */
+export const getOidcTicket = (data: { ticket: string }) => {
+  return http.request<UserResult>(
+    "post",
+    userauthUrl.concat("/oidcticket"),
+    { data },
+    noToken
+  );
+};
+
+/** 单点登录的入口：整页跳过去，由后端 302 到身份提供方 */
+export const oidcLoginUrl = userauthUrl.concat("/oidclogin");
 
 /** 刷新`token` */
 export const refreshTokenApi = (data?: object) => {

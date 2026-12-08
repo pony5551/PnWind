@@ -21,7 +21,13 @@ export interface DataInfo<T> {
   roles?: Array<string>;
   /** 当前登录用户的按钮级别权限 */
   permissions?: Array<string>;
+  /** 登录的是哪一种人：1 管理员（db_sys_admin），2 用户（db_sys_users）。管理员登录的结果里没有这一项，当 1 */
+  usertype?: number;
 }
+
+/** 登录的人的种类：管理员、用户（「用户管理」里的用户） */
+export const USERTYPE_ADMIN = 1;
+export const USERTYPE_USER = 2;
 
 export const userKey = "user-info";
 export const TokenKey = "authorized-token";
@@ -33,18 +39,25 @@ export const TokenKey = "authorized-token";
  * */
 export const multipleTabsKey = "multiple-tabs";
 
-/** 获取`token` */
+/**
+ * 获取`token`
+ *
+ * 令牌放在 localStorage 里，不放 cookie：cookie 不分端口，同一主机名下若部署有其他端口的服务，
+ * 其页面脚本读得到同一主机名下的 cookie；localStorage 按"协议 + 主机 + 端口"隔离，不会跨端口共享。
+ */
 export function getToken(): DataInfo<number> {
-  // 此处与`TokenKey`相同，此写法解决初始化时`Cookies`中不存在`TokenKey`报错
-  return Cookies.get(TokenKey)
-    ? JSON.parse(Cookies.get(TokenKey))
-    : storageLocal().getItem(userKey);
+  const token = storageLocal().getItem<DataInfo<number>>(TokenKey);
+  // 过期的令牌当作没有，退回`user-info`（与放在 cookie 里到期由浏览器自动删掉效果相同）
+  if (token && !(token.expires > 0 && token.expires <= Date.now())) {
+    return token;
+  }
+  return storageLocal().getItem(userKey);
 }
 
 /**
  * @description 设置`token`以及一些必要信息并采用无感刷新`token`方案
  * 无感刷新：后端返回`accessToken`（访问接口使用的`token`）、`refreshToken`（用于调用刷新`accessToken`的接口时所需的`token`，`refreshToken`的过期时间（比如30天）应大于`accessToken`的过期时间（比如2小时））、`expires`（`accessToken`的过期时间）
- * 将`accessToken`、`expires`、`refreshToken`这三条信息放在key值为authorized-token的cookie里（过期自动销毁）
+ * 将`accessToken`、`expires`、`refreshToken`这三条信息放在key值为authorized-token的localStorage里（不放cookie，原因见`getToken`；过期由`getToken`判断）
  * 将`avatar`、`username`、`nickname`、`roles`、`permissions`、`refreshToken`、`expires`这七条信息放在key值为`user-info`的localStorage里（利用`multipleTabsKey`当浏览器完全关闭后自动销毁）
  */
 export function setToken(data: DataInfo<Date>) {
@@ -52,13 +65,7 @@ export function setToken(data: DataInfo<Date>) {
   const { accessToken, refreshToken } = data;
   const { isRemembered, loginDay } = useUserStoreHook();
   expires = new Date(data.expires).getTime(); // 如果后端直接设置时间戳，将此处代码改为expires = data.expires，然后把上面的DataInfo<Date>改成DataInfo<number>即可
-  const cookieString = JSON.stringify({ accessToken, expires, refreshToken });
-
-  expires > 0
-    ? Cookies.set(TokenKey, cookieString, {
-        expires: (expires - Date.now()) / 86400000
-      })
-    : Cookies.set(TokenKey, cookieString);
+  storageLocal().setItem(TokenKey, { accessToken, expires, refreshToken });
 
   Cookies.set(
     multipleTabsKey,
@@ -76,7 +83,8 @@ export function setToken(data: DataInfo<Date>) {
     username,
     nickname,
     roles,
-    permissions
+    permissions,
+    usertype
   }) {
     useUserStoreHook().SET_AVATAR(avatar);
     useUserStoreHook().SET_USERID(userid);
@@ -92,7 +100,8 @@ export function setToken(data: DataInfo<Date>) {
       username,
       nickname,
       roles,
-      permissions
+      permissions,
+      usertype
     });
   }
 
@@ -104,7 +113,9 @@ export function setToken(data: DataInfo<Date>) {
       username,
       nickname: data?.nickname ?? "",
       roles,
-      permissions: data?.permissions ?? []
+      permissions: data?.permissions ?? [],
+      // 管理员登录的结果里没有 usertype，当 1
+      usertype: data?.usertype ?? USERTYPE_ADMIN
     });
   } else {
     const avatar =
@@ -119,20 +130,34 @@ export function setToken(data: DataInfo<Date>) {
       storageLocal().getItem<DataInfo<number>>(userKey)?.roles ?? [];
     const permissions =
       storageLocal().getItem<DataInfo<number>>(userKey)?.permissions ?? [];
+    // 刷新令牌的结果里没有这些，留着原来存的
+    const usertype =
+      storageLocal().getItem<DataInfo<number>>(userKey)?.usertype ??
+      USERTYPE_ADMIN;
     setUserKey({
       avatar,
       userid,
       username,
       nickname,
       roles,
-      permissions
+      permissions,
+      usertype
     });
   }
 }
 
+/** 当前登录的是不是用户（「用户管理」里的用户，不是管理员）：看 `user-info` 里存的 usertype，没有的当管理员 */
+export function isUserLogin(): boolean {
+  return (
+    storageLocal().getItem<DataInfo<number>>(userKey)?.usertype ===
+    USERTYPE_USER
+  );
+}
+
 /** 删除`token`以及key值为`user-info`的localStorage信息 */
 export function removeToken() {
-  Cookies.remove(TokenKey);
+  storageLocal().removeItem(TokenKey);
+  Cookies.remove(TokenKey); // 早期版本把令牌放在 cookie 里：留着的一并清掉
   Cookies.remove(multipleTabsKey);
   storageLocal().removeItem(userKey);
 }

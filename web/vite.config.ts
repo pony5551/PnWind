@@ -27,7 +27,8 @@ export default async ({ mode }: ConfigEnv): Promise<UserConfigExport> => {
       proxy: {
         "/web": {
           target: "http://127.0.0.1:9001",
-          changeOrigin: true
+          changeOrigin: true,
+          ws: true
         }
       },
       // 预热文件以提前转换和缓存结果，降低启动期间的初始页面加载时长并防止转换瀑布
@@ -42,6 +43,8 @@ export default async ({ mode }: ConfigEnv): Promise<UserConfigExport> => {
       exclude
     },
     build: {
+      // 管理前端产物输出到 dist/mgr（同步到 _bin/public/mgr），dist 根路径预留给网站前台主页
+      outDir: "dist/mgr",
       // https://cn.vitejs.dev/guide/build.html#browser-compatibility
       target: "es2015",
       sourcemap: false,

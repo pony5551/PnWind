@@ -13,6 +13,7 @@ import LaySidebarFullScreen from "../lay-sidebar/components/SidebarFullScreen.vu
 
 import GlobalizationIcon from "@/assets/svg/globalization.svg?component";
 import AccountSettingsIcon from "~icons/ri/user-settings-line";
+import ProfileIcon from "~icons/ri/account-circle-line";
 import LogoutCircleRLine from "~icons/ri/logout-circle-r-line";
 import Setting from "~icons/ri/settings-3-line";
 import Check from "~icons/ep/check";
@@ -36,6 +37,8 @@ const {
   backTopMenu,
   avatarsStyle,
   toAccountSettings,
+  profileRoute,
+  toProfile,
   getDropdownItemStyle,
   getDropdownItemClass
 } = useNav();
@@ -124,6 +127,10 @@ onMounted(() => {
           <p v-if="username" class="dark:text-white">{{ username }}</p>
         </span>
         <template #dropdown>
+          <el-dropdown-item v-if="profileRoute" @click="toProfile">
+            <IconifyIconOffline :icon="ProfileIcon" style="margin: 5px" />
+            个人中心
+          </el-dropdown-item>
           <el-dropdown-item @click="toAccountSettings">
             <IconifyIconOffline
               :icon="AccountSettingsIcon"

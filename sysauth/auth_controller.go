@@ -24,9 +24,9 @@ import (
 	pg "github.com/lib/pq"
 )
 
-// OidcLoginPath OIDC 回调跳回管理前端登录页的路径前缀，默认 "/#/login"；
-// 管理前端部署在子路径（如 "/mgr/"）下的上层应用可在启动装配（main.go）中覆盖为 "/mgr/#/login"。
-var OidcLoginPath = "/#/login"
+// OidcLoginPath OIDC 回调跳回管理前端登录页的路径前缀，默认 "/mgr/#/login"（管理前端部署在 public/mgr/）；
+// 如部署在其他路径下，上层应用可在启动装配（main.go）中按需覆盖。
+var OidcLoginPath = "/mgr/#/login"
 
 type UserAuthCont struct {
 	controller.ControllerBase

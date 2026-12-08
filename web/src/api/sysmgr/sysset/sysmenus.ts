@@ -13,17 +13,24 @@ export const getMenuList = (data?: object) => {
   return http.request<Result>("post", "/menu", { data });
 };
 
-/** 获取角色菜单 */
-export const actRoleMenuList = (data?: object) => {
+/** 菜单分组（地址参数 menuclass）："0" 管理菜单（默认），"1" 用户菜单，"all" 两组都要 */
+export type MenuClassParam = "0" | "1" | "all";
+
+/** 获取角色菜单；menuclass 见 MenuClassParam */
+export const actRoleMenuList = (
+  data?: object,
+  menuclass: MenuClassParam = "0"
+) => {
   const lurl = pageUrl.concat("/menulist");
-  return http.request<Result>("post", lurl, { data });
+  return http.request<Result>("post", lurl, { data, params: { menuclass } });
 };
 
-/** 系统菜单列表 */
-export const actMenuList = (data?: object) => {
+/** 系统菜单列表；menuclass 见 MenuClassParam。每一行带 menuClass（0 或 1） */
+export const actMenuList = (data?: object, menuclass: MenuClassParam = "0") => {
   const lurl = pageUrl.concat("/list");
   return http.request<Result>("post", lurl, {
-    data
+    data,
+    params: { menuclass }
   });
 };
 

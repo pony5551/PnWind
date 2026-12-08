@@ -3,6 +3,7 @@ import { getConfig } from "@/config";
 import { useRouter } from "vue-router";
 import { emitter } from "@/utils/mitt";
 import Avatar from "@/assets/user.jpg";
+import Logo from "@/assets/logo.svg?url";
 import { getTopMenu } from "@/router/utils";
 import { useFullscreen } from "@vueuse/core";
 import type { routeMetaType } from "../types";
@@ -113,6 +114,18 @@ export function useNav() {
     router.push({ name: "AccountSettings" });
   }
 
+  /** 个人中心页：路由由后端菜单生成（菜单行的 name 是 m_profile，用户菜单里是 m_myprofile；登录的人只会有其中一个），
+   *  菜单里没有这一页时为 undefined，入口不显示 */
+  const profileRoute = computed(() =>
+    usePermissionStoreHook().flatteningRoutes.find(
+      v => v.name === "m_profile" || v.name === "m_myprofile"
+    )
+  );
+
+  function toProfile() {
+    if (profileRoute.value) router.push(profileRoute.value.path);
+  }
+
   function toggleSideBar() {
     pureApp.toggleSideBar();
   }
@@ -142,9 +155,9 @@ export function useNav() {
     return remainingPaths.includes(path);
   }
 
-  /** 获取`logo` */
+  /** 获取`logo`（通过 Vite 静态资源导入带内容哈希/内联，避免 /mgr/logo.svg 无 Cache-Control 时被浏览器启发式缓存过期图标） */
   function getLogo() {
-    return new URL("/logo.svg", import.meta.url).href;
+    return Logo;
   }
 
   return {
@@ -174,6 +187,8 @@ export function useNav() {
     avatarsStyle,
     tooltipEffect,
     toAccountSettings,
+    profileRoute,
+    toProfile,
     getDropdownItemStyle,
     getDropdownItemClass
   };

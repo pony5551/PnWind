@@ -60,7 +60,7 @@ _bin/
 ├── PnWind.exe        后端的可执行文件（Linux、macOS 上是 PnWind）
 ├── conf/             它自己的一份配置文件 dbconfig.json
 ├── views/            模板目录
-├── public/           前端的构建产物
+├── public/mgr/       管理前端的构建产物
 ├── logs/             运行时的日志（程序自己建）
 └── uploads/          上传的文件（用到时才有）
 ```
@@ -83,7 +83,7 @@ _bin/
 
 3. **编译后端。** Windows 上在仓库根目录执行 `build_win.cmd`，产物是 `_bin\PnWind.exe`；`build_linux.cmd` 在 Windows 上交叉编译出 Linux 用的 `_bin\PnWind`。在 Linux、macOS 上直接执行 `go build -o _bin/PnWind .`。重新编译之前要先停掉正在跑的服务。第一次把仓库里的 `views/` 也复制成 `_bin/views/`（没有它服务照样启动，只是多一条加载模板失败的警告）。
 
-4. **构建前端。** 产物在 `web/dist`，复制成 `_bin/public`：
+4. **构建前端。** 产物在 `web/dist/mgr`，复制成 `_bin/public/mgr`：
 
    ```sh
    cd web
@@ -91,7 +91,7 @@ _bin/
    pnpm build
    ```
 
-5. **启动。** 进到 `_bin/` 里启动，用浏览器打开 `http://127.0.0.1:9001`：
+5. **启动。** 进到 `_bin/` 里启动，用浏览器打开 `http://127.0.0.1:9001/mgr/`（访问 `/mgr` 会 301 重定向到 `/mgr/`）：
 
    ```sh
    cd _bin

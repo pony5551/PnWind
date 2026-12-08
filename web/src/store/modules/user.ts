@@ -12,8 +12,10 @@ import {
   type RefreshTokenResult,
   getLogin,
   getLogout,
+  getOidcTicket,
   refreshTokenApi
 } from "@/api/user";
+import { getUserLogin } from "@/api/sysuser/auth";
 import { useMultiTagsStoreHook } from "./multiTags";
 import { type DataInfo, setToken, removeToken, userKey } from "@/utils/auth";
 
@@ -86,6 +88,40 @@ export const useUserStore = defineStore("pure-user", {
     async loginByUsername(data) {
       return new Promise<UserResult>((resolve, reject) => {
         getLogin(data)
+          .then(data => {
+            if (data.code === 0) {
+              setToken(data.data);
+              resolve(data);
+            } else {
+              reject(data);
+            }
+          })
+          .catch(error => {
+            reject(error);
+          });
+      });
+    },
+    /** 用户（「用户管理」里的用户）登入：{account, password}。和 loginByUsername 一样：成功存令牌，否则把后端的响应 reject 出去 */
+    async loginByUser(data: { account: string; password: string }) {
+      return new Promise<UserResult>((resolve, reject) => {
+        getUserLogin(data)
+          .then(data => {
+            if (data.code === 0) {
+              setToken(data.data);
+              resolve(data);
+            } else {
+              reject(data);
+            }
+          })
+          .catch(error => {
+            reject(error);
+          });
+      });
+    },
+    /** 单点登录回来后用一次性票登入。和 loginByUsername 一样：成功存令牌，否则把后端的响应 reject 出去 */
+    async loginByTicket(data: { ticket: string }) {
+      return new Promise<UserResult>((resolve, reject) => {
+        getOidcTicket(data)
           .then(data => {
             if (data.code === 0) {
               setToken(data.data);

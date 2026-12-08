@@ -110,7 +110,22 @@ const logedOptions: Array<OptionsType> = [
   }
 ];
 
+/** 菜单分组：0 后台（管理员登录后用的管理菜单），1 用户（用户登录后用的用户菜单）。选项的下标就是值 */
+const menuClassOptions: Array<OptionsType> = [
+  {
+    label: "后台",
+    tip: "管理员登录后看到的菜单",
+    value: 0
+  },
+  {
+    label: "用户",
+    tip: "用户登录后看到的菜单",
+    value: 1
+  }
+];
+
 export {
+  menuClassOptions,
   menuTypeOptions,
   showLinkOptions,
   fixedTagOptions,

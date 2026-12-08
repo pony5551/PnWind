@@ -4,6 +4,8 @@ import { useMenu } from "./utils/hook";
 import { transformI18n } from "@/plugins/i18n";
 import { PureTableBar } from "@/components/RePureTableBar";
 import { useRenderIcon } from "@/components/ReIcon/src/hooks";
+import Segmented from "@/components/ReSegmented";
+import { menuClassOptions } from "./utils/enums";
 
 import Delete from "~icons/ep/delete";
 import EditPen from "~icons/ep/edit-pen";
@@ -18,6 +20,7 @@ const formRef = ref();
 const tableRef = ref();
 const {
   form,
+  menuClass,
   loading,
   columns,
   dataList,
@@ -42,6 +45,14 @@ function onFullscreen() {
       :model="form"
       class="search-form bg-bg_color w-full pl-8 pt-3 overflow-auto"
     >
+      <!-- 菜单分组：后台（管理员的菜单）、用户（用户的菜单）。不带 prop，"重置"不改它 -->
+      <el-form-item label="菜单分组：">
+        <Segmented
+          v-model="menuClass"
+          :options="menuClassOptions"
+          @change="onSearch"
+        />
+      </el-form-item>
       <el-form-item label="菜单名称：" prop="title">
         <el-input
           v-model="form.title"

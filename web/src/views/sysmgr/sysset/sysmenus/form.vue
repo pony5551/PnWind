@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from "vue";
+import { ref, computed, watch } from "vue";
 import ReCol from "@/components/ReCol";
 import { formRules } from "./utils/rule";
 import { FormProps } from "./utils/types";
@@ -8,6 +8,7 @@ import { IconSelect } from "@/components/ReIcon";
 import Segmented from "@/components/ReSegmented";
 import ReAnimateSelector from "@/components/ReAnimateSelector";
 import {
+  menuClassOptions,
   menuTypeOptions,
   showLinkOptions,
   fixedTagOptions,
@@ -21,6 +22,7 @@ import {
 const props = withDefaults(defineProps<FormProps>(), {
   formInline: () => ({
     id: 0,
+    menuClass: 0,
     menuType: 0,
     higherMenuOptions: [],
     parentId: 0,
@@ -50,6 +52,32 @@ const props = withDefaults(defineProps<FormProps>(), {
 const ruleFormRef = ref();
 const newFormInline = ref(props.formInline);
 
+/** 在上级菜单的下拉（树）里按 id 找那一项 */
+function findMenu(list, id) {
+  for (const item of list ?? []) {
+    if (item.id === id) return item;
+    const found = findMenu(item.children, id);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+/** 选了上级菜单时，上级所在的菜单分组；没选上级是 undefined */
+const parentClass = computed<number | undefined>(() => {
+  const pid = newFormInline.value.parentId;
+  if (!pid) return undefined;
+  return findMenu(newFormInline.value.higherMenuOptions, pid)?.menuClass;
+});
+
+// 有上级菜单的跟着上级的分组走（后端也以上级的为准），这里一并改过来，显示的和提交的一致
+watch(
+  parentClass,
+  cls => {
+    if (cls === 0 || cls === 1) newFormInline.value.menuClass = cls;
+  },
+  { immediate: true }
+);
+
 function getRef() {
   return ruleFormRef.value;
 }
@@ -68,6 +96,17 @@ defineExpose({ getRef });
       <re-col v-show="false">
         <el-form-item label="id" prop="id">
           <el-input v-model="newFormInline.id" />
+        </el-form-item>
+      </re-col>
+
+      <re-col>
+        <!-- 菜单分组：选了上级菜单时置灰，显示上级所在的那一组 -->
+        <el-form-item label="菜单分组">
+          <Segmented
+            v-model="newFormInline.menuClass"
+            :options="menuClassOptions"
+            :disabled="!!newFormInline.parentId"
+          />
         </el-form-item>
       </re-col>
 

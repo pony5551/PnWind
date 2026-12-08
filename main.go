@@ -205,15 +205,16 @@ func main() {
 			}))
 		}
 
-		// 首页（/ 和 /index.html）不让浏览器缓存；
+		// 首页（/、/index.html 与管理前端 /mgr、/mgr/、/mgr/index.html）不让浏览器缓存；
 		// 仅对精确后缀 .js / .mjs / .css / .html / .htm（且不在 /uploads/ 下）设置带 charset=utf-8 的 Content-Type，
 		// 避免宽松子串匹配误改 .json 或上传附件的 MIME 类型导致 XSS。
 		app.Use(func(ctx fiber.Ctx) error {
-			if ctx.Path() == "/" || ctx.Path() == "/index.html" {
+			p := ctx.Path()
+			if p == "/" || p == "/index.html" || p == "/mgr" || p == "/mgr/" || p == "/mgr/index.html" {
 				ctx.Response().Header.Add("Cache-Control", "no-cache")
 				ctx.Response().Header.Add("Expires", "0")
 			}
-			pagePath := strings.ToLower(ctx.Path())
+			pagePath := strings.ToLower(p)
 			if !strings.HasPrefix(pagePath, "/uploads/") {
 				if strings.HasSuffix(pagePath, ".js") || strings.HasSuffix(pagePath, ".mjs") {
 					ctx.Response().Header.Set("Content-Type", "application/javascript; charset=utf-8")
@@ -258,6 +259,18 @@ func main() {
 	// -------------------------------------------------------------------------
 
 	core.GConfig.Setup = func(app *fiber.App) {
+		// 访问 /mgr（不带末尾斜杠）时跳到 /mgr/，保证管理前端地址和静态资源路径一致；
+		// Fiber 默认不区分末尾斜杠，必须核对 ctx.Path() == "/mgr" 再跳，避免 /mgr/ 死循环。
+		app.Get("/mgr", func(ctx fiber.Ctx) error {
+			if ctx.Path() == "/mgr" {
+				target := "/mgr/"
+				if q := string(ctx.Request().URI().QueryString()); q != "" {
+					target += "?" + q
+				}
+				return ctx.Redirect().Status(fiber.StatusMovedPermanently).To(target)
+			}
+			return ctx.Next()
+		})
 		app.Use("/", static.New("./public"))
 		// 上传目录支持图片/PDF 等常规文件正常在线预览；仅对可能触发存储型 XSS 的活动内容后缀强制附件下载并叠加 sandbox CSP
 		app.Use("/uploads", static.New("./uploads", static.Config{

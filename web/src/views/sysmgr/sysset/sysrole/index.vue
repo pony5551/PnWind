@@ -3,6 +3,7 @@ import { useRole } from "./utils/hook";
 import { ref, computed, nextTick, onMounted } from "vue";
 import { PureTableBar } from "@/components/RePureTableBar";
 import { useRenderIcon } from "@/components/ReIcon/src/hooks";
+import Segmented from "@/components/ReSegmented";
 import {
   delay,
   subBefore,
@@ -52,6 +53,9 @@ const {
   dataList,
   treeData,
   treeProps,
+  menuClass,
+  lockedClass,
+  onClassChange,
   isLinkage,
   isExpandAll,
   isSelectAll,
@@ -67,6 +71,13 @@ const {
   onQueryChanged,
   handleSelectionChange
 } = useRole(treeRef);
+
+/** 权限面板列哪一组菜单。选项的下标就是菜单分组（menu_class）：0 管理，1 用户。
+ *  管理角色只能配管理菜单、用户角色只能配用户菜单：另一组灰掉、点不了（lockedClass 见 useRole） */
+const menuClassOptions = computed(() => [
+  { label: "管理", disabled: lockedClass.value === 1 },
+  { label: "用户", disabled: lockedClass.value === 0 }
+]);
 
 function onFullscreen() {
   tableRef.value.setAdaptive();
@@ -259,6 +270,15 @@ onMounted(() => {
             {{ `${curRow?.name ? `（${curRow.name}）` : ""}` }}
           </p>
         </div>
+        <!-- 菜单分组：管理（管理员用的菜单）、用户（用户登录后用的菜单），一次只列一组；点开角色时切到它那一组，另一组灰掉。
+             切过去以后另一组勾着的照样留着，保存时两组一起交上去 -->
+        <Segmented
+          v-model="menuClass"
+          :options="menuClassOptions"
+          block
+          class="mb-2"
+          @change="onClassChange"
+        />
         <el-input
           v-model="treeSearchValue"
           placeholder="请输入菜单进行搜索"

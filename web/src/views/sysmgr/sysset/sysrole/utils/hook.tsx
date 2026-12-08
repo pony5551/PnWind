@@ -29,6 +29,16 @@ export function useRole(treeRef: Ref) {
   const dataList = ref([]);
   const treeIds = ref([]);
   const treeData = ref([]);
+  /** 权限面板列的是哪一组菜单：0 管理（管理员用的管理菜单），1 用户（用户登录后用的用户菜单）。一次只列一组 */
+  const menuClass = ref(0);
+  /** 当前角色只能配哪一组（另一组的切换按钮灰掉）：管理角色 0，用户角色 1；认不出是哪一种的两组都能配，是 null */
+  const lockedClass = ref<number | null>(null);
+  /** 面板上现在列着的是哪一组（树的数据只在 showClass 里换） */
+  let shownClass = -1;
+  /** 两组菜单（树形），面板按 menuClass 从里面取一组 */
+  let allMenus = [];
+  /** 当前角色的权限键，两组的都在：面板上没列出来的那一组靠它留着，保存时一起交上去 */
+  let roleKeys: string[] = [];
   const isShow = ref(false);
   const loading = ref(true);
   const isLinkage = ref(true);
@@ -253,16 +263,83 @@ export function useRole(treeRef: Ref) {
       isShow.value = true;
       const { code, data } = await actMenuSetGet({ id });
       if (code === 0) {
-        // 先关掉父子联动再勾：联动开着时，勾上目录、页面会把它下面的全部连带勾上，
-        // 面板上显示的比角色实际有的多，一保存就都写进角色
-        isLinkage.value = false;
-        await nextTick();
-        treeRef.value.setCheckedKeys(data);
+        // 后端回的是权限键的数组（接口类型沿用分页定义，保持不变）
+        roleKeys = Array.isArray(data) ? data : [];
+        // 管理角色只能配管理菜单、用户角色只能配用户菜单：面板切到那一组，另一组的切换按钮灰掉
+        lockedClass.value = roleClass(row);
+        if (lockedClass.value !== null) menuClass.value = lockedClass.value;
+        if (menuClass.value !== shownClass) {
+          // 直接换组，不走 onClassChange：面板上勾着的是上一个角色的，不能记进这个角色
+          await showClass(menuClass.value);
+        } else {
+          await checkRoleKeys();
+        }
       }
     } else {
       curRow.value = null;
       isShow.value = false;
+      lockedClass.value = null;
     }
+  }
+
+  /** 这个角色只能配哪一组菜单：挂在"系统角色"（id 1）下面的是管理角色，挂在"用户角色"（id 2）下面的是用户角色。
+   *  和管理员管理页、用户管理页给的角色选项是同一个分法（它们按 parent_id 1、2 取）。别的两组都能配，返回 null */
+  function roleClass(row): number | null {
+    if (row.parent_id === 1) return 0;
+    if (row.parent_id === 2) return 1;
+    return null;
+  }
+
+  /** 一组菜单树里的权限键（各级的 name）；leafOnly 为真时只要没有下级的那些（按钮，和没有按钮的页面） */
+  function namesOf(list, leafOnly = false): Set<string> {
+    const names = new Set<string>();
+    const walk = items =>
+      items?.forEach(m => {
+        if (!leafOnly || !m.children?.length) names.add(m.name);
+        walk(m.children);
+      });
+    walk(list);
+    return names;
+  }
+
+  /** 把当前角色的权限勾到面板上这一组。
+   *  父子联动开着（默认）：只勾没有下级的那些，上级由树自己算——下级全勾了的勾上，勾了一部分的半选。
+   *  连目录、页面也勾的话，联动会把它下面的全部连带勾上，面板上显示的比角色实际有的多，一保存就都写进角色。
+   *  联动关着：照角色存的原样勾 */
+  async function checkRoleKeys() {
+    await nextTick();
+    if (!treeRef.value) return;
+    const leaves = namesOf(allMenus, true);
+    treeRef.value.setCheckedKeys(
+      isLinkage.value ? roleKeys.filter(k => leaves.has(k)) : roleKeys
+    );
+  }
+
+  /** 把面板上这一组现在勾着的记进 roleKeys：这一组原来的换掉，另一组的不动。切换分组、保存之前调 */
+  function keepChecked() {
+    if (!treeRef.value) return;
+    const shown = namesOf(treeData.value);
+    roleKeys = roleKeys
+      .filter(k => !shown.has(k))
+      .concat(treeRef.value.getCheckedKeys());
+  }
+
+  /** 面板改列另一组菜单，勾上当前角色在这一组里有的 */
+  async function showClass(cls: number) {
+    shownClass = cls;
+    treeData.value = allMenus.filter(m => m.menuClass === cls);
+    treeIds.value = getKeyList(treeData.value, "name");
+    if (!isShow.value) return;
+    await checkRoleKeys();
+    if (treeSearchValue.value) treeRef.value?.filter(treeSearchValue.value);
+  }
+
+  /** 在面板上点了切换：这时面板上还是切换之前那一组，先把它勾着的记下来，再换。
+   *  只接点击（切换按钮的 change），点开角色时程序切的组不经过这里（见 handleMenu）；点的是已经选着的那一组什么也不做 */
+  function onClassChange() {
+    if (menuClass.value === shownClass) return;
+    keepChecked();
+    showClass(menuClass.value);
   }
 
   /** 高亮当前权限选中行 */
@@ -273,12 +350,20 @@ export function useRole(treeRef: Ref) {
     };
   }
 
-  /** 菜单权限-保存 */
+  /** 菜单权限-保存：两组一起交上去（面板上这一组按现在勾着的，另一组按 roleKeys 里记着的）。
+   *  只交菜单里有的权限键：和原来只交树上勾着的一样，已经删掉的菜单的键不再留着 */
   function handleSave() {
     const { id, name } = curRow.value;
+    if (!allMenus.length) {
+      // 菜单还没取到：这时交上去的会是空的，角色的权限就全清了
+      message("菜单还没有加载完，请稍后再保存", { type: "warning" });
+      return;
+    }
+    keepChecked();
+    const known = namesOf(allMenus);
     actMenuSetSave({
       id,
-      menuset: treeRef.value.getCheckedKeys()
+      menuset: roleKeys.filter(k => known.has(k))
     }).then(res => {
       if (res.code === 0) {
         message(res.message || `${name}操作成功`, { type: "success" });
@@ -298,10 +383,11 @@ export function useRole(treeRef: Ref) {
 
   onMounted(async () => {
     onSearch();
-    const { code, data } = await actRoleMenuList();
+    // 两组菜单（管理菜单、用户菜单）一次取回来，面板按分组切换着列
+    const { code, data } = await actRoleMenuList(undefined, "all");
     if (code === 0) {
-      treeIds.value = getKeyList(data, "name");
-      treeData.value = data;
+      allMenus = data ?? [];
+      showClass(menuClass.value);
     }
   });
 
@@ -331,6 +417,9 @@ export function useRole(treeRef: Ref) {
     dataList,
     treeData,
     treeProps,
+    menuClass,
+    lockedClass,
+    onClassChange,
     isLinkage,
     isExpandAll,
     isSelectAll,
