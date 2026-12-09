@@ -173,7 +173,7 @@ const {
           :loading="loading"
           :size="size"
           adaptive
-          :adaptiveConfig="{ offsetBottom: 108 }"
+          :adaptiveConfig="{ offsetBottom: 60 }"
           :data="dataList"
           :columns="dynamicColumns"
           :pagination="{ ...pagination, size }"
@@ -215,7 +215,7 @@ const {
 
 <style lang="scss" scoped>
 .main-content {
-  margin: 24px 24px 0 !important;
+  margin: 12px 24px 0 !important;
 }
 
 .search-form {

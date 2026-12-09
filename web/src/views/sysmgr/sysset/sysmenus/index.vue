@@ -98,7 +98,7 @@ function onFullscreen() {
           ref="tableRef"
           border
           adaptive
-          :adaptiveConfig="{ offsetBottom: 45 }"
+          :adaptiveConfig="{ offsetBottom: 20 }"
           align-whole="center"
           row-key="id"
           showOverflowTooltip
@@ -169,7 +169,7 @@ function onFullscreen() {
 }
 
 .main-content {
-  margin: 24px 24px 0 !important;
+  margin: 12px 24px 0 !important;
 }
 
 .search-form {

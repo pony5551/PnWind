@@ -261,7 +261,7 @@ onMounted(onSearch);
           :loading="loading"
           :size="size"
           adaptive
-          :adaptiveConfig="{ offsetBottom: 56 }"
+          :adaptiveConfig="{ offsetBottom: 20 }"
           :data="dataList"
           :columns="dynamicColumns"
           :row-class-name="rowClassName"
@@ -409,7 +409,7 @@ onMounted(onSearch);
 }
 
 .main-content {
-  margin: 24px 24px 0 !important;
+  margin: 12px 24px 0 !important;
 }
 
 /* sys 分组行：浅绿背景 */

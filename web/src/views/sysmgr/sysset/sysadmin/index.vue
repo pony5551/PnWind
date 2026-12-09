@@ -151,7 +151,7 @@ const {
             ref="tableRef"
             row-key="id"
             adaptive
-            :adaptiveConfig="{ offsetBottom: 108 }"
+            :adaptiveConfig="{ offsetBottom: 60 }"
             align-whole="center"
             table-layout="auto"
             :loading="loading"
@@ -261,7 +261,7 @@ const {
 }
 
 .main-content {
-  margin: 24px 24px 0 !important;
+  margin: 12px 24px 0 !important;
 }
 
 .search-form {

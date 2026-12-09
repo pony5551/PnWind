@@ -180,7 +180,7 @@ onMounted(() => {
             :size="size"
             adaptive
             :row-style="rowStyle"
-            :adaptiveConfig="{ offsetBottom: 45 }"
+            :adaptiveConfig="{ offsetBottom: 20 }"
             :data="dataList"
             :columns="dynamicColumns"
             :tree-props="{ children: 'children', hasChildren: 'hasChildren' }"
@@ -319,7 +319,7 @@ onMounted(() => {
 }
 
 .main-content {
-  margin: 24px 24px 0 !important;
+  margin: 12px 24px 0 !important;
 }
 
 .search-form {

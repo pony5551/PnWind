@@ -187,3 +187,147 @@
     background: rgb(199 201 203); /* 滑块hover颜色 */
   }
 }
+
+/* 统一分页样式：细边框方格风格（Ant Design Vue 视觉对齐），自动适配亮/暗色与主题色 */
+.el-pagination.pn-pagination {
+  --el-pagination-item-gap: 8px;
+  --el-pagination-border-radius: 2px;
+  --el-pagination-button-width: 32px;
+  --el-pagination-button-height: 32px;
+  --el-pagination-font-size: 14px;
+
+  row-gap: 6px;
+  align-items: center;
+
+  .pn-pagination__total,
+  .el-pagination__total {
+    height: 32px;
+    margin-right: 0;
+    margin-left: 0;
+    font-size: 14px;
+    font-weight: 400;
+    line-height: 32px;
+    color: var(--el-text-color-primary);
+  }
+
+  .btn-prev,
+  .btn-next {
+    min-width: 32px;
+    height: 32px;
+    padding: 0;
+    line-height: 30px;
+    color: var(--el-text-color-primary);
+    background-color: var(--el-fill-color-blank);
+    border: 1px solid var(--el-border-color);
+    border-radius: 2px;
+    transition:
+      border-color 0.2s,
+      color 0.2s;
+
+    &:hover:not(:disabled, .is-disabled) {
+      color: var(--el-color-primary);
+      border-color: var(--el-color-primary);
+    }
+
+    &:disabled,
+    &.is-disabled {
+      color: var(--el-text-color-placeholder);
+      cursor: not-allowed;
+      background-color: var(--el-fill-color-blank);
+      border-color: var(--el-border-color-light);
+    }
+  }
+
+  .btn-prev {
+    margin-right: 8px;
+    margin-left: 8px;
+  }
+
+  .btn-next {
+    margin-right: 0;
+    margin-left: 0;
+  }
+
+  .el-pager {
+    display: flex;
+    align-items: center;
+
+    li.number {
+      min-width: 32px;
+      height: 32px;
+      padding: 0 6px;
+      margin: 0 8px 0 0;
+      font-weight: 400;
+      line-height: 30px;
+      color: var(--el-text-color-primary);
+      background-color: var(--el-fill-color-blank);
+      border: 1px solid var(--el-border-color);
+      border-radius: 2px;
+      transition:
+        border-color 0.2s,
+        color 0.2s;
+
+      &:hover:not(.is-disabled) {
+        color: var(--el-color-primary);
+        border-color: var(--el-color-primary);
+      }
+
+      &.is-active {
+        font-weight: 500;
+        color: var(--el-color-primary);
+        background-color: var(--el-fill-color-blank);
+        border-color: var(--el-color-primary);
+      }
+    }
+
+    li.more {
+      min-width: 32px;
+      height: 32px;
+      padding: 0;
+      margin: 0 8px 0 0;
+      color: var(--el-text-color-placeholder);
+      background-color: transparent;
+      border: none;
+
+      &:hover {
+        color: var(--el-color-primary);
+      }
+    }
+  }
+
+  .el-pagination__sizes {
+    margin-left: 12px;
+
+    .el-select {
+      width: 106px;
+    }
+
+    .el-select__wrapper {
+      min-height: 32px;
+      border-radius: 2px;
+    }
+  }
+
+  .el-pagination__jump {
+    margin-left: 8px;
+    color: var(--el-text-color-primary);
+
+    .el-pagination__goto {
+      margin-right: 8px;
+    }
+
+    .el-pagination__classifier {
+      margin-left: 8px;
+    }
+
+    .el-pagination__editor.el-input {
+      width: 50px;
+    }
+
+    .el-input__wrapper {
+      height: 32px;
+      padding: 1px 8px;
+      border-radius: 2px;
+    }
+  }
+}

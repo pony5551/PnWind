@@ -122,6 +122,6 @@ const {
 }
 
 .main-content {
-  margin: 24px 24px 0 !important;
+  margin: 12px 24px !important;
 }
 </style>

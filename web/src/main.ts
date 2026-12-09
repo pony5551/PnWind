@@ -10,7 +10,7 @@ import { useVxeTable } from "@/plugins/vxeTable";
 import { useElementPlus } from "@/plugins/elementPlus";
 import { injectResponsiveStorage } from "@/utils/responsive";
 
-import Table from "@pureadmin/table";
+import { usePureTable } from "@/plugins/pureTable";
 import PureDescriptions from "@pureadmin/descriptions";
 
 // 引入重置样式
@@ -63,7 +63,7 @@ getPlatformConfig(app).then(async config => {
     .use(MotionPlugin)
     .use(useI18n)
     .use(useElementPlus)
-    .use(Table)
+    .use(usePureTable)
     .use(useVxeTable)
     .use(PureDescriptions)
     .use(useEcharts);

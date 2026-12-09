@@ -40,9 +40,19 @@ export default defineComponent({
     const { $storage } = useGlobal<GlobalPropertiesApi>();
     const watermarkEnable = computed(() => $storage.configure?.watermark);
     const watermarkText = computed(() => $storage.configure?.watermarkText);
+    const zhLocale = {
+      ...zhCn,
+      el: {
+        ...zhCn.el,
+        pagination: {
+          ...zhCn.el.pagination,
+          goto: "跳至"
+        }
+      }
+    };
     const currentLocale = computed(() => {
       return $storage.locale?.locale === "zh"
-        ? { ...zhCn, ...plusZhCn }
+        ? { ...zhLocale, ...plusZhCn }
         : { ...en, ...plusEn };
     });
 
