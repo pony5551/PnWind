@@ -39,7 +39,7 @@ PnWind 是一个 Go 后端框架，用来快速搭建企业中后台的用户管
 | `sql/` | 建表（`0001_create_tables.sql`）、初始数据（`0002_seed_data.sql`） |
 | `conf/` | 配置文件 `dbconfig.json` |
 | `views/` | 模板目录：服务启动时加载当前目录下 `views/` 里的 `.tpl` 模板（现在的页面都不渲染模板） |
-| `web/` | 管理前端 |
+| `web/mgr/` | 管理前端 |
 | `docs/` | 文档里用的图片 |
 | `build_win.cmd`、`build_linux.cmd` | 编译脚本，产物放进 `_bin/` |
 | `project-memory/` | 开发规范和 agent 工作规范 |
@@ -83,10 +83,10 @@ _bin/
 
 3. **编译后端。** Windows 上在仓库根目录执行 `build_win.cmd`，产物是 `_bin\PnWind.exe`；`build_linux.cmd` 在 Windows 上交叉编译出 Linux 用的 `_bin\PnWind`。在 Linux、macOS 上直接执行 `go build -o _bin/PnWind .`。重新编译之前要先停掉正在跑的服务。第一次把仓库里的 `views/` 也复制成 `_bin/views/`（没有它服务照样启动，只是多一条加载模板失败的警告）。
 
-4. **构建前端。** 产物在 `web/dist/mgr`，复制成 `_bin/public/mgr`：
+4. **构建前端。** 产物在 `web/mgr/dist/mgr`，复制成 `_bin/public/mgr`：
 
    ```sh
-   cd web
+   cd web/mgr
    pnpm install
    pnpm build
    ```
@@ -106,7 +106,7 @@ _bin/
 
 6. **登录。** 默认管理员的登录名是 `admin`，密码是 `admin123`（写在 `sql/0002_seed_data.sql` 开头的说明里）。上线前必须改。
 
-开发前端时不用每次构建：后端照上面启动，在 `web/` 里执行 `pnpm dev`，开发服务器监听 8848 端口，把 `/web` 开头的请求转给 `http://127.0.0.1:9001`。
+开发前端时不用每次构建：后端照上面启动，在 `web/mgr/` 里执行 `pnpm dev`，开发服务器监听 8848 端口，把 `/web` 开头的请求转给 `http://127.0.0.1:9001`。
 
 ## 接口
 
@@ -148,7 +148,7 @@ go test ./core ./core/database ./core/pnlibs ./core/pnlogrus ./core/pnamqp ./cor
 ## 致谢
 
 - 后端：[Fiber](https://github.com/gofiber/fiber)、[sqlx](https://github.com/jmoiron/sqlx)、[lib/pq](https://github.com/lib/pq)、[zap](https://github.com/uber-go/zap)、[viper](https://github.com/spf13/viper) 等，完整的依赖见 `go.mod`。
-- 前端：[vue-pure-admin](https://github.com/pure-admin/vue-pure-admin)（MIT），`web/` 是在它的 7.0.0 上改的，它的许可证在 `web/LICENSE`。
+- 前端：[vue-pure-admin](https://github.com/pure-admin/vue-pure-admin)（MIT），`web/mgr/` 是在它的 7.0.0 上改的，它的许可证在 `web/mgr/LICENSE`。
 
 ## 许可证
 
