@@ -230,6 +230,7 @@ CREATE TABLE db_sys_tokenlist (
     CONSTRAINT db_sys_tokenlist_user_type_user_id_key UNIQUE (user_type, user_id)  -- 一个账号最多一行
 );
 ALTER SEQUENCE db_sys_tokenlist_id_seq OWNED BY db_sys_tokenlist.id;
+CREATE INDEX idx_sys_tokenlist_created_at ON db_sys_tokenlist USING btree (created_at);
 COMMENT ON TABLE db_sys_tokenlist IS '登录令牌';
 COMMENT ON COLUMN db_sys_tokenlist.token_id IS '令牌编号';
 COMMENT ON COLUMN db_sys_tokenlist.user_type IS '用户类型：1 管理员，2 用户';

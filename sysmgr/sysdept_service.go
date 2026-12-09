@@ -1,6 +1,9 @@
 package sysmgr
 
 import (
+	"database/sql"
+	"errors"
+
 	"github.com/pony5551/PnWind/core/pageservice"
 	"github.com/pony5551/PnWind/core/pncontext"
 	"github.com/pony5551/PnWind/core/util"
@@ -16,14 +19,28 @@ type SysDeptService struct {
 	pageservice.PageService
 }
 
-// ReadAll 查询部门列表（全量，前端自行处理树结构）
+// ReadAll 查询部门列表（全量，前端自行处理树结构），结合服务端可信 DataScope 实施部门子树可见范围过滤。
 // 支持按 name 模糊搜索、按 status 精确过滤；不分页，加 LIMIT 10000 兜底防异常大表 OOM。
 func (c *SysDeptService) ReadAll(pnctx *pncontext.PnContext, list *[]models.SysDept, params models.SysDeptSearchParams) error {
 	if pnctx.DB == nil {
 		return nil
 	}
+	ctx, cancel := pnctx.DBContext()
+	defer cancel()
+
+	scope, err := utils.ResolveAdminScope(ctx, pnctx.DB, pnctx)
+	if err != nil {
+		return err
+	}
+
 	dbParams := map[string]any{}
 	strWhere := " WHERE 1=1"
+	scopeClause, err := utils.ScopeDeptClause(scope, "id", dbParams)
+	if err != nil {
+		return err
+	}
+	strWhere += scopeClause
+
 	if params.Name != "" {
 		dbParams["name"] = utils.EscapeLikeParam(params.Name)
 		strWhere += ` AND name LIKE :name ESCAPE '\'`
@@ -33,9 +50,6 @@ func (c *SysDeptService) ReadAll(pnctx *pncontext.PnContext, list *[]models.SysD
 		strWhere += " AND status=:status"
 	}
 	strSQL := "SELECT * FROM db_sys_dept" + strWhere + " ORDER BY sort ASC, id ASC LIMIT 10000"
-
-	ctx, cancel := pnctx.DBContext()
-	defer cancel()
 
 	rows, err := pnctx.DB.NamedQueryContext(ctx, strSQL, dbParams)
 	if err != nil {
@@ -52,10 +66,19 @@ func (c *SysDeptService) ReadAll(pnctx *pncontext.PnContext, list *[]models.SysD
 	return rows.Err()
 }
 
-// Insert 新增部门
+// Insert 新增部门；校验上级部门处于当前操作者的 DataScope 内（非全局管理员不可在范围外或顶级 parent_id=0 下建部门）。
 func (c *SysDeptService) Insert(pnctx *pncontext.PnContext, dataForm *models.SysDeptForm) (err error) {
 	ctx, cancel := pnctx.DBContext()
 	defer cancel()
+
+	scope, err := utils.ResolveAdminScope(ctx, pnctx.DB, pnctx)
+	if err != nil {
+		return err
+	}
+	if !utils.CheckDeptInScope(scope, dataForm.ParentId) {
+		return pncontext.NewError(utils.Resp_code_authFail30002, "无权在超出自身部门范围的上级部门下新增部门")
+	}
+
 	sqlStr := `INSERT INTO db_sys_dept
 		(parent_id, name, principal, phone, email, sort, status, remark, created_at)
 		VALUES (:parent_id, :name, :principal, :phone, :email, :sort, :status, :remark, :created_at)`
@@ -69,12 +92,42 @@ func (c *SysDeptService) dupErr(err error) error {
 	return utils.DupErr(err, map[string]string{"db_sys_dept_name_key": "部门名称已存在"})
 }
 
-// Update 修改部门；在事务内先检测上级部门是否形成自环或祖先环路，避免破坏树结构。
+// validateDeptUpdateScope 校验部门修改操作的 DataScope 边界：
+//   - 目标部门必须落在自身可见范围内；
+//   - 若非全局管理员尝试变更 parent_id（迁移部门层级），禁止移动自身所属根部门，且目标新上级必须处于自身可见范围内；
+//   - 若未改动 parent_id（例如仅修改本部门备注/联系方式），允许保留原本指向更上层父节点的 parent_id。
+func validateDeptUpdateScope(scope *utils.DataScope, targetID, curParentID, newParentID int64) error {
+	if !utils.CheckDeptInScope(scope, targetID) {
+		return pncontext.NewError(utils.Resp_code_authFail30002, "无权修改超出自身部门范围的部门")
+	}
+	if scope != nil && !scope.Unrestricted && newParentID != curParentID {
+		if targetID == scope.DeptId || !utils.CheckDeptInScope(scope, newParentID) {
+			return pncontext.NewError(utils.Resp_code_authFail30002, "无权将部门调整至超出自身部门范围的上级部门")
+		}
+	}
+	return nil
+}
+
+// Update 修改部门；在事务内行锁目标记录、校验 DataScope 边界与树环路，避免越权或破坏部门树结构。
 func (c *SysDeptService) Update(pnctx *pncontext.PnContext, dataForm *models.SysDeptForm) error {
 	return pnctx.Tx(func(tx *sqlx.Tx) error {
 		ctx, cancel := pnctx.DBContext()
 		defer cancel()
 
+		scope, err := utils.ResolveAdminScope(ctx, tx, pnctx)
+		if err != nil {
+			return err
+		}
+		var curParentID int64
+		if err := tx.GetContext(ctx, &curParentID, "SELECT parent_id FROM db_sys_dept WHERE id=$1 FOR UPDATE", dataForm.Id); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return pncontext.NewError(utils.Resp_code_paramParsel20002, "部门不存在")
+			}
+			return err
+		}
+		if err := validateDeptUpdateScope(scope, dataForm.Id, curParentID, dataForm.ParentId); err != nil {
+			return err
+		}
 		if err := utils.CheckNoTreeCycle(ctx, tx, "db_sys_dept", dataForm.Id, dataForm.ParentId); err != nil {
 			return err
 		}
@@ -83,18 +136,62 @@ func (c *SysDeptService) Update(pnctx *pncontext.PnContext, dataForm *models.Sys
 			phone=:phone, email=:email, sort=:sort, status=:status, remark=:remark
 			WHERE id=:id`
 		dbParams := util.StructToMap(*dataForm, "db")
-		_, err := tx.NamedExecContext(ctx, sqlStr, dbParams)
+		_, err = tx.NamedExecContext(ctx, sqlStr, dbParams)
 		return c.dupErr(err)
 	})
 }
 
-// Delete 批量删除部门，使用 ANY($1) 参数化数组替代动态 IN 拼接。
-func (c *SysDeptService) Delete(pnctx *pncontext.PnContext, ids []int64) (err error) {
+// Delete 批量删除部门：在事务内校验 DataScope 范围、禁止删除仍挂有未同步删除下级部门或活跃管理员的部门（防孤儿数据），使用 ANY($1) 参数化数组。
+func (c *SysDeptService) Delete(pnctx *pncontext.PnContext, ids []int64) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	ctx, cancel := pnctx.DBContext()
-	defer cancel()
-	_, err = pnctx.DB.ExecContext(ctx, "DELETE FROM db_sys_dept WHERE id = ANY($1)", pg.Array(ids))
-	return err
+	return pnctx.Tx(func(tx *sqlx.Tx) error {
+		ctx, cancel := pnctx.DBContext()
+		defer cancel()
+
+		scope, err := utils.ResolveAdminScope(ctx, tx, pnctx)
+		if err != nil {
+			return err
+		}
+		if !scope.Unrestricted {
+			for _, id := range ids {
+				if !utils.CheckDeptInScope(scope, id) {
+					return pncontext.NewError(utils.Resp_code_authFail30002, "无权删除超出自身部门范围的部门")
+				}
+				if id == scope.DeptId {
+					return pncontext.NewError(utils.Resp_code_authFail30002, "不能删除自身所属根部门")
+				}
+			}
+		}
+
+		// 先对目标部门加行锁，防止并发挂载子部门或管理员产生竞态孤儿
+		var lockedIDs []int64
+		if err := tx.SelectContext(ctx, &lockedIDs, "SELECT id FROM db_sys_dept WHERE id = ANY($1) FOR UPDATE", pg.Array(ids)); err != nil {
+			return err
+		}
+
+		var hasChildren bool
+		if err := tx.GetContext(ctx, &hasChildren,
+			"SELECT EXISTS(SELECT 1 FROM db_sys_dept WHERE parent_id = ANY($1) AND NOT (id = ANY($1)))",
+			pg.Array(ids)); err != nil {
+			return err
+		}
+		if hasChildren {
+			return pncontext.NewError(utils.Resp_code_OptFail90002, "所选部门仍存在下级部门，请先删除或迁移下级部门")
+		}
+
+		var hasAdmins bool
+		if err := tx.GetContext(ctx, &hasAdmins,
+			"SELECT EXISTS(SELECT 1 FROM db_sys_admin WHERE deleted_at IS NULL AND dept_id = ANY($1))",
+			pg.Array(ids)); err != nil {
+			return err
+		}
+		if hasAdmins {
+			return pncontext.NewError(utils.Resp_code_OptFail90002, "所选部门下仍存在管理员账号，请先调整其归属部门")
+		}
+
+		_, err = tx.ExecContext(ctx, "DELETE FROM db_sys_dept WHERE id = ANY($1)", pg.Array(ids))
+		return err
+	})
 }

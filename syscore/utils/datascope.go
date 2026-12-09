@@ -28,17 +28,11 @@ type DataScope struct {
 	Unrestricted   bool
 }
 
-// scopeQuerier 同时兼容 *sqlx.DB 与 *sqlx.Tx。
-type scopeQuerier interface {
-	GetContext(ctx context.Context, dest any, query string, args ...any) error
-	SelectContext(ctx context.Context, dest any, query string, args ...any) error
-}
-
 // ResolveAdminScope 按服务端可信 TokenList 解析当前管理员的部门数据范围：
 //   - superadmin：全量不受限；
 //   - 所属部门 dept_id == 0（未挂在子部门下的全局管理员）：不受部门子树限制；
 //   - 所属部门 dept_id > 0 的普通管理员：可见范围为本部门及其全部下级部门（通过 PostgreSQL WITH RECURSIVE CTE 实时展开，上限 32 层）。
-func ResolveAdminScope(ctx context.Context, q scopeQuerier, pnctx *pncontext.PnContext) (*DataScope, error) {
+func ResolveAdminScope(ctx context.Context, q RbacQuerier, pnctx *pncontext.PnContext) (*DataScope, error) {
 	if pnctx == nil || pnctx.TokenList == nil {
 		return nil, pncontext.NewError(Resp_code_loginFail10010, "未获取到认证上下文")
 	}
@@ -116,6 +110,6 @@ func CheckDeptInScope(scope *DataScope, targetDeptID int64) bool {
 }
 
 var (
-	_ scopeQuerier = (*sqlx.DB)(nil)
-	_ scopeQuerier = (*sqlx.Tx)(nil)
+	_ RbacQuerier = (*sqlx.DB)(nil)
+	_ RbacQuerier = (*sqlx.Tx)(nil)
 )

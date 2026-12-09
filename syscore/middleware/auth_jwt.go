@@ -20,6 +20,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/jmoiron/sqlx"
 )
 
 // TokenLife 登录令牌的有效期（默认 72 小时，可通过配置文件 TokenLifeHours 覆盖）。
@@ -94,6 +95,21 @@ func TokenFromRequest(ctx fiber.Ctx) string {
 	return ""
 }
 
+// PurgeExpiredTokens 清理 db_sys_tokenlist 中已超过 TokenLife 的过期令牌行（配合 idx_sys_tokenlist_created_at 走索引扫描）。
+// 由定时任务周期触发，避免每次登录同步执行全表 DELETE 引发锁竞争。
+func PurgeExpiredTokens(ctx context.Context, db *sqlx.DB) (int64, error) {
+	if db == nil {
+		return 0, nil
+	}
+	qCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	res, err := db.ExecContext(qCtx, "DELETE FROM db_sys_tokenlist WHERE created_at < $1", time.Now().Add(-TokenLife))
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 // -------------------------------------------------------------------------
 // IsAuthenticated 登录校验与权限检查
 //
@@ -154,25 +170,24 @@ func IsAuthenticated(ctx fiber.Ctx) (retErr error) {
 	}
 	pncontext.SetToken(ctx, &tokenList) // 存入页面对象：页面里的 pnctx.TokenList
 
-	// 3. 按钮行：仅完整匹配官方主菜单与系统参数页面路径后缀才豁免按钮行查表
+	// 3. 按钮行：仅完整匹配官方主菜单与系统参数页面路径后缀才豁免按钮行检查；
+	// 其余操作优先命中进程内无锁只读缓存（TTL 30s + 菜单变更主动失效），消除每请求自连接查库。
 	if (strings.HasSuffix(pagePath, mainMenuPageSuffix) && act == mainMenuActName) ||
 		(strings.HasSuffix(pagePath, sysConfigPageSuffix) && act == sysConfigActName) {
 		return ctx.Next()
 	}
-	menuAuth := authmodels.SysMenuAuth{}
-	err = db.GetContext(dbCtx, &menuAuth, `select p.id, p.menu_class, p.title, p.name as pageact, m.title as menutitle, m.path as menupath, p.loged
-		from db_sys_menus p inner join db_sys_menus m on (p.parent_id = m.id)
-		where p.menu_type = 3 and p.name = $1`, pageAct)
-	if errors.Is(err, sql.ErrNoRows) {
-		return pncontext.NewError(utils.Resp_code_authFail30001, utils.RespCodeEnum(utils.Resp_code_authFail30001).CodeParse())
-	}
+	menuAuth, found, err := lookupMenuAuth(dbCtx, db, pageAct)
 	if err != nil {
 		return err
+	}
+	if !found {
+		return pncontext.NewError(utils.Resp_code_authFail30001, utils.RespCodeEnum(utils.Resp_code_authFail30001).CodeParse())
 	}
 	title := menuAuth.MenuTitle.String + "-" + menuAuth.Title.String // 例如 部门管理-添加
 
 	// 4. 操作日志：等这个请求处理完再写，被第 5 步拒绝的请求也记；
-	// 通过 completed 标志识别下游 panic，并结合 retErr 与 pncontext.RespCode(ctx) 准确区分 [成功]/[无权]/[失败]
+	// 通过 completed 标志识别下游 panic，并结合 retErr 与 pncontext.RespCode(ctx) 准确区分 [成功]/[无权]/[失败]；
+	// 常规操作日志优先投递至有界异步批量队列（未启动或停机收尾期间自动回退同步写库），降低热路径 P99 延迟。
 	completed := false
 	if menuAuth.Loged {
 		logItem := logutils.SysOptLogItem{
@@ -188,7 +203,7 @@ func IsAuthenticated(ctx fiber.Ctx) (retErr error) {
 		}
 		defer func() {
 			logItem.Details = title + auditOutcomeTag(completed, retErr, ctx)
-			_ = logutils.DbInsertLogOpt(db, &logItem) // 写失败时它自己记日志
+			logutils.EnqueueLogOpt(db, &logItem)
 		}()
 	}
 

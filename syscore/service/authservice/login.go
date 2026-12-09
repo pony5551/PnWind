@@ -34,8 +34,13 @@ func CheckLogin(db *sqlx.DB, account, password, ip string) (user *models.SysUser
 	now := time.Now()
 	acct := strings.ToLower(account)
 	limitIP := publicIP(ip)
-	// 账号这一边先记成一次失败再往下验（密码对了清掉）：同时来再多请求，一轮里验的也不超过规定的次数
-	if (limitIP && userIPGuard.blocked(ip, now)) || !userAcctGuard.take(acct, now) {
+	ipKey := ""
+	if limitIP {
+		ipKey = normalizeIPKey(ip)
+	}
+	// 账号这一边先记成一次失败再往下验（密码对了清掉）：同时来再多请求，一轮里验的也不超过规定的次数；
+	// 公网 IPv6 经 normalizeIPKey 归并至 /64 前缀，阻断同网段轮换后缀绕过限制。
+	if (limitIP && userIPGuard.blocked(ipKey, now)) || !userAcctGuard.take(acct, now) {
 		return nil, nil, utils.Resp_code_loginFail10041, nil
 	}
 
@@ -56,7 +61,7 @@ func CheckLogin(db *sqlx.DB, account, password, ip string) (user *models.SysUser
 			utils.VerifyDummyPassword(password)
 		}
 		if limitIP {
-			userIPGuard.take(ip, now) // 给这个地址记一次失败
+			userIPGuard.take(ipKey, now) // 给这个地址（IPv6 按 /64 归并）记一次失败
 		}
 		return nil, nil, utils.Resp_code_loginFail10040, nil
 	}

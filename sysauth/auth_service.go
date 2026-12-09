@@ -22,17 +22,18 @@ type UserAuthService struct {
 // InsertTokenList 登记一个新令牌，返回这一行的 id。
 // 一个账号在令牌表里最多一行（唯一约束 user_type + user_id），这个账号已经有令牌时：
 //
-//	takeover 为 false：什么都不写，返回 0（登录据此回"已在别处登录"，要二次密码）；
-//	takeover 为 true ：把那一行换成新令牌，原来的令牌随即失效，也就是把别处的登录踢掉。
+//	takeover 为 false：仅当该账号原有令牌已过期（created_at < now - TokenLife）时原子覆盖；若仍在有效期内则什么都不写、返回 0（登录据此回"已在别处登录"，要二次密码）；
+//	takeover 为 true ：无论是否过期都把那一行换成新令牌，原来的令牌随即失效，也就是把别处的登录踢掉。
 //
-// 有没有、换不换都在这一条语句里由库判断，两处同时登录也只会留下一行。
+// 有没有、过没过期、换不换都在这一条原子 UPSERT 语句里由数据库按唯一索引判断，无需在每次登录前全表 DELETE 过期行。
 func (c *UserAuthService) InsertTokenList(pnctx *pncontext.PnContext, params map[string]interface{}, takeover bool) (nRet int64, err error) {
 	//log.Println(params)
 	params["menusets"] = pg.Array(params["menuset"])
-	onConflict := "DO NOTHING"
-	if takeover {
-		onConflict = "DO UPDATE SET token_id=EXCLUDED.token_id, roles=EXCLUDED.roles, menuset=EXCLUDED.menuset, " +
-			"ip=EXCLUDED.ip, created_at=EXCLUDED.created_at, updated_at=EXCLUDED.updated_at"
+	onConflict := "DO UPDATE SET token_id=EXCLUDED.token_id, roles=EXCLUDED.roles, menuset=EXCLUDED.menuset, " +
+		"ip=EXCLUDED.ip, created_at=EXCLUDED.created_at, updated_at=EXCLUDED.updated_at"
+	if !takeover {
+		params["expired_before"] = time.Now().Add(-middleware.TokenLife)
+		onConflict += " WHERE db_sys_tokenlist.created_at < :expired_before"
 	}
 	sqlStr :=
 		"INSERT INTO db_sys_tokenlist (" +

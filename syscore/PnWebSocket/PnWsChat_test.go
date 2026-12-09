@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pony5551/PnWind/core"
 	"github.com/pony5551/PnWind/core/pntask"
 	"github.com/pony5551/PnWind/sysmgr/models"
 
@@ -121,7 +122,7 @@ func TestPnChatCenterMalformedAndSpoofedFramesNoPanic(t *testing.T) {
 	maliciousFrames := []string{
 		`{not-valid-json`,
 		`{"msgtype":123,"msgevent":456,"sender":7,"target":"all","msgdata":{"bad":true}}`,
-		`{"msgtype":"usermsg","msgevent":"login","sender":"alice1","target":"all","msgdata":"boom"}`,
+		`{"msgtype":"usermsg","msgevent":"login","sender":"alice:1","target":"all","msgdata":"boom"}`,
 		`{"msgtype":"sysnotice","msgevent":"login","sender":"system","target":"all","msgdata":"spoof"}`,
 	}
 	for _, f := range maliciousFrames {
@@ -131,7 +132,7 @@ func TestPnChatCenterMalformedAndSpoofedFramesNoPanic(t *testing.T) {
 	}
 
 	// 再发送一条合法消息，验证 Hub 未崩溃且能正常转发
-	valid := `{"msgtype":"usermsg","msgevent":"chatmsg","sender":"alice1","target":"all","msgdata":"still-alive"}`
+	valid := `{"msgtype":"usermsg","msgevent":"chatmsg","sender":"alice:1","target":"all","msgdata":"still-alive"}`
 	if err := c1.WriteMessage(wsclient.TextMessage, []byte(valid)); err != nil {
 		t.Fatalf("发送合法帧失败: %v", err)
 	}
@@ -139,7 +140,7 @@ func TestPnChatCenterMalformedAndSpoofedFramesNoPanic(t *testing.T) {
 	got := waitForMsg(t, c1, 2*time.Second, func(m map[string]any) bool {
 		return m["msgevent"] == "chatmsg" && m["msgdata"] == "still-alive"
 	})
-	if got["sender"] != "alice1" {
+	if got["sender"] != "alice:1" {
 		t.Fatalf("收到消息 sender 不符: %v", got)
 	}
 }
@@ -156,7 +157,7 @@ func TestPnChatCenterSameKeyReconnectNoDelete(t *testing.T) {
 		return m["msgevent"] == "onlinelist"
 	})
 
-	// 同一 Key（bob7）发起重连
+	// 同一 Key（bob:7）发起重连
 	newConn := dialWS(t, addr, "bob", 7)
 	defer newConn.Close()
 	waitForMsg(t, newConn, 2*time.Second, func(m map[string]any) bool {
@@ -175,10 +176,10 @@ func TestPnChatCenterSameKeyReconnectNoDelete(t *testing.T) {
 
 	// 新连接必须仍在在线表中，且能正常收到广播
 	online := center.WsGetOnlineList()["onlinelist"].([]string)
-	if len(online) != 1 || online[0] != "bob7" {
+	if len(online) != 1 || online[0] != "bob:7" {
 		t.Fatalf("重连后旧连接注销误删了新连接! 在线列表=%v", online)
 	}
-	center.WsSendMsg("usermsg", "chatmsg", "system", "bob7", "welcome-back")
+	center.WsSendMsg("usermsg", "chatmsg", "system", "bob:7", "welcome-back")
 	waitForMsg(t, newConn, 2*time.Second, func(m map[string]any) bool {
 		return m["msgdata"] == "welcome-back"
 	})
@@ -289,16 +290,16 @@ func TestPnChatCenterSenderSpoofingOverwrittenAndKickUsers(t *testing.T) {
 		return m["msgevent"] == "onlinelist"
 	})
 
-	// 伪造 sender 为 superadmin0，服务端必须强制覆写为真实 Key "alice11"
-	spoof := `{"msgtype":"usermsg","msgevent":"chatmsg","sender":"superadmin0","target":"all","msgdata":"hi-spoof"}`
+	// 伪造 sender 为 superadmin:0，服务端必须强制覆写为真实 Key "alice:11"
+	spoof := `{"msgtype":"usermsg","msgevent":"chatmsg","sender":"superadmin:0","target":"all","msgdata":"hi-spoof"}`
 	if err := c1.WriteMessage(wsclient.TextMessage, []byte(spoof)); err != nil {
 		t.Fatalf("发送测试帧失败: %v", err)
 	}
 	got := waitForMsg(t, c1, 2*time.Second, func(m map[string]any) bool {
 		return m["msgdata"] == "hi-spoof"
 	})
-	if got["sender"] != "alice11" {
-		t.Fatalf("客户端伪造 sender 未被覆盖！got=%v，want=alice11", got["sender"])
+	if got["sender"] != "alice:11" {
+		t.Fatalf("客户端伪造 sender 未被覆盖！got=%v，want=alice:11", got["sender"])
 	}
 
 	// 触发按用户 ID 强制踢人，c1 连接必须立刻被关闭，且观察者 c2 收到 logout 广播（不留幽灵在线用户）
@@ -452,5 +453,147 @@ func TestPnChatCenterMultipleSlowConsumersNoPanic(t *testing.T) {
 	}
 	if !gotAfter {
 		t.Fatal("踢出多个慢消费者后健康客户端应能正常收到后续广播")
+	}
+}
+
+// TestPnChatCenterDistinctUsersNoKeyCollision 验证 REQ-03 验收条件：
+// 用户 ("u1", tid=23) 与 ("u12", tid=3) 同时建立 WebSocket 连接时，两者键分别为 "u1:23" 与 "u12:3"，
+// 互不踢线，点对点消息准确投递，KickByUserID("u1") 仅断开 "u1" 不影响 "u12"。
+func TestPnChatCenterDistinctUsersNoKeyCollision(t *testing.T) {
+	addr, center, _, cleanup := startTestWSServer(t, nil)
+	defer cleanup()
+
+	c1 := dialWS(t, addr, "u1", 23)
+	defer c1.Close()
+	waitForMsg(t, c1, 2*time.Second, func(m map[string]any) bool {
+		return m["msgevent"] == "onlinelist"
+	})
+
+	c2 := dialWS(t, addr, "u12", 3)
+	defer c2.Close()
+	waitForMsg(t, c2, 2*time.Second, func(m map[string]any) bool {
+		return m["msgevent"] == "onlinelist"
+	})
+
+	// 两者必须同时在线且互不踢线
+	online := center.WsGetOnlineList()["onlinelist"].([]string)
+	if len(online) != 2 || online[0] != "u12:3" || online[1] != "u1:23" {
+		t.Fatalf("在线列表异常（疑似发生跨用户 Key 碰撞）: %v", online)
+	}
+
+	// 点对点消息投递到 u1:23，仅 u1 收到且连接保持存活
+	center.WsSendMsg("usermsg", "chatmsg", "system", "u1:23", "only-for-u1")
+	waitForMsg(t, c1, 2*time.Second, func(m map[string]any) bool {
+		return m["msgdata"] == "only-for-u1"
+	})
+
+	// 按用户踢出 "u1"：仅 c1 被断开，c2 必须保持在线并继续收到点对点消息
+	center.KickByUserID("u1")
+	_ = c1.SetReadDeadline(time.Now().Add(2 * time.Second))
+	for {
+		if _, _, err := c1.ReadMessage(); err != nil {
+			break
+		}
+	}
+
+	center.WsSendMsg("usermsg", "chatmsg", "system", "u12:3", "u12-still-online")
+	waitForMsg(t, c2, 2*time.Second, func(m map[string]any) bool {
+		return m["msgdata"] == "u12-still-online"
+	})
+	onlineAfter := center.WsGetOnlineList()["onlinelist"].([]string)
+	if len(onlineAfter) != 1 || onlineAfter[0] != "u12:3" {
+		t.Fatalf("踢出 u1 后应仅保留 u12:3，实际: %v", onlineAfter)
+	}
+}
+
+// TestPnChatCenterStartRecoverableAfterFailure 验证 REQ-03 验收条件：
+// 首次 Start(nil) 或传入已停止任务管理器失败后，不永久消耗启动状态，后续传入有效 tasks 可正常启动 runHub。
+func TestPnChatCenterStartRecoverableAfterFailure(t *testing.T) {
+	savedTasks := core.GConfig.Tasks
+	core.GConfig.Tasks = nil
+	defer func() { core.GConfig.Tasks = savedTasks }()
+
+	center := NewPnChatCenter()
+	if err := center.Start(nil); err == nil {
+		t.Fatal("全局与入参 tasks 均为 nil 时 Start 应当返回错误")
+	}
+
+	stoppedTasks := pntask.NewManager()
+	stoppedTasks.Stop()
+	if err := center.Start(stoppedTasks); err == nil {
+		t.Fatal("传入已停止的 tasks 时 Start 应当返回错误")
+	}
+
+	validTasks := pntask.NewManager()
+	defer validTasks.Stop()
+	if err := center.Start(validTasks); err != nil {
+		t.Fatalf("此前失败后再次传入有效 tasks 应当成功启动，实际错误: %v", err)
+	}
+
+	// 验证 runHub 确实已启动运行，register 不会阻塞
+	cli := newClient("ok:1", "ok", []string{"r_Admin"}, nil, 8)
+	select {
+	case center.register <- cli:
+	case <-time.After(time.Second):
+		t.Fatal("Start 恢复后 runHub 未运行，register 阻塞")
+	}
+	// 重复调用 Start 为幂等成功
+	if err := center.Start(validTasks); err != nil {
+		t.Fatalf("已启动后重复调用 Start 应返回 nil，实际: %v", err)
+	}
+}
+
+// TestPnChatCenterUnRegFallbackImmediateWritePumpExit 验证 REQ-03 验收条件：
+// 当 kickKeyCh 已满导致 UnReg 走回退分支时，old.closeConn() 触发 cli.closed 立即唤醒 writePump 退出，
+// 不必苦等 30 秒 pingPeriod，且不触发协程泄漏。
+func TestPnChatCenterUnRegFallbackImmediateWritePumpExit(t *testing.T) {
+	addr, center, tasks, cleanup := startTestWSServer(t, func(c *PnChatCenter) {
+		c.pingPeriod = 30 * time.Second
+		c.pongWait = 60 * time.Second
+	})
+	defer cleanup()
+
+	conn := dialWS(t, addr, "u_fb", 9)
+	defer conn.Close()
+	waitForMsg(t, conn, 2*time.Second, func(m map[string]any) bool {
+		return m["msgevent"] == "onlinelist"
+	})
+
+	// 暂停消费并填满 kickKeyCh，强制 UnReg 走 default 回退路径（直接填充直到 non-blocking 满）
+	filled := 0
+FillLoop:
+	for range cap(center.kickKeyCh) * 4 {
+		select {
+		case center.kickKeyCh <- "dummy-fill":
+			filled++
+		default:
+			break FillLoop
+		}
+	}
+	_ = filled
+
+	start := time.Now()
+	center.UnReg("u_fb:9")
+
+	// 客户端连接应几乎立即被关闭（远小于 30s pingPeriod）
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	for {
+		if _, _, err := conn.ReadMessage(); err != nil {
+			break
+		}
+	}
+	// 等待 serveConn（包含 writeWG.Wait() 等待 writePump 退出）彻底收尾：通过 tasks.Stop 计时验证无延迟
+	stopDone := make(chan struct{})
+	go func() {
+		tasks.Stop()
+		close(stopDone)
+	}()
+	select {
+	case <-stopDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("UnReg 回退路径下 writePump 未能立即退出，导致停机超时")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("UnReg 回退路径收尾过慢（耗时 %v），疑似滞留至 pingPeriod", elapsed)
 	}
 }

@@ -2,6 +2,7 @@ package utils
 
 import (
 	"context"
+	"database/sql"
 	"sync/atomic"
 
 	"github.com/jmoiron/sqlx"
@@ -32,6 +33,21 @@ func NotifyKickUsers(userIDs []string) {
 
 type tokenExecQuerier interface {
 	SelectContext(ctx context.Context, dest any, query string, args ...any) error
+}
+
+type tokenExecer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+// DropAdminTrustedByIDs 在事务内清除指定管理员 id 集合在 db_sys_trusted 中的全部 30 天受信浏览器记录，
+// 用于删除管理员、停用/禁用/冻结管理员或重置登录密码时收回免两步验证信任。
+func DropAdminTrustedByIDs(ctx context.Context, q tokenExecer, ids ...int64) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	_, err := q.ExecContext(ctx, `DELETE FROM db_sys_trusted
+		WHERE user_id IN (SELECT user_id FROM db_sys_admin WHERE id = ANY($1))`, pg.Array(ids))
+	return err
 }
 
 // DropAdminTokensByIDs 在事务内删除指定管理员 id 集合对应的所有在线令牌，并返回受影响的 user_id 列表。
@@ -103,4 +119,6 @@ func DropTokensByTokenRowIDs(ctx context.Context, q tokenExecQuerier, ids ...int
 var (
 	_ tokenExecQuerier = (*sqlx.DB)(nil)
 	_ tokenExecQuerier = (*sqlx.Tx)(nil)
+	_ tokenExecer      = (*sqlx.DB)(nil)
+	_ tokenExecer      = (*sqlx.Tx)(nil)
 )

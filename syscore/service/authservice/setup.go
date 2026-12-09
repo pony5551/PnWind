@@ -26,6 +26,8 @@ import (
 	"github.com/pony5551/PnWind/core"
 	log "github.com/pony5551/PnWind/core/pnlogrus"
 	"github.com/pony5551/PnWind/core/pntask"
+	"github.com/pony5551/PnWind/syscore/logutils"
+	"github.com/pony5551/PnWind/syscore/middleware"
 )
 
 // 两种外部登录的配置：Setup 从配置文件读入，之后只读。登录页据此决定显示哪些入口、给外部账号什么角色
@@ -66,7 +68,10 @@ func (Plugin) Setup(_ *fiber.App, args ...interface{}) error {
 		log.Errorln("外部登录配置出错:", err)
 		return err
 	}
-	// 登记每日清理过期受信浏览器记录的定时任务，防止 db_sys_trusted 过期行无限累积
+	// 登记后台基础运维任务：
+	//   1. 每日清理过期受信浏览器记录，防止 db_sys_trusted 过期行无限累积；
+	//   2. 每 5 分钟按 idx_sys_tokenlist_created_at 索引清理过期登录令牌，避免登录热路径全表删行；
+	//   3. 启动有界异步操作日志批量写入协程（优雅停机自动排空），降低常规请求写盘 P99 延迟。
 	if core.GConfig.Tasks != nil {
 		if err = core.GConfig.Tasks.AddTask(pntask.NewTask("清理过期受信浏览器", "0 15 3 * * *", func(ctx context.Context) error {
 			n, perr := PurgeExpiredTrusted(ctx, db)
@@ -80,6 +85,24 @@ func (Plugin) Setup(_ *fiber.App, args ...interface{}) error {
 			return nil
 		})); err != nil {
 			log.Errorln("登记清理过期受信浏览器任务出错:", err)
+			return err
+		}
+		if err = core.GConfig.Tasks.AddTask(pntask.NewTask("清理过期登录令牌", "0 */5 * * * *", func(ctx context.Context) error {
+			n, perr := middleware.PurgeExpiredTokens(ctx, db)
+			if perr != nil {
+				log.Errorln("清理过期登录令牌出错:", perr)
+				return perr
+			}
+			if n > 0 {
+				log.Printf("清理了 %d 条过期的登录令牌记录", n)
+			}
+			return nil
+		})); err != nil {
+			log.Errorln("登记清理过期登录令牌任务出错:", err)
+			return err
+		}
+		if err = logutils.StartAsyncWriter(core.GConfig.Tasks); err != nil {
+			log.Errorln("启动异步操作日志写入协程出错:", err)
 			return err
 		}
 	}

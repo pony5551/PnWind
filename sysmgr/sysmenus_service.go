@@ -11,6 +11,7 @@ import (
 	"github.com/pony5551/PnWind/core/pncontext"
 	log "github.com/pony5551/PnWind/core/pnlogrus"
 	"github.com/pony5551/PnWind/core/util"
+	"github.com/pony5551/PnWind/syscore/middleware"
 	"github.com/pony5551/PnWind/syscore/utils"
 	"github.com/pony5551/PnWind/sysmgr/models"
 
@@ -299,7 +300,11 @@ INSERT INTO db_sys_menus (
 	dbParams := util.StructToMap(*dataForm, "json")
 	dbParams["auths"] = utils.JsonbParam(dataForm.Auths) // auths 是 jsonb 列，不能直接传 json.RawMessage
 	_, err = pnctx.DB.NamedExecContext(ctx, sqlStr, dbParams)
-	return c.dupErr(err, dataForm)
+	if err = c.dupErr(err, dataForm); err != nil {
+		return err
+	}
+	middleware.InvalidateMenuAuthCache()
+	return nil
 }
 
 // dupErr 路由名称和别的菜单重复时（唯一索引 idx_db_sys_menus_name），换成说得出原因的提示；别的错误原样返回。
@@ -315,7 +320,7 @@ func (c *SysMenusService) dupErr(err error, dataForm *models.MenusForm) error {
 // Update 修改菜单（事务内行锁校验存在性 + 祖先防环校验 + 菜单分组同步 + BuildUpsertSQL，杜绝并发删行 TOCTOU 与树环路）。
 // 菜单分组见 fixClass；这一行下面的菜单、按钮（一层层往下）跟着它换到同一个分组，和改这一行在同一个事务里。
 func (c *SysMenusService) Update(pnctx *pncontext.PnContext, dataForm *models.MenusForm) error {
-	return pnctx.Tx(func(tx *sqlx.Tx) error {
+	err := pnctx.Tx(func(tx *sqlx.Tx) error {
 		ctx, cancel := pnctx.DBContext()
 		defer cancel()
 
@@ -358,6 +363,10 @@ func (c *SysMenusService) Update(pnctx *pncontext.PnContext, dataForm *models.Me
 			dataForm.Id, dataForm.MenuClass)
 		return err
 	})
+	if err == nil {
+		middleware.InvalidateMenuAuthCache()
+	}
+	return err
 }
 
 // Delete 批量删除菜单，使用 ANY($1) 参数化数组替代动态 IN 拼接。
@@ -368,5 +377,8 @@ func (c *SysMenusService) Delete(pnctx *pncontext.PnContext, ids []int64) (err e
 	ctx, cancel := pnctx.DBContext()
 	defer cancel()
 	_, err = pnctx.DB.ExecContext(ctx, "delete from db_sys_menus where id = any($1)", pg.Array(ids))
+	if err == nil {
+		middleware.InvalidateMenuAuthCache()
+	}
 	return err
 }

@@ -71,15 +71,9 @@ func (c *LoginCont) signIn(pnctx *pncontext.PnContext, user *models.SysUser, men
 		return nil, utils.Resp_code_loginFail10004
 	}
 
-	// 顺手清掉已经过期的令牌行，和管理员登录一样；清不掉只记日志，不耽误登录
-	ctx, cancel := pnctx.DBContext()
-	defer cancel()
-	if _, err := pnctx.DB.ExecContext(ctx, "delete from db_sys_tokenlist where created_at < $1", time.Now().Add(-middleware.TokenLife)); err != nil {
-		log.Println(err)
-	}
-
 	// 登记令牌和管理员登录是同一个做法、同一条语句（sysauth 的 InsertTokenList），只是 user_type 是用户。
-	// 一个账号在令牌表里最多一行（唯一约束 user_type + user_id）：这个用户已经有令牌时换成新的，原来的随即失效
+	// 一个账号在令牌表里最多一行（唯一约束 user_type + user_id）：这个用户已经有令牌时换成新的，原来的随即失效；
+	// 过期令牌表清理由定时任务按 idx_sys_tokenlist_created_at 周期执行，登录热路径不再同步全表 DELETE。
 	ip := strings.Clone(pnctx.IP()) // 只记地址，不带端口；和鉴权中间件是同一个取法
 	retTokenid, err := (&UserAuthService{}).InsertTokenList(pnctx, map[string]interface{}{
 		"token_id":   tokenid,

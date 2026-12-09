@@ -61,22 +61,118 @@ func TestFailGuard(t *testing.T) {
 	}
 }
 
-// 表满了：新来的键记不下来就不让试，已经在表里的照常；过期的项清掉以后新键又能进来。
+// 表满了：优先清理过期项，再优先淘汰最老且未处于锁定态的条目，绝不因随机账号洪泛导致全新合法账号被全站锁死。
 func TestFailGuardFull(t *testing.T) {
 	g := failGuard{max: 3, window: time.Minute, lock: 10 * time.Minute, limit: 2}
 	now := time.Unix(1_800_000_000, 0)
-	if !g.take("a", now) || !g.take("b", now) {
-		t.Fatal("表没满，应当放行")
+
+	// 让 "a" 触发锁定（3 次失败），让 "b" 处于未锁定态（1 次失败）
+	for range 3 {
+		if !g.take("a", now) {
+			t.Fatal("a 未满 3 次应放行")
+		}
 	}
-	if g.take("c", now) {
-		t.Fatal("表满了，新来的键不该放行")
+	if !g.blocked("a", now) {
+		t.Fatal("a 错满 3 次后应处于锁定态")
 	}
-	if !g.take("a", now) {
-		t.Fatal("已经在表里的键应当照常")
+	if !g.take("b", now.Add(time.Second)) {
+		t.Fatal("b 首次尝试应放行")
 	}
-	// a、b 的窗口都过了：清掉以后 c 进得来
-	if !g.take("c", now.Add(2*time.Minute)) {
-		t.Fatal("过期的项清掉以后，新键应当进得来")
+
+	// 表已满（2/2）：新来的合法键 "c" 必须放行，且应淘汰未锁定的 "b"、保护已锁定的 "a"
+	if !g.take("c", now.Add(2*time.Second)) {
+		t.Fatal("表满时新合法键 c 必须放行，不得全站锁死")
+	}
+	if !g.blocked("a", now.Add(2*time.Second)) {
+		t.Fatal("已锁定的攻击目标 a 不应被未锁定项挤出")
+	}
+	if len(g.m) > 2 {
+		t.Fatalf("表大小超出上限 2: %d", len(g.m))
+	}
+
+	// 极端全锁场景（a、c 均被锁满）：新合法键 "d" 仍须放行（淘汰最早锁定的项），保证合法用户不被全站锁死
+	g.take("c", now.Add(3*time.Second))
+	g.take("c", now.Add(4*time.Second))
+	if !g.blocked("c", now.Add(4*time.Second)) {
+		t.Fatal("c 错满 3 次后应处于锁定态")
+	}
+	if !g.take("d", now.Add(5*time.Second)) {
+		t.Fatal("全锁极端场景下新合法键 d 仍应放行")
+	}
+	if len(g.m) > 2 {
+		t.Fatalf("表大小超出上限 2: %d", len(g.m))
+	}
+}
+
+// TestFailGuardNoGlobalDoSAt100k 验证 REQ-01 验收条件：
+// 灌入 100,000 个随机不存在账号各失败 1 次后，全新合法账号必须正常放行，且既有已锁定攻击目标仍受保护。
+func TestFailGuardNoGlobalDoSAt100k(t *testing.T) {
+	g := failGuard{max: userAcctFailMax, window: userAcctWindow, lock: userLockLife, limit: userGuardMax}
+	now := time.Unix(1_800_000_000, 0)
+
+	// 先锁定一个被爆破的账号
+	for range userAcctFailMax {
+		g.take("victim@example.com", now)
+	}
+	if !g.blocked("victim@example.com", now) {
+		t.Fatal("victim 错满后应当锁定")
+	}
+
+	// 攻击者用 100,000 个随机不存在账号各错 1 次灌满表
+	for i := range userGuardMax {
+		g.take("nonexistent-"+strconv.Itoa(i), now.Add(time.Second))
+	}
+	if len(g.m) != userGuardMax {
+		t.Fatalf("表内条目数应维持在上限 %d，实际 %d", userGuardMax, len(g.m))
+	}
+
+	// 全新合法账号必须放行（绝不全站锁死）
+	if !g.take("legit-user@example.com", now.Add(2*time.Second)) {
+		t.Fatal("灌满 100,000 个随机账号后，全新合法账号被错误拒登（全局 DoS 未修复）")
+	}
+	// 已锁定的 victim 仍保持锁定（未锁定的随机洪泛条目被优先淘汰）
+	if !g.blocked("victim@example.com", now.Add(2*time.Second)) {
+		t.Fatal("已锁定的 victim 不应被随机未锁定账号洪泛挤出")
+	}
+}
+
+// TestNormalizeIPKeyAndIPv6Slash64 验证 REQ-01 验收条件：
+// IPv6 统一归一化为 /64 前缀，同 /64 子网轮换后缀累计满 userIPFailMax 次后，新后缀地址必须被拦；不同 /64 不受影响。
+func TestNormalizeIPKeyAndIPv6Slash64(t *testing.T) {
+	if got := normalizeIPKey("2001:db8:abcd:1::1"); got != "2001:db8:abcd:1::/64" {
+		t.Fatalf("IPv6 归并结果错误: %q", got)
+	}
+	if got := normalizeIPKey("2001:db8:abcd:1::ffff:9999"); got != "2001:db8:abcd:1::/64" {
+		t.Fatalf("同 /64 不同后缀应归并到同一键，实际: %q", got)
+	}
+	if got := normalizeIPKey("::ffff:8.8.8.8"); got != "8.8.8.8" {
+		t.Fatalf("IPv4 映射地址应 Unmap 为 IPv4，实际: %q", got)
+	}
+	if got := normalizeIPKey("8.8.8.8"); got != "8.8.8.8" {
+		t.Fatalf("IPv4 单址不应被改写，实际: %q", got)
+	}
+
+	g := failGuard{max: userIPFailMax, window: userIPWindow, lock: userLockLife, limit: userGuardMax}
+	now := time.Unix(1_800_000_000, 0)
+	for i := 1; i <= userIPFailMax; i++ {
+		ip := "2001:db8:abcd:1::" + strconv.FormatInt(int64(i), 16)
+		if !publicIP(ip) {
+			t.Fatalf("测试 IPv6 %s 应识别为公网地址", ip)
+		}
+		if !g.take(normalizeIPKey(ip), now) {
+			t.Fatalf("第 %d 次失败不应提前被拦", i)
+		}
+	}
+	// 同 /64 内的新后缀必须立即被拦
+	for i := userIPFailMax + 1; i <= 64; i++ {
+		ip := "2001:db8:abcd:1::" + strconv.FormatInt(int64(i), 16)
+		if !g.blocked(normalizeIPKey(ip), now) {
+			t.Fatalf("同 /64 子网新后缀 %s 应当被拦截", ip)
+		}
+	}
+	// 不同 /64 子网不受影响
+	if g.blocked(normalizeIPKey("2001:db8:abcd:2::1"), now) {
+		t.Fatal("不同 /64 子网不应受影响")
 	}
 }
 

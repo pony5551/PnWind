@@ -50,6 +50,9 @@ func truncateRunes(s string, maxRunes int) string {
 	return string(r[:maxRunes])
 }
 
+// insertAuthAudit 认证安全审计日志落库函数，默认同步写库保证关键审计不丢失（单测可临时替换计数）。
+var insertAuthAudit = logutils.DbInsertLogOpt
+
 // writeAuthAudit 写入认证安全审计日志（登录成功/失败/锁定/顶号/退出），绝不记录任何明文或哈希口令。
 func writeAuthAudit(pnctx *pncontext.PnContext, userType int16, userID, event, details, ip string) {
 	if pnctx == nil || pnctx.DB == nil {
@@ -66,7 +69,7 @@ func writeAuthAudit(pnctx *pncontext.PnContext, userType int16, userID, event, d
 		PageForm:  "",
 		Ip:        ip,
 	}
-	_ = logutils.DbInsertLogOpt(pnctx.DB, &item)
+	_ = insertAuthAudit(pnctx.DB, &item)
 }
 
 // Page_Config 登录页据此显示哪些登录入口
@@ -101,16 +104,23 @@ func (c *UserAuthCont) Page_Login(pnctx *pncontext.PnContext) error {
 
 	ip := strings.Clone(pnctx.IP()) // 只记地址，不带端口；和鉴权中间件、created_ip 同源
 
-	// 1. 防爆破限流与锁定检查（按 IP + 账号双维度，本地与 LDAP 共用）
-	if locked, retryAfter, reason := authservice.DefaultAdminLoginGuard.Check(ip, uLogindata.Username); locked {
-		log.Warnf("登录被限流拦截 reason=%s ip=%s account=%q retry_after=%s", reason, ip, uLogindata.Username, retryAfter.Round(time.Second))
-		writeAuthAudit(pnctx, sysmodels.UserTypeAdmin, uLogindata.Username, "login", "管理员登录[限流锁定]", ip)
+	// 1. 防爆破限流与并发额度原子预占（按 IP + 账号双维度，本地与 LDAP 共用，消除并发 TOCTOU 穿透）：
+	// 限流拦截仅在锁定周期首次触发时落库 1 条审计记录，并对文本日志做窗口限频，防止攻击者持续发包写爆 db_sys_logopt。
+	ticket := authservice.DefaultAdminLoginGuard.TryAcquire(ip, uLogindata.Username)
+	defer ticket.Release()
+	if ticket.Locked {
+		if ticket.ShouldLog {
+			log.Warnf("登录被限流拦截 reason=%s ip=%s account=%q retry_after=%s", ticket.Reason, ip, uLogindata.Username, ticket.RetryAfter.Round(time.Second))
+		}
+		if ticket.ShouldAudit {
+			writeAuthAudit(pnctx, sysmodels.UserTypeAdmin, uLogindata.Username, "login", "管理员登录[限流锁定]", ip)
+		}
 		return pnctx.RespErr(utils.Resp_code_loginFail10030, "登录失败次数过多，请稍后再试")
 	}
 
 	// LDAP 登录:口令拿去 LDAP 验,不比本地口令,不走两步验证
 	if uLogindata.Auth == "ldap" {
-		return c.ldapLogin(pnctx, ip, uLogindata.Username, uLogindata.Password)
+		return c.ldapLogin(pnctx, ip, uLogindata.Username, uLogindata.Password, ticket)
 	}
 
 	ctx, cancel := pnctx.DBContext()
@@ -137,7 +147,7 @@ func (c *UserAuthCont) Page_Login(pnctx *pncontext.PnContext) error {
 	if len(users) != 1 {
 		// 统一耗时与提示，防止攻击者枚举账号是否存在、是否为外部账号或存在重复手机号/邮箱
 		utils.VerifyDummyPassword(uLogindata.Password)
-		authservice.DefaultAdminLoginGuard.RecordFailure(ip, uLogindata.Username)
+		ticket.ConfirmFailure()
 		if len(users) > 1 {
 			log.Warnf("登录标识命中多个管理员账号，已拒绝 account=%q ip=%s", uLogindata.Username, ip)
 			writeAuthAudit(pnctx, sysmodels.UserTypeAdmin, uLogindata.Username, "login", "管理员登录[账号标识歧义]", ip)
@@ -148,17 +158,21 @@ func (c *UserAuthCont) Page_Login(pnctx *pncontext.PnContext) error {
 	}
 	user := users[0]
 
-	// 按规范 user.UserId 再次检查 (IP, 账号) 锁定态，防止攻击者轮换 username/phone/email 别名绕过 5 次失败限制
-	if locked, retryAfter, reason := authservice.DefaultAdminLoginGuard.Check(ip, user.UserId); locked {
-		log.Warnf("登录被限流拦截（别名归并） reason=%s ip=%s user_id=%s retry_after=%s", reason, ip, user.UserId, retryAfter.Round(time.Second))
-		writeAuthAudit(pnctx, sysmodels.UserTypeAdmin, user.UserId, "login", "管理员登录[限流锁定]", ip)
+	// 按规范 user.UserId 原子追加预占 (IP, 账号) 额度，防止并发轮换 username/phone/email 别名绕过 5 次失败限制
+	if aliasLock := ticket.AcquireAlias(user.UserId); aliasLock.Locked {
+		if aliasLock.ShouldLog {
+			log.Warnf("登录被限流拦截（别名归并） reason=%s ip=%s user_id=%s retry_after=%s", aliasLock.Reason, ip, user.UserId, aliasLock.RetryAfter.Round(time.Second))
+		}
+		if aliasLock.ShouldAudit {
+			writeAuthAudit(pnctx, sysmodels.UserTypeAdmin, user.UserId, "login", "管理员登录[限流锁定]", ip)
+		}
 		return pnctx.RespErr(utils.Resp_code_loginFail10030, "登录失败次数过多，请稍后再试")
 	}
 
 	// 3. 先校验口令（支持 bcrypt 慢哈希与升级前 32 位 MD5 常量时间比对自动原地升级），密码错统一提示防账号枚举
 	pwdOK, needUpgrade := utils.VerifyPassword(user.Password, uLogindata.Password)
 	if !pwdOK {
-		authservice.DefaultAdminLoginGuard.RecordFailure(ip, uLogindata.Username, user.UserId)
+		ticket.ConfirmFailure()
 		writeAuthAudit(pnctx, sysmodels.UserTypeAdmin, user.UserId, "login", "管理员登录[密码错误]", ip)
 		return pnctx.RespErr(utils.Resp_code_loginFail10030, "账号或密码错误")
 	}
@@ -192,7 +206,7 @@ func (c *UserAuthCont) Page_Login(pnctx *pncontext.PnContext) error {
 		}
 		ok2, needUpgrade2 := utils.VerifyPassword(stored2, uLogindata.Password2)
 		if !ok2 {
-			authservice.DefaultAdminLoginGuard.RecordFailure(ip, uLogindata.Username, user.UserId)
+			ticket.ConfirmFailure()
 			writeAuthAudit(pnctx, sysmodels.UserTypeAdmin, user.UserId, "login", "管理员登录[二次密码错误]", ip)
 			return pnctx.RespErr(utils.Resp_code_loginFail10035, utils.RespCodeEnum(utils.Resp_code_loginFail10035).CodeParse())
 		}
@@ -230,7 +244,7 @@ func (c *UserAuthCont) Page_Login(pnctx *pncontext.PnContext) error {
 	if code != 0 {
 		return pnctx.RespErr(code, utils.RespCodeEnum(code).CodeParse())
 	}
-	authservice.DefaultAdminLoginGuard.ResetAccount(ip, uLogindata.Username, user.UserId)
+	ticket.ReleaseSuccess()
 	if trusting {
 		issueTrusted(pnctx, user.UserId)
 	}
@@ -291,13 +305,8 @@ func (c *UserAuthCont) signIn(pnctx *pncontext.PnContext, ip string, user *SysAd
 		return nil, utils.Resp_code_loginFail10004
 	}
 
-	// 顺手清掉已经过期的令牌行:令牌只管TokenLife这么久,登录超过这个时间的行已经没有用了;清不掉只记日志,不耽误登录
-	// 要排在登记新令牌之前:过期的行不算"已经登录着"
-	if _, err := db.ExecContext(ctx, "delete from db_sys_tokenlist where created_at < $1", time.Now().Add(-middleware.TokenLife)); err != nil {
-		log.Println(err)
-	}
-
-	// 写入令牌表（单点登录由唯一约束 user_type+user_id 原子保证）
+	// 写入令牌表（单点登录与本账号已过期令牌覆盖由唯一约束 user_type+user_id 原子保证；
+	// 全表历史过期行交由 authservice 定时任务按 idx_sys_tokenlist_created_at 索引周期清理，避免每次登录触发全表删行锁竞争）
 	tokenParams := make(map[string]interface{})
 	tokenParams["token_id"] = tokenid
 	tokenParams["user_type"] = sysmodels.UserTypeAdmin // 1=管理员,2=用户;这里登录的都是管理员表里的人,操作日志的user_type取的就是它
@@ -352,13 +361,13 @@ func (c *UserAuthCont) signIn(pnctx *pncontext.PnContext, ip string, user *SysAd
 }
 
 // ldapLogin 登录页选了 LDAP：认证失败、没被允许登录统一回 -10038，具体原因只记日志
-func (c *UserAuthCont) ldapLogin(pnctx *pncontext.PnContext, ip, username, password string) error {
+func (c *UserAuthCont) ldapLogin(pnctx *pncontext.PnContext, ip, username, password string, ticket *authservice.AdminLoginTicket) error {
 	if !authservice.LdapConf.Enabled {
 		return pnctx.RespErr(utils.Resp_code_loginFail10038, utils.RespCodeEnum(utils.Resp_code_loginFail10038).CodeParse())
 	}
 	u, err := authservice.LdapAuth(username, password)
 	if err != nil {
-		authservice.DefaultAdminLoginGuard.RecordFailure(ip, username)
+		ticket.ConfirmFailure()
 		log.Printf("LDAP 登录失败 %q: %v", username, err)
 		writeAuthAudit(pnctx, sysmodels.UserTypeAdmin, username, "login", "LDAP管理员登录[认证失败]", ip)
 		return pnctx.RespErr(utils.Resp_code_loginFail10038, utils.RespCodeEnum(utils.Resp_code_loginFail10038).CodeParse())
@@ -371,7 +380,7 @@ func (c *UserAuthCont) ldapLogin(pnctx *pncontext.PnContext, ip, username, passw
 	if code != 0 {
 		return pnctx.RespErr(code, utils.RespCodeEnum(code).CodeParse())
 	}
-	authservice.DefaultAdminLoginGuard.ResetAccount(ip, username)
+	ticket.ReleaseSuccess()
 	return pnctx.RespOK(data, "登录成功")
 }
 

@@ -60,7 +60,9 @@ type client struct {
 
 	sendCloseOnce sync.Once
 	connCloseOnce sync.Once
+	closedOnce    sync.Once
 	sendClosed    atomic.Bool
+	connClosed    atomic.Bool
 	closed        chan struct{}
 }
 
@@ -78,20 +80,31 @@ func newClient(sKey, userID string, roles []string, conn *websocket.Conn, bufSiz
 	}
 }
 
+// signalClosed 幂等关闭 cli.closed 通知通道，允许任意协程安全唤醒 readPump 与 writePump 立即退出，
+// 同时不破坏“仅 Hub 协程可关闭 cli.Send”的并发契约。
+func (cli *client) signalClosed() {
+	cli.closedOnce.Do(func() {
+		close(cli.closed)
+	})
+}
+
 // closeSend 关闭客户端的发送队列与关闭信号，仅允许由 Hub 协程调用。
 // 必须在 close(cli.Send) 之前原子置位 sendClosed，确保同一协程内后续快照迭代或队列清理
 // 在任何 select 投递前都能识别该连接已关闭，杜绝 send on closed channel panic。
 func (cli *client) closeSend() {
 	cli.sendCloseOnce.Do(func() {
 		cli.sendClosed.Store(true)
-		close(cli.closed)
+		cli.signalClosed()
 		close(cli.Send)
 	})
 }
 
-// closeConn 幂等关闭底层网络连接，用于立即打断阻塞的 ReadMessage/WriteMessage。
+// closeConn 幂等关闭底层网络连接并触发 cli.closed，立即打断阻塞的 ReadMessage 与 writePump 等待，
+// 防止 UnReg 回退路径或异常断开后写协程滞留至下一轮 pingPeriod。
 func (cli *client) closeConn() {
 	cli.connCloseOnce.Do(func() {
+		cli.connClosed.Store(true)
+		cli.signalClosed()
 		if cli.Conn != nil {
 			_ = cli.Conn.Close()
 		}
@@ -156,12 +169,13 @@ type PnChatCenter struct {
 	kickUserCh chan string
 	kickKeyCh  chan string
 
-	// 停机协调：stateMu 保护 stopping 与 pumpWG.Add，避免在 pumpWG.Wait 期间并发 Add 引发 panic。
-	stateMu   sync.Mutex
-	stopping  bool
-	startOnce sync.Once
-	done      chan struct{}
-	pumpWG    sync.WaitGroup
+	// 停机与启动协调：stateMu 保护 started、stopping 与 pumpWG.Add，
+	// 避免首次 Start 失败后永久锁死，以及在 pumpWG.Wait 期间并发 Add 引发 panic。
+	stateMu  sync.Mutex
+	started  bool
+	stopping bool
+	done     chan struct{}
+	pumpWG   sync.WaitGroup
 
 	// 慢消费者延迟踢出队列（严格仅由 runHub 单协程独占读写，无需额外加锁）：
 	// 广播遍历快照期间遇到慢消费者只从在线表摘除、关闭 Send 并暂存至 pendingKicks，
@@ -226,18 +240,24 @@ func (c *PnChatCenter) Reg(sKey string, connection *websocket.Conn) {
 }
 
 // UnReg 兼容导出的客户端注销方法；若 Hub 正在运行则经 Hub 通道安全关闭并移除，避免并发写通道竞态。
+// 若 kickKeyCh 已满走回退路径，先摘表再在锁外调用 old.closeConn()（内部触发 old.closed 立即唤醒 writePump 退出，
+// 而不跨协程关闭 old.Send，保持 Hub 对 Send 通道的独占关闭契约）。
 func (c *PnChatCenter) UnReg(sKey string) {
 	log.Println("UnReg:", sKey)
 	select {
 	case c.kickKeyCh <- sKey:
 	case <-c.done:
 	default:
+		var old *client
 		c.clientsMu.Lock()
-		if old, ok := c.clients[sKey]; ok {
+		if cur, ok := c.clients[sKey]; ok {
 			delete(c.clients, sKey)
-			old.closeConn()
+			old = cur
 		}
 		c.clientsMu.Unlock()
+		if old != nil {
+			old.closeConn()
+		}
 	}
 }
 
@@ -295,23 +315,31 @@ func (c *PnChatCenter) WsGetOnlineList() map[string]any {
 }
 
 // Start 将 Hub 登记到指定任务管理器的常驻协程池中，保证进程优雅退出时自动收尾并等待连接关闭。
-// 可重复调用，仅首次生效。
+// 使用 stateMu + started 标记：首次调用若因 tasks 为空或注册失败返回错误，不消耗状态位，后续传入有效 tasks 仍可正常启动；
+// 启动成功后重复调用为幂等空操作。
 func (c *PnChatCenter) Start(tasks *pntask.Manager) error {
-	var startErr error
-	c.startOnce.Do(func() {
-		if tasks == nil {
-			tasks = core.GConfig.Tasks
-		}
-		if tasks == nil {
-			startErr = fmt.Errorf("任务管理器未初始化，无法启动 WebSocket Hub")
-			return
-		}
-		startErr = tasks.Go("ws-chat-hub", func(_ context.Context) error {
-			c.runHub(tasks.Quit())
-			return nil
-		})
-	})
-	return startErr
+	if tasks == nil {
+		tasks = core.GConfig.Tasks
+	}
+	if tasks == nil {
+		return fmt.Errorf("任务管理器未初始化，无法启动 WebSocket Hub")
+	}
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	if c.started {
+		return nil
+	}
+	if c.stopping {
+		return fmt.Errorf("WebSocket Hub 已停止，无法再次启动")
+	}
+	if err := tasks.Go("ws-chat-hub", func(_ context.Context) error {
+		c.runHub(tasks.Quit())
+		return nil
+	}); err != nil {
+		return err
+	}
+	c.started = true
+	return nil
 }
 
 // enterConn 在停机标记检查通过后登记一个活跃连接协程，保证不会与 pumpWG.Wait 并发。
@@ -657,7 +685,8 @@ func (c *PnChatCenter) serveConn(con *websocket.Conn) {
 	}
 	defer c.pumpWG.Done()
 
-	sKey := fmt.Sprintf("%s%d", tokenList.UserId, tokenList.Id)
+	// 使用 ":" 分隔 UserId 与纯数字 tokenList.Id，彻底杜绝 ("u1", 23) 与 ("u12", 3) 拼接成同串引发跨用户踢线。
+	sKey := fmt.Sprintf("%s:%d", tokenList.UserId, tokenList.Id)
 	cli := newClient(sKey, tokenList.UserId, tokenList.Roles, con, c.sendBufSize)
 
 	// 无缓冲 register：成功投递即代表 Hub 已完成接管，之后必由 Hub 负责关闭 cli.Send
@@ -743,6 +772,16 @@ func (c *PnChatCenter) writePump(cli *client) {
 				cli.closeConn()
 				return
 			}
+
+		case <-cli.closed:
+			// 连接已被 Hub 或 UnReg 回退路径标记关闭：若底层连接尚未关闭则尝试发送优雅断开帧，随后立即退出写协程
+			if !cli.connClosed.Load() && cli.Conn != nil {
+				closeWait := min(c.writeWait, time.Second)
+				_ = cli.Conn.SetWriteDeadline(time.Now().Add(closeWait))
+				_ = cli.Conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseGoingAway, ""))
+			}
+			cli.closeConn()
+			return
 
 		case <-ticker.C:
 			_ = cli.Conn.SetWriteDeadline(time.Now().Add(c.writeWait))

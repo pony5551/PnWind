@@ -55,6 +55,9 @@ func (c *LdapConfig) check() error {
 	case !strings.Contains(c.UserFilter, "%s"):
 		return errors.New("配置文件里 Ldap.UserFilter 要带 %s（换成登录名），例如 (uid=%s)")
 	}
+	if _, err := ldap.ParseDN(c.BaseDN); err != nil {
+		return fmt.Errorf("配置文件里 Ldap.BaseDN %q 不是合法的 DN: %w", c.BaseDN, err)
+	}
 	return nil
 }
 
@@ -161,26 +164,83 @@ func ldapFindUser(conn *ldap.Conn, c *LdapConfig, username string) (*ldap.Entry,
 	return res.Entries[0], nil
 }
 
-// ldapInGroup 这个人在不在 cn 为 group 的组里。两种目录的写法都认，都是整值比较、不按子串：
-//
-//	用户条目的 memberOf（AD、开了 memberof 的 OpenLDAP）：取每个组 DN 的第一段，是 cn=<group> 就算
-//	组条目的 member、uniqueMember（存用户 DN）或 memberUid（存登录名）：交给 LDAP 服务器在过滤器里比
-func ldapInGroup(conn *ldap.Conn, c *LdapConfig, entry *ldap.Entry, username, group string) (bool, error) {
-	for _, v := range entry.GetAttributeValues("memberOf") {
-		dn, err := ldap.ParseDN(v)
-		if err != nil || len(dn.RDNs) == 0 {
+// ldapMatchMemberOf 核对用户条目的 memberOf 列表是否命中目标组（支持普通 cn 名称或完整组 DN），
+// 并严格校验命中组的 DN 必须位于 baseDN 之下（AncestorOfFold），杜绝多 OU 目录中跨 OU 同名组误匹配或提权。
+func ldapMatchMemberOf(memberOf []string, baseDNStr, group string) bool {
+	if len(memberOf) == 0 || strings.TrimSpace(baseDNStr) == "" || strings.TrimSpace(group) == "" {
+		return false
+	}
+	baseDN, err := ldap.ParseDN(baseDNStr)
+	if err != nil || len(baseDN.RDNs) == 0 {
+		return false
+	}
+
+	var targetFullDN *ldap.DN
+	if strings.Contains(group, "=") {
+		if parsed, perr := ldap.ParseDN(group); perr == nil && len(parsed.RDNs) > 0 {
+			// 完整组 DN 配置同样必须位于 BaseDN 之下
+			if !baseDN.AncestorOfFold(parsed) {
+				return false
+			}
+			targetFullDN = parsed
+		}
+	}
+
+	for _, v := range memberOf {
+		dn, perr := ldap.ParseDN(v)
+		if perr != nil || len(dn.RDNs) == 0 {
+			continue
+		}
+		// 严格限制组 DN 必须位于 c.BaseDN 子树之下，阻断跨 OU 同名组匹配
+		if !baseDN.AncestorOfFold(dn) {
+			continue
+		}
+		if targetFullDN != nil {
+			if dn.EqualFold(targetFullDN) {
+				return true
+			}
 			continue
 		}
 		for _, a := range dn.RDNs[0].Attributes {
 			if strings.EqualFold(a.Type, "cn") && strings.EqualFold(a.Value, group) {
-				return true, nil
+				return true
 			}
 		}
 	}
+	return false
+}
+
+// ldapInGroup 这个人在不在 group（组 cn 或完整组 DN）的组里，且该组必须归属 c.BaseDN 之下。两种目录的写法都认，都是整值比较、不按子串：
+//
+//	用户条目的 memberOf（AD、开了 memberof 的 OpenLDAP）：先校验组 DN 位于 c.BaseDN 之下，再比对完整 DN 或首段 cn=<group>
+//	组条目的 member、uniqueMember（存用户 DN）或 memberUid（存登录名）：交给 LDAP 服务器在 c.BaseDN 子树内比对
+func ldapInGroup(conn *ldap.Conn, c *LdapConfig, entry *ldap.Entry, username, group string) (bool, error) {
+	if ldapMatchMemberOf(entry.GetAttributeValues("memberOf"), c.BaseDN, group) {
+		return true, nil
+	}
+	baseDN, err := ldap.ParseDN(c.BaseDN)
+	if err != nil || len(baseDN.RDNs) == 0 {
+		return false, fmt.Errorf("无效的 BaseDN %q", c.BaseDN)
+	}
 	userDN := ldap.EscapeFilter(entry.DN)
+	searchBase := c.BaseDN
+	scope := ldap.ScopeWholeSubtree
 	filter := fmt.Sprintf("(&(cn=%s)(|(member=%s)(uniqueMember=%s)(memberUid=%s)))",
 		ldap.EscapeFilter(group), userDN, userDN, ldap.EscapeFilter(username))
-	req := ldap.NewSearchRequest(c.BaseDN, ldap.ScopeWholeSubtree, ldap.NeverDerefAliases, 1, int(ldapTimeout/time.Second), false,
+
+	if strings.Contains(group, "=") {
+		if targetDN, perr := ldap.ParseDN(group); perr == nil && len(targetDN.RDNs) > 0 {
+			if !baseDN.AncestorOfFold(targetDN) {
+				return false, nil
+			}
+			searchBase = group
+			scope = ldap.ScopeBaseObject
+			filter = fmt.Sprintf("(|(member=%s)(uniqueMember=%s)(memberUid=%s))",
+				userDN, userDN, ldap.EscapeFilter(username))
+		}
+	}
+
+	req := ldap.NewSearchRequest(searchBase, scope, ldap.NeverDerefAliases, 1, int(ldapTimeout/time.Second), false,
 		filter, []string{"dn"}, nil)
 	res, err := conn.Search(req)
 	// SizeLimit 设为 1 时若目录里存在多个同名组条目，服务端会返回 SizeLimitExceeded 并附带首条结果，仍属命中

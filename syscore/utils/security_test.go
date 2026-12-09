@@ -1,7 +1,9 @@
 package utils
 
 import (
+	"context"
 	"crypto/md5"
+	"database/sql"
 	"encoding/hex"
 	"strings"
 	"testing"
@@ -193,5 +195,34 @@ func TestIsSuperAdminRequiresAdminUserType(t *testing.T) {
 	}
 	if IsSuperAdmin(nil) || IsSuperAdmin(&pncontext.PnContext{}) {
 		t.Fatal("空上下文或空令牌不应识别为超级管理员")
+	}
+}
+
+type stubTrustedExecer struct {
+	queries []string
+	args    [][]any
+}
+
+func (s *stubTrustedExecer) ExecContext(_ context.Context, query string, args ...any) (sql.Result, error) {
+	s.queries = append(s.queries, query)
+	s.args = append(s.args, args)
+	return nil, nil
+}
+
+// TestDropAdminTrustedByIDs 验证 DropAdminTrustedByIDs 空切片短路与参数化删除语句（REQ-07）。
+func TestDropAdminTrustedByIDs(t *testing.T) {
+	execer := &stubTrustedExecer{}
+	if err := DropAdminTrustedByIDs(context.Background(), execer); err != nil {
+		t.Fatalf("空 ids 不应报错: %v", err)
+	}
+	if len(execer.queries) != 0 {
+		t.Fatalf("空 ids 不应执行 SQL，实际执行 %d 次", len(execer.queries))
+	}
+
+	if err := DropAdminTrustedByIDs(context.Background(), execer, 10, 20); err != nil {
+		t.Fatalf("DropAdminTrustedByIDs 失败: %v", err)
+	}
+	if len(execer.queries) != 1 || !strings.Contains(execer.queries[0], "DELETE FROM db_sys_trusted") || !strings.Contains(execer.queries[0], "ANY($1)") {
+		t.Fatalf("生成的 SQL 不符合预期: %v", execer.queries)
 	}
 }

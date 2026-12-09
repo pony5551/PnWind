@@ -273,6 +273,11 @@ func (c *SysAdminService) Update(pnctx *pncontext.PnContext, form *models.SysAdm
 		if err = c.dupErr(err); err != nil {
 			return err
 		}
+		if form.Status != 1 {
+			if err := utils.DropAdminTrustedByIDs(ctx, tx, form.Id); err != nil {
+				return err
+			}
+		}
 		if form.Status != 1 || rolesChanged {
 			kicked, err = utils.DropAdminTokensByIDs(ctx, tx, form.Id)
 			return err
@@ -322,6 +327,9 @@ func (c *SysAdminService) Delete(pnctx *pncontext.PnContext, ids []int64) error 
 		); err != nil {
 			return err
 		}
+		if err := utils.DropAdminTrustedByIDs(ctx, tx, ids...); err != nil {
+			return err
+		}
 		kicked, err = utils.DropAdminTokensByIDs(ctx, tx, ids...)
 		return err
 	})
@@ -363,6 +371,9 @@ func (c *SysAdminService) SwitchState(pnctx *pncontext.PnContext, id int64, stat
 			return err
 		}
 		if state != 1 {
+			if err := utils.DropAdminTrustedByIDs(ctx, tx, id); err != nil {
+				return err
+			}
 			kicked, err = utils.DropAdminTokensByIDs(ctx, tx, id)
 			return err
 		}
@@ -426,7 +437,12 @@ func (c *SysAdminService) ResetPwd(pnctx *pncontext.PnContext, id int64, newPwd,
 			password2=COALESCE(NULLIF($2,''),password2) WHERE id=$3`, hashed1, hashed2, id); err != nil {
 			return err
 		}
-		// 改密后立即吊销所有旧令牌与在线 WebSocket 连接
+		// 改密后立即吊销所有旧令牌与在线 WebSocket 连接；重置登录密码时同步清空 30 天免 2FA 受信浏览器
+		if newPwd != "" {
+			if err := utils.DropAdminTrustedByIDs(ctx, tx, id); err != nil {
+				return err
+			}
+		}
 		kicked, err = utils.DropAdminTokensByIDs(ctx, tx, id)
 		return err
 	})

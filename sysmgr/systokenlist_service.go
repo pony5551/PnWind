@@ -1,12 +1,17 @@
 package sysmgr
 
 import (
+	"context"
 	"fmt"
+	"slices"
 
 	"github.com/pony5551/PnWind/core/pageservice"
 	"github.com/pony5551/PnWind/core/pncontext"
 	"github.com/pony5551/PnWind/syscore/utils"
 	"github.com/pony5551/PnWind/sysmgr/models"
+
+	"github.com/jmoiron/sqlx"
+	pg "github.com/lib/pq"
 )
 
 // SysTokenListService Token列表业务服务层
@@ -97,17 +102,102 @@ func (c *SysTokenListService) ReadList(pnctx *pncontext.PnContext, dataRoot *Sys
 	return nil
 }
 
-// Delete 批量强制下线（删除Token记录并立即断开在线 WebSocket 会话），使用 ANY($1) 参数化数组。
+// Delete 批量强制下线：在事务内行锁核验目标会话所属权限边界与部门数据范围后删除令牌记录，并在提交后立即断开在线 WebSocket 会话。
+// 对管理员令牌（user_type=1），禁止非超级管理员强踢 superadmin、权限高于自身范围的管理员或超出自身 DataScope 的管理员。
 func (c *SysTokenListService) Delete(pnctx *pncontext.PnContext, ids []int64) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	ctx, cancel := pnctx.DBContext()
-	defer cancel()
-	kicked, err := utils.DropTokensByTokenRowIDs(ctx, pnctx.DB, ids...)
+	var kicked []string
+	err := pnctx.Tx(func(tx *sqlx.Tx) error {
+		ctx, cancel := pnctx.DBContext()
+		defer cancel()
+
+		if err := validateTokenKickTargets(ctx, tx, pnctx, ids); err != nil {
+			return err
+		}
+		var derr error
+		kicked, derr = utils.DropTokensByTokenRowIDs(ctx, tx, ids...)
+		return derr
+	})
 	if err != nil {
 		return err
 	}
 	utils.NotifyKickUsers(kicked)
+	return nil
+}
+
+// validateTokenKickTargets 在事务内校验待强制下线的令牌行权限边界：
+//   - superadmin 允许强踢任意会话；
+//   - 非 superadmin 遇到 user_type=1（管理员）会话时，禁止强踢 superadmin、受保护高权限管理员（EnsureNotProtectedAdmin），
+//     并须满足目标管理员所属部门在操作者 DataScope 内；普通用户（user_type=2）令牌不受管理员部门树约束。
+func validateTokenKickTargets(ctx context.Context, q utils.RbacQuerier, pnctx *pncontext.PnContext, ids []int64) error {
+	if len(ids) == 0 || utils.IsSuperAdmin(pnctx) {
+		return nil
+	}
+	type tokenTargetRow struct {
+		UserType int16  `db:"user_type"`
+		UserId   string `db:"user_id"`
+	}
+	var targets []tokenTargetRow
+	if err := q.SelectContext(ctx, &targets,
+		"SELECT user_type, user_id FROM db_sys_tokenlist WHERE id = ANY($1) FOR UPDATE",
+		pg.Array(ids)); err != nil {
+		return err
+	}
+
+	var adminUIDs []string
+	for _, row := range targets {
+		if row.UserType != models.UserTypeAdmin {
+			continue
+		}
+		if row.UserId == utils.SuperAdminUserID {
+			return pncontext.NewError(utils.Resp_code_authFail30002, "超级管理员会话受保护，无权强制下线")
+		}
+		if !slices.Contains(adminUIDs, row.UserId) {
+			adminUIDs = append(adminUIDs, row.UserId)
+		}
+	}
+	if len(adminUIDs) == 0 {
+		return nil
+	}
+
+	scope, err := utils.ResolveAdminScope(ctx, q, pnctx)
+	if err != nil {
+		return err
+	}
+
+	type adminTarget struct {
+		Id     int64  `db:"id"`
+		UserId string `db:"user_id"`
+		DeptId int64  `db:"dept_id"`
+	}
+	var admins []adminTarget
+	if err := q.SelectContext(ctx, &admins,
+		"SELECT id, user_id, dept_id FROM db_sys_admin WHERE user_id = ANY($1)",
+		pg.Array(adminUIDs)); err != nil {
+		return err
+	}
+	adminIDs := make([]int64, 0, len(admins))
+	foundUIDs := make(map[string]struct{}, len(admins))
+	for _, a := range admins {
+		adminIDs = append(adminIDs, a.Id)
+		foundUIDs[a.UserId] = struct{}{}
+	}
+	if err := utils.EnsureNotProtectedAdmin(ctx, q, pnctx, adminIDs, true); err != nil {
+		return err
+	}
+	if !scope.Unrestricted {
+		for _, uid := range adminUIDs {
+			if _, ok := foundUIDs[uid]; !ok {
+				return pncontext.NewError(utils.Resp_code_authFail30002, "无权强制下线无法核验部门范围的管理员会话")
+			}
+		}
+		for _, a := range admins {
+			if !utils.CheckDeptInScope(scope, a.DeptId) {
+				return pncontext.NewError(utils.Resp_code_authFail30002, "无权强制下线超出自身部门范围的管理员")
+			}
+		}
+	}
 	return nil
 }

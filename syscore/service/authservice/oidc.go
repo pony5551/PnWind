@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strconv"
@@ -52,6 +53,14 @@ type OidcConfig struct {
 	AdminGroups []string
 	AdminRoles  []string // 管理员第一次登录时给的角色编码
 	UserRoles   []string // 别的人第一次登录时给的角色编码
+
+	// 安全加固可选开关（默认均为 false，走最严安全基线）：
+	//   - AllowInsecureHTTP：默认仅允许 https:// 端点（本机回环 localhost/127.0.0.1/::1 始终允许 http:// 供本地联调），
+	//     内网非回环明文 http 端点须显式开启本项；
+	//   - AllowUnverifiedEmail：默认仅认显式声明 email_verified=true 的邮箱参与 AllowedEmails / AdminUsers 判定，
+	//     未返回 email_verified（nil）的邮箱不予采信（显式 false 无论本项是否开启一律拒绝）。
+	AllowInsecureHTTP    bool
+	AllowUnverifiedEmail bool
 }
 
 const (
@@ -70,14 +79,49 @@ var (
 	oidcStateKey = []byte(RandToken(32))
 )
 
-// check 在启用 OIDC 时校验必填身份提供方参数、三个 http(s) 端点地址及 Scopes 是否包含 openid。
+// isOidcLoopbackHost 判断 URL 主机名是否为本机回环地址（localhost、127.0.0.0/8、::1），用于允许本地联调使用 http://。
+func isOidcLoopbackHost(host string) bool {
+	h := strings.TrimSpace(strings.Trim(host, "[]"))
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(h)
+	return err == nil && addr.Unmap().IsLoopback()
+}
+
+// checkOidcEndpointURL 校验单个 OIDC 端点地址：默认强制 https://，仅本机回环地址或显式开启 AllowInsecureHTTP 时允许 http://，
+// 防止 ClientSecret、授权码及 id_token 在非回环网络上以明文传输。
+func checkOidcEndpointURL(field, raw string, allowInsecureHTTP bool) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("配置文件里 Oidc.%s %q 不是合法地址", field, raw)
+	}
+	switch u.Scheme {
+	case "https":
+		return nil
+	case "http":
+		if allowInsecureHTTP || isOidcLoopbackHost(u.Hostname()) {
+			return nil
+		}
+		return fmt.Errorf("配置文件里 Oidc.%s %q 仅允许 https 地址（非本机回环地址如需明文 http 请显式开启 Oidc.AllowInsecureHTTP）", field, raw)
+	default:
+		return fmt.Errorf("配置文件里 Oidc.%s %q 不是 http(s) 地址", field, raw)
+	}
+}
+
+// check 在启用 OIDC 时校验必填身份提供方参数、全部端点安全协议（默认仅 https，本机回环放行 http）及 Scopes 是否包含 openid。
 func (c *OidcConfig) check() error {
 	if c.Issuer == "" || c.ClientID == "" || c.ClientSecret == "" {
 		return errors.New("配置文件里启用了 Oidc，但 Issuer、ClientID、ClientSecret 没有配全")
 	}
-	for _, kv := range [][2]string{{"AuthURL", c.AuthURL}, {"TokenURL", c.TokenURL}, {"RedirectURL", c.RedirectURL}} {
-		if u, err := url.Parse(kv[1]); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
-			return fmt.Errorf("配置文件里 Oidc.%s %q 不是 http(s) 地址", kv[0], kv[1])
+	for _, kv := range [][2]string{
+		{"Issuer", c.Issuer},
+		{"AuthURL", c.AuthURL},
+		{"TokenURL", c.TokenURL},
+		{"RedirectURL", c.RedirectURL},
+	} {
+		if err := checkOidcEndpointURL(kv[0], kv[1], c.AllowInsecureHTTP); err != nil {
+			return err
 		}
 	}
 	if !slices.Contains(c.Scopes, "openid") {
@@ -97,21 +141,30 @@ func oidcSetup(c OidcConfig) error {
 	return nil
 }
 
-// OidcStart 发起一次 OIDC 登录：生成 state、nonce，返回跳去身份提供方的地址，和签了名的 state（stateCookie）：
+// pkceS256Challenge 计算 RFC 7636 PKCE S256 质询值：BASE64URL-NOPAD(SHA256(code_verifier))。
+func pkceS256Challenge(verifier string) string {
+	sum := sha256.Sum256([]byte(verifier))
+	return base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
+// OidcStart 发起一次 OIDC 登录：生成 state、nonce 与 PKCE code_verifier（RFC 7636 S256），返回跳去身份提供方的地址，
+// 和签了名的无状态 stateCookie（内含 state、nonce、code_verifier 与过期时刻，零服务端状态开销）：
 // 登录页把它种在浏览器的 cookie 里（OidcStateLife 之后过期），回调时原样交给 OidcFinish。
 // 服务端不存 state：这一步不用登录，存的话一个人不停地刷就能把表占满、让所有人都走不了 OIDC 登录。
 // state 放在 cookie 里也就绑在了发起登录的浏览器上：别人把他自己那次登录回来的地址发给你，你的浏览器里没有对得上的 cookie
 func OidcStart() (authURL, stateCookie string) {
 	c := &OidcConf
-	state, nonce := RandToken(32), RandToken(32)
-	stateCookie = oidcStateSeal(state, nonce, time.Now().Add(OidcStateLife))
+	state, nonce, verifier := RandToken(32), RandToken(32), RandToken(32)
+	stateCookie = oidcStateSeal(state, nonce, verifier, time.Now().Add(OidcStateLife))
 	q := url.Values{
-		"client_id":     {c.ClientID},
-		"redirect_uri":  {c.RedirectURL},
-		"response_type": {"code"},
-		"scope":         {strings.Join(c.Scopes, " ")},
-		"state":         {state},
-		"nonce":         {nonce},
+		"client_id":             {c.ClientID},
+		"redirect_uri":          {c.RedirectURL},
+		"response_type":         {"code"},
+		"scope":                 {strings.Join(c.Scopes, " ")},
+		"state":                 {state},
+		"nonce":                 {nonce},
+		"code_challenge":        {pkceS256Challenge(verifier)},
+		"code_challenge_method": {"S256"},
 	}
 	sep := "?"
 	if strings.Contains(c.AuthURL, "?") {
@@ -120,14 +173,14 @@ func OidcStart() (authURL, stateCookie string) {
 	return c.AuthURL + sep + q.Encode(), stateCookie
 }
 
-// OidcFinish 身份提供方带着 code 回来之后：校验 state，换令牌，校验 id_token 和 nonce，看白名单，算出这个人。
+// OidcFinish 身份提供方带着 code 回来之后：校验 state，携带 PKCE code_verifier 换令牌，校验 id_token 和 nonce，看白名单，算出这个人。
 // stateCookie 是浏览器带回来的 OidcStart 种下的那个值（登录页读完就删：不管后面成不成，这个 state 都作废），
 // state、code、idpError、idpErrorDesc 是回调地址上的 state、code、error、error_description。
 // 失败时第二个返回值是回给登录页的简短原因（只含小写字母和下划线），具体的原因记日志（不记令牌的内容）
 func OidcFinish(stateCookie, state, code, idpError, idpErrorDesc string) (ExtUser, string) {
 	c := &OidcConf
-	cookieState, nonce, ok := oidcStateOpen(stateCookie, time.Now())
-	if !ok || subtle.ConstantTimeCompare([]byte(state), []byte(cookieState)) != 1 {
+	cookieState, nonce, verifier, ok := oidcStateOpen(stateCookie, time.Now())
+	if !ok || verifier == "" || subtle.ConstantTimeCompare([]byte(state), []byte(cookieState)) != 1 {
 		return ExtUser{}, "invalid_state"
 	}
 	if idpError != "" {
@@ -137,7 +190,7 @@ func OidcFinish(stateCookie, state, code, idpError, idpErrorDesc string) (ExtUse
 	if code == "" {
 		return ExtUser{}, "no_code"
 	}
-	rawIDToken, err := oidcExchange(c, code)
+	rawIDToken, err := oidcExchange(c, code, verifier)
 	if err != nil {
 		log.Println("OIDC 换令牌失败:", err)
 		return ExtUser{}, "token_exchange_failed"
@@ -162,20 +215,36 @@ func OidcFinish(stateCookie, state, code, idpError, idpErrorDesc string) (ExtUse
 		log.Println("OIDC id_token 的内容解析不了:", err)
 		return ExtUser{}, "invalid_token"
 	}
-	sub := idToken.Subject
+	u, fail := c.resolveExtUser(idToken.Subject, claims.Email, claims.EmailVerified, claims.Name, claims.PreferredUsername, claimStrings(claims.Groups))
+	if fail == "not_allowed" {
+		log.Println("OIDC 登录不在白名单里:", idToken.Subject)
+	}
+	return u, fail
+}
+
+// resolveExtUser 依据 id_token 声明、email_verified 边界与白名单/管理员配置映射 ExtUser：
+//   - email_verified 显式为 false 时一律丢弃邮箱；
+//   - email_verified 未返回（nil）时默认不信任邮箱（不用于 AllowedEmails / AdminUsers 提权判定），除非显式开启 AllowUnverifiedEmail。
+func (c *OidcConfig) resolveExtUser(sub, rawEmail string, emailVerified *claimBool, name, preferredUsername string, groups []string) (ExtUser, string) {
 	if sub == "" {
 		return ExtUser{}, "no_sub"
 	}
-	email := claims.Email
-	if claims.EmailVerified != nil && !*claims.EmailVerified {
-		email = "" // 身份提供方明说没验证过的邮箱，不拿它比白名单、定管理员，也不记
+	email := ""
+	if rawEmail != "" {
+		switch {
+		case emailVerified != nil && bool(*emailVerified):
+			email = rawEmail
+		case emailVerified == nil && c.AllowUnverifiedEmail:
+			email = rawEmail
+		default:
+			// 显式 false 或未声明验证状态（且未开启 AllowUnverifiedEmail）的邮箱不拿来比白名单、定管理员，也不落库
+			email = ""
+		}
 	}
-	groups := claimStrings(claims.Groups)
-	if !c.allowed(email, sub, claims.PreferredUsername, groups) {
-		log.Println("OIDC 登录不在白名单里:", sub)
+	if !c.allowed(email, sub, preferredUsername, groups) {
 		return ExtUser{}, "not_allowed"
 	}
-	username := claims.PreferredUsername
+	username := preferredUsername
 	if username == "" {
 		username = email
 	}
@@ -186,21 +255,22 @@ func OidcFinish(stateCookie, state, code, idpError, idpErrorDesc string) (ExtUse
 		Src:      "oidc",
 		ExtId:    sub,
 		Username: username,
-		RealName: claims.Name,
+		RealName: name,
 		Email:    email,
-		Admin: (claims.PreferredUsername != "" && slices.Contains(c.AdminUsers, claims.PreferredUsername)) ||
+		Admin: (preferredUsername != "" && slices.Contains(c.AdminUsers, preferredUsername)) ||
 			containsFold(c.AdminUsers, email) || intersects(c.AdminGroups, groups),
 	}, ""
 }
 
-// oidcExchange 用 code 换令牌（client_secret_post：client_id、client_secret 放在表单里），只要其中的 id_token
-func oidcExchange(c *OidcConfig, code string) (string, error) {
+// oidcExchange 用 code 与 PKCE code_verifier 换令牌（client_secret_post：client_id、client_secret 放在表单里），只要其中的 id_token
+func oidcExchange(c *OidcConfig, code, verifier string) (string, error) {
 	form := url.Values{
 		"grant_type":    {"authorization_code"},
 		"code":          {code},
 		"redirect_uri":  {c.RedirectURL},
 		"client_id":     {c.ClientID},
 		"client_secret": {c.ClientSecret},
+		"code_verifier": {verifier},
 	}
 	req, err := http.NewRequest(http.MethodPost, c.TokenURL, strings.NewReader(form.Encode()))
 	if err != nil {
@@ -307,36 +377,36 @@ func (b *claimBool) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// oidcStateSeal oidc_state cookie 的值：base64url(state + "." + nonce + "." + 过期时刻的 Unix 秒) + "." + base64url(签名)，
-// 签名是 oidcStateKey 对前一段（编码之后的那个串）算的 HMAC-SHA256。state、nonce 是 randToken 的输出，不含 "."
-func oidcStateSeal(state, nonce string, expires time.Time) string {
-	payload := base64.RawURLEncoding.EncodeToString([]byte(state + "." + nonce + "." + strconv.FormatInt(expires.Unix(), 10)))
+// oidcStateSeal oidc_state cookie 的值：base64url(state + "." + nonce + "." + verifier + "." + 过期时刻的 Unix 秒) + "." + base64url(签名)，
+// 签名是 oidcStateKey 对前一段（编码之后的那个串）算的 HMAC-SHA256。state、nonce、verifier 均为 RandToken 输出，不含 "."。
+func oidcStateSeal(state, nonce, verifier string, expires time.Time) string {
+	payload := base64.RawURLEncoding.EncodeToString([]byte(state + "." + nonce + "." + verifier + "." + strconv.FormatInt(expires.Unix(), 10)))
 	return payload + "." + base64.RawURLEncoding.EncodeToString(oidcStateMAC(payload))
 }
 
-// oidcStateOpen 验 oidc_state cookie：签名对、没过期，才返回里面的 state、nonce
-func oidcStateOpen(v string, now time.Time) (state, nonce string, ok bool) {
+// oidcStateOpen 验 oidc_state cookie：签名对、格式完整、没过期，才返回里面的 state、nonce 与 PKCE code_verifier。
+func oidcStateOpen(v string, now time.Time) (state, nonce, verifier string, ok bool) {
 	payload, sig64, found := strings.Cut(v, ".")
 	if !found {
-		return "", "", false
+		return "", "", "", false
 	}
 	sig, err := base64.RawURLEncoding.DecodeString(sig64)
 	if err != nil || !hmac.Equal(sig, oidcStateMAC(payload)) { // hmac.Equal 是常量时间比较
-		return "", "", false
+		return "", "", "", false
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(payload)
 	if err != nil {
-		return "", "", false
+		return "", "", "", false
 	}
 	parts := strings.Split(string(raw), ".")
-	if len(parts) != 3 {
-		return "", "", false
+	if len(parts) != 4 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
+		return "", "", "", false
 	}
-	expires, err := strconv.ParseInt(parts[2], 10, 64)
+	expires, err := strconv.ParseInt(parts[3], 10, 64)
 	if err != nil || now.Unix() >= expires {
-		return "", "", false
+		return "", "", "", false
 	}
-	return parts[0], parts[1], true
+	return parts[0], parts[1], parts[2], true
 }
 
 // oidcStateMAC 用进程内随机密钥 oidcStateKey 计算编码后载荷的 HMAC-SHA256 摘要。
