@@ -37,6 +37,7 @@ func NewSysConfig() *SysConfig {
 		Conf:           nil,
 		DeviceId:       0,
 		ServerAddr:     ":3000",
+		ServerVersion:  "1.0.0",
 		SysApiEnabled:  true,
 		OpenDataDelete: false,
 		Debug:          false,

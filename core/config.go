@@ -34,6 +34,7 @@ type SysConfig struct {
 	Conf             *viper.Viper
 	DeviceId         int64 // 节点号（0 到 1023）：Boot 第 1 步按它创建雪花 ID 生成器
 	ServerAddr       string
+	ServerVersion    string
 	ProxyProtocol    bool     // PROXY 协议：服务前面有负载均衡时，用它取得真实的客户端地址,开启后只采用来自 ProxyTrusted 这些网段的 PROXY 头，其他来源的一律忽略，防止伪造来源地址。
 	ProxyTrusted     []string // 可信代理的 IP 或网段（例如 10.0.0.0/8）：只采用它们发来的 PROXY 协议头
 	TrustProxyHeader string   // 可选的 L7 HTTP 反向代理真实 IP 头（如 X-Forwarded-For、X-Real-IP）；开启时必须同时配置合法的 TrustedProxies，且不可与 ProxyProtocol 同时开启
