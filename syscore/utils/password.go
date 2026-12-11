@@ -14,8 +14,6 @@ import (
 const (
 	// bcryptCost 口令慢哈希工作因子（12 在常规 CPU 上耗时约 100~200ms，有效减缓在线与离线爆破）。
 	bcryptCost = 12
-	// defaultSeedAdminHash 对应 0002_seed_data.sql 默认超管初始密码的前端三重 MD5 值，仅用于启动弱口令告警检测。
-	defaultSeedAdminHash = "105dad91250a07b716d6a714a3e676b8"
 )
 
 var (
@@ -76,12 +74,6 @@ func VerifyPassword(stored, submitted string) (ok bool, needUpgrade bool) {
 		return true, true
 	}
 	return false, false
-}
-
-// IsDefaultSeedPassword 检测管理员摘要是否仍对应 0002_seed_data.sql 初始默认密码，用于启动安全告警。
-func IsDefaultSeedPassword(stored string) bool {
-	ok, _ := VerifyPassword(stored, defaultSeedAdminHash)
-	return ok
 }
 
 // RandomPassword 使用密码学安全随机源 crypto/rand 生成高熵随机口令（避开易混淆字符 0/O/1/l/I）。

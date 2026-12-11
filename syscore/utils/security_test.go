@@ -10,8 +10,6 @@ import (
 
 	"github.com/pony5551/PnWind/core/pncontext"
 	"github.com/pony5551/PnWind/sysmgr/models"
-
-	"golang.org/x/crypto/bcrypt"
 )
 
 // TestQuoteIdentAndUpsertSQL 验证 SQL 标识符白名单校验与 BuildUpsertSQL 防注入能力。
@@ -122,22 +120,7 @@ func TestPasswordBcryptAndLegacyUpgrade(t *testing.T) {
 		t.Fatal("不匹配的 MD5 口令不应通过")
 	}
 
-	// 3. 初始默认口令识别（兼容存量 MD5 与新 bcrypt 种子）
-	if !IsDefaultSeedPassword(defaultSeedAdminHash) {
-		t.Fatal("应识别存量默认种子 MD5")
-	}
-	seedBcrypt, err := bcrypt.GenerateFromPassword([]byte(defaultSeedAdminHash), bcrypt.MinCost)
-	if err != nil {
-		t.Fatalf("生成测试 bcrypt 失败: %v", err)
-	}
-	if !IsDefaultSeedPassword(string(seedBcrypt)) {
-		t.Fatal("应识别 bcrypt 封装后的初始默认口令")
-	}
-	if IsDefaultSeedPassword(hash) {
-		t.Fatal("自定义口令不应被误判为默认种子口令")
-	}
-
-	// 4. 随机口令长度与非空性
+	// 3. 随机口令长度与非空性
 	rnd, err := RandomPassword(16)
 	if err != nil || len(rnd) != 16 {
 		t.Fatalf("RandomPassword(16) 失败: len=%d err=%v", len(rnd), err)

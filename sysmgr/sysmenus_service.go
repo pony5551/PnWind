@@ -19,8 +19,35 @@ import (
 	pg "github.com/lib/pq"
 )
 
+const superAdminDefaultPwdNotice = "安全警告：超级管理员仍在使用初始默认密码，请尽快修改密码！"
+
 type SysMenusService struct {
 	pageservice.PageService
+}
+
+// SuperAdminSecurityNotice 检测超级管理员是否仍须修改初始默认密码（db_sys_admin.must_change_pwd）。
+// 仅在调用方已确认当前登录主体为管理员通道的 superadmin 后调用；
+// 除 sql.ErrNoRows 外的数据库异常仅记告警日志并返回空串，确保主菜单接口永不因安全提示查询而失败。
+func (c *SysMenusService) SuperAdminSecurityNotice(pnctx *pncontext.PnContext) string {
+	if pnctx == nil || pnctx.DB == nil {
+		return ""
+	}
+	ctx, cancel := pnctx.DBContext()
+	defer cancel()
+	var mustChangePwd bool
+	err := pnctx.DB.GetContext(ctx, &mustChangePwd,
+		"SELECT must_change_pwd FROM db_sys_admin WHERE user_id=$1 AND deleted_at IS NULL LIMIT 1",
+		utils.SuperAdminUserID)
+	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			log.Warnln("查询超级管理员初始密码安全状态失败:", err)
+		}
+		return ""
+	}
+	if mustChangePwd {
+		return superAdminDefaultPwdNotice
+	}
+	return ""
 }
 
 type SysMenusListRoot struct {

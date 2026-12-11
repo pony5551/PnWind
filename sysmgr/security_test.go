@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/pony5551/PnWind/core/pncontext"
 	"github.com/pony5551/PnWind/core/validation"
@@ -338,10 +339,16 @@ func TestDeptUpdateScopeGuard(t *testing.T) {
 // ---- 轻量内存 SQL 驱动，用于无外部库时端到端验证事务内 db_sys_trusted 清理与防孤儿部门删除 ----
 
 type recSQLState struct {
-	mu          sync.Mutex
-	execQueries []string
-	hasChildren bool
-	hasAdmins   bool
+	mu                  sync.Mutex
+	execQueries         []string
+	execArgs            [][]driver.NamedValue
+	hasChildren         bool
+	hasAdmins           bool
+	adminNoticeQueries  int
+	adminNoticeArgs     [][]driver.NamedValue
+	mustChangePwd       bool
+	mustChangePwdNoRows bool
+	mustChangePwdErr    error
 }
 
 type recSQLDriver struct {
@@ -359,20 +366,64 @@ func (c *recSQLConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, erro
 	return &recSQLTx{}, nil
 }
 
-func (c *recSQLConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+func (c *recSQLConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	c.state.mu.Lock()
 	c.state.execQueries = append(c.state.execQueries, query)
+	c.state.execArgs = append(c.state.execArgs, append([]driver.NamedValue(nil), args...))
 	c.state.mu.Unlock()
 	return driver.RowsAffected(1), nil
 }
 
-func (c *recSQLConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+func (c *recSQLConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	c.state.mu.Lock()
 	hasChildren := c.state.hasChildren
 	hasAdmins := c.state.hasAdmins
 	c.state.mu.Unlock()
 
 	switch {
+	case strings.Contains(query, "SELECT must_change_pwd FROM db_sys_admin"):
+		c.state.mu.Lock()
+		c.state.adminNoticeQueries++
+		c.state.adminNoticeArgs = append(c.state.adminNoticeArgs, append([]driver.NamedValue(nil), args...))
+		qErr := c.state.mustChangePwdErr
+		noRows := c.state.mustChangePwdNoRows
+		val := c.state.mustChangePwd
+		c.state.mu.Unlock()
+		if qErr != nil {
+			return nil, qErr
+		}
+		if noRows {
+			return &recSQLRows{cols: []string{"must_change_pwd"}}, nil
+		}
+		return &recSQLRows{cols: []string{"must_change_pwd"}, data: [][]driver.Value{{val}}}, nil
+	case strings.Contains(query, "from db_sys_menus"):
+		var menuClass int64 = -1
+		if len(args) > 0 {
+			if v, ok := args[0].Value.(int64); ok {
+				menuClass = v
+			}
+		}
+		now := time.Now()
+		cols := []string{
+			"id", "menu_class", "menu_type", "parent_id", "title", "name", "path", "component",
+			"rank", "redirect", "icon", "extra_icon", "enter_transition", "leave_transition",
+			"active_path", "auths", "frame_src", "frame_loading", "keep_alive", "hidden_tag",
+			"fixed_tag", "show_link", "show_parent", "loged", "created_at", "updated_at",
+		}
+		var rows [][]driver.Value
+		if menuClass < 0 || menuClass == int64(models.MenuClassAdmin) {
+			rows = append(rows, []driver.Value{
+				int64(19), int64(models.MenuClassAdmin), int64(0), int64(0), "管理员管理", "m_sysadmin", "/sysmgr/sysset/sysadmin/index", "",
+				int64(2), "", "ri:admin-line", "", "", "", "", []byte(`""`), "", true, true, false, false, true, false, false, now, now,
+			})
+		}
+		if menuClass < 0 || menuClass == int64(models.MenuClassUser) {
+			rows = append(rows, []driver.Value{
+				int64(330), int64(models.MenuClassUser), int64(0), int64(0), "个人中心", "m_myprofile", "/sysuser/myprofile/index", "",
+				int64(100), "", "ri:user-settings-line", "", "", "", "", []byte(`""`), "", true, true, false, false, true, false, false, now, now,
+			})
+		}
+		return &recSQLRows{cols: cols, data: rows}, nil
 	case strings.Contains(query, "SELECT user_id, roles FROM db_sys_admin"):
 		return &recSQLRows{cols: []string{"user_id", "roles"}, data: [][]driver.Value{{"u_target", "{r_Op}"}}}, nil
 	case strings.Contains(query, "DELETE FROM db_sys_tokenlist"):
@@ -422,8 +473,14 @@ func openRecSQLDB(t *testing.T) (*sqlx.DB, *recSQLState) {
 	})
 	recDriverState.mu.Lock()
 	recDriverState.execQueries = nil
+	recDriverState.execArgs = nil
 	recDriverState.hasChildren = false
 	recDriverState.hasAdmins = false
+	recDriverState.adminNoticeQueries = 0
+	recDriverState.adminNoticeArgs = nil
+	recDriverState.mustChangePwd = false
+	recDriverState.mustChangePwdNoRows = false
+	recDriverState.mustChangePwdErr = nil
 	recDriverState.mu.Unlock()
 
 	rawDB, err := sql.Open("pnwind_rec_sql_test", "")
@@ -527,5 +584,78 @@ func TestSysDeptDeleteBlocksOrphans(t *testing.T) {
 	}
 	if len(st.execQueries) == 0 || !strings.Contains(st.execQueries[len(st.execQueries)-1], "DELETE FROM db_sys_dept") {
 		t.Fatalf("未执行 DELETE FROM db_sys_dept: %v", st.execQueries)
+	}
+}
+
+// TestSysAdminResetPwdMustChangePwd 验证 ResetPwd 对 must_change_pwd 的条件清理语义：
+//   - 仅修改二次密码（newPwd 为空、newPwd2 非空）时，参数 $1 传空串，SQL CASE 分支保留原 must_change_pwd 且不删受信浏览器；
+//   - 修改登录密码（newPwd 非空）时，参数 $1 传 bcrypt 摘要，SQL CASE 分支将 must_change_pwd 置为 false 并清理受信浏览器。
+func TestSysAdminResetPwdMustChangePwd(t *testing.T) {
+	db, st := openRecSQLDB(t)
+	superCtx := &pncontext.PnContext{
+		DB: db,
+		TokenList: &models.SysTokenList{
+			UserType: models.UserTypeAdmin,
+			UserId:   utils.SuperAdminUserID,
+			Roles:    pg.StringArray{utils.SuperAdminRoleCode},
+		},
+	}
+	svc := &SysAdminService{}
+
+	findAdminUpdate := func() (string, []driver.NamedValue) {
+		for i, q := range st.execQueries {
+			if strings.Contains(q, "UPDATE db_sys_admin") {
+				return q, st.execArgs[i]
+			}
+		}
+		t.Fatalf("未捕获到 UPDATE db_sys_admin 语句，已执行 SQL=%v", st.execQueries)
+		return "", nil
+	}
+
+	// 1. 仅修改二次密码：不得清除 must_change_pwd，也不清理 db_sys_trusted
+	if err := svc.ResetPwd(superCtx, 1, "", "secondary-pwd-32chars-xxxxxxxxxx"); err != nil {
+		t.Fatalf("仅改二次密码失败: %v", err)
+	}
+	q1, args1 := findAdminUpdate()
+	if !strings.Contains(q1, "must_change_pwd = CASE WHEN $1 <> '' THEN false ELSE must_change_pwd END") {
+		t.Fatalf("UPDATE db_sys_admin 缺少 must_change_pwd 条件清理子句: %s", q1)
+	}
+	if len(args1) != 3 {
+		t.Fatalf("期望 3 个绑定参数，实际 %d", len(args1))
+	}
+	if s1, ok := args1[0].Value.(string); !ok || s1 != "" {
+		t.Fatalf("仅改二次密码时 $1 应为空串以保留 must_change_pwd，实际 %#v", args1[0].Value)
+	}
+	if s2, ok := args1[1].Value.(string); !ok || !utils.IsBcryptHash(s2) {
+		t.Fatalf("仅改二次密码时 $2 应为 bcrypt 摘要，实际 %#v", args1[1].Value)
+	}
+	if idArg, ok := args1[2].Value.(int64); !ok || idArg != 1 {
+		t.Fatalf("目标 id 参数异常: %#v", args1[2].Value)
+	}
+	if hasTrustedDelete(st.execQueries) {
+		t.Fatalf("仅改二次密码不应误删 db_sys_trusted")
+	}
+
+	// 2. 修改登录密码：$1 为非空 bcrypt 摘要（触发 CASE 将 must_change_pwd 置为 false），并同步清理受信浏览器
+	st.execQueries = nil
+	st.execArgs = nil
+	if err := svc.ResetPwd(superCtx, 1, "new-login-pwd-32chars-xxxxxxxxxx", ""); err != nil {
+		t.Fatalf("修改登录密码失败: %v", err)
+	}
+	q2, args2 := findAdminUpdate()
+	if !strings.Contains(q2, "must_change_pwd = CASE WHEN $1 <> '' THEN false ELSE must_change_pwd END") {
+		t.Fatalf("UPDATE db_sys_admin 缺少 must_change_pwd 条件清理子句: %s", q2)
+	}
+	if len(args2) != 3 {
+		t.Fatalf("期望 3 个绑定参数，实际 %d", len(args2))
+	}
+	if s1, ok := args2[0].Value.(string); !ok || !utils.IsBcryptHash(s1) {
+		t.Fatalf("修改登录密码时 $1 应为非空 bcrypt 摘要以清零 must_change_pwd，实际 %#v", args2[0].Value)
+	}
+	if s2, ok := args2[1].Value.(string); !ok || s2 != "" {
+		t.Fatalf("未改二次密码时 $2 应为空串，实际 %#v", args2[1].Value)
+	}
+	if !hasTrustedDelete(st.execQueries) {
+		t.Fatalf("修改登录密码后应在同一事务内清理 db_sys_trusted")
 	}
 }

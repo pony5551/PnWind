@@ -47,7 +47,9 @@ func listClass(pnctx *pncontext.PnContext) (int16, error) {
 }
 
 // 获取主体菜单（用于前端路由渲染，含 meta 结构）：只给登录的人自己那个菜单分组里（管理员是管理菜单，用户是用户菜单）、
-// 这个账号有权限的菜单和按钮，见 menuAllow
+// 这个账号有权限的菜单和按钮，见 menuAllow。
+// 仅当登录主体满足 token.IsSuperAdmin()（管理员通道且 user_id=superadmin）时，检查 must_change_pwd 并经 message 返回安全提示，
+// 普通管理员与普通用户通道一律不查库且恒返回空串。
 func (c *SysMenusCont) Page_getmainmenu(pnctx *pncontext.PnContext) error {
 	token, _ := pnctx.TokenList.(*models.SysTokenList) // 取主菜单要登录，登录校验放进来的就是它
 	if token == nil {
@@ -63,7 +65,11 @@ func (c *SysMenusCont) Page_getmainmenu(pnctx *pncontext.PnContext) error {
 	}
 	menuRoot := &SysMenusListRoot{Data: []SysMenusListItem{}}
 	c.SVC.ReadLevelMenuMemForMain(pnctx, menusData, menuRoot, parentId, menuclass, menutag, true, 0, menuAllow(pnctx))
-	return pnctx.RespOK(menuRoot.Data, "")
+	notice := ""
+	if token.IsSuperAdmin() {
+		notice = c.SVC.SuperAdminSecurityNotice(pnctx)
+	}
+	return pnctx.RespOK(menuRoot.Data, notice)
 }
 
 // menuAllow 主菜单按它过滤：这个账号的权限键（登录时由这个账号的各个角色的权限合起来，记在令牌表里）。

@@ -2,13 +2,22 @@ package sysmgr
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/pony5551/PnWind/core/pncontext"
+	log "github.com/pony5551/PnWind/core/pnlogrus"
 	"github.com/pony5551/PnWind/syscore/utils"
 	"github.com/pony5551/PnWind/sysmgr/models"
+
+	"github.com/gofiber/fiber/v3"
+	"github.com/jmoiron/sqlx"
 )
 
 // TestReadLevelMenuMemCycleAndDepthSafety 验证构造自环、二元环与超深树（20 层）数据时，
@@ -157,4 +166,165 @@ func TestMenuClassRolesAndAllow(t *testing.T) {
 	if gotUser == nil || !gotUser["m_myprofile"] || gotUser["m_sysdept"] {
 		t.Fatalf("普通用户通道即使 user_id=superadmin 也必须按 UserMenuSet 过滤，实际 %v", gotUser)
 	}
+}
+
+// TestPageGetMainMenuSuperAdminSecurityNotice 端到端验证 getmainmenu 接口的超管初始默认密码安全提示契约：
+//   - 管理员 superadmin 且 must_change_pwd=true  → code=0、正常菜单 data、非空告警 message；
+//   - 管理员 superadmin 且 must_change_pwd=false → code=0、正常菜单 data、message==""；
+//   - 管理员 superadmin 且查库无行（ErrNoRows）  → code=0、正常菜单 data、message==""；
+//   - 管理员 superadmin 且查库异常               → 记告警日志，不阻断菜单返回，message==""；
+//   - 普通管理员（非 superadmin）                → 不查 db_sys_admin，message==""；
+//   - 普通用户通道（UserTypeUser，即使同名 superadmin）→ 不查 db_sys_admin，message==""。
+func TestPageGetMainMenuSuperAdminSecurityNotice(t *testing.T) {
+	type mainMenuResp struct {
+		Code    int              `json:"code"`
+		Message string           `json:"message"`
+		Data    []map[string]any `json:"data"`
+	}
+
+	call := func(t *testing.T, db *sqlx.DB, token *models.SysTokenList) mainMenuResp {
+		t.Helper()
+		cont := &SysMenusCont{}
+		app := fiber.New()
+		app.Get("/getmainmenu", func(ctx fiber.Ctx) error {
+			pnctx := &pncontext.PnContext{
+				Ctx:       ctx,
+				DB:        db,
+				TokenList: token,
+			}
+			return cont.Page_getmainmenu(pnctx)
+		})
+		req, err := http.NewRequest(http.MethodGet, "/getmainmenu", nil)
+		if err != nil {
+			t.Fatalf("构造请求失败: %v", err)
+		}
+		resp, err := app.Test(req)
+		if err != nil {
+			t.Fatalf("执行 getmainmenu 失败: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("期望 HTTP 200，实际 %d", resp.StatusCode)
+		}
+		var out mainMenuResp
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatalf("解析响应失败: %v", err)
+		}
+		return out
+	}
+
+	t.Run("superadmin_must_change_pwd_true", func(t *testing.T) {
+		db, st := openRecSQLDB(t)
+		st.mustChangePwd = true
+		tok := &models.SysTokenList{UserType: models.UserTypeAdmin, UserId: utils.SuperAdminUserID}
+		got := call(t, db, tok)
+		if got.Code != 0 {
+			t.Fatalf("期望 code=0，实际 %d", got.Code)
+		}
+		if len(got.Data) != 1 || got.Data[0]["name"] != "m_sysadmin" {
+			t.Fatalf("期望返回管理菜单 m_sysadmin，实际 %+v", got.Data)
+		}
+		if got.Message != superAdminDefaultPwdNotice {
+			t.Fatalf("期望安全警告 %q，实际 %q", superAdminDefaultPwdNotice, got.Message)
+		}
+		if st.adminNoticeQueries != 1 || len(st.adminNoticeArgs) != 1 || len(st.adminNoticeArgs[0]) != 1 || st.adminNoticeArgs[0][0].Value != utils.SuperAdminUserID {
+			t.Fatalf("期望精确查询 1 次 superadmin 状态，实际 count=%d args=%+v", st.adminNoticeQueries, st.adminNoticeArgs)
+		}
+	})
+
+	t.Run("superadmin_must_change_pwd_false", func(t *testing.T) {
+		db, st := openRecSQLDB(t)
+		st.mustChangePwd = false
+		tok := &models.SysTokenList{UserType: models.UserTypeAdmin, UserId: utils.SuperAdminUserID}
+		got := call(t, db, tok)
+		if got.Code != 0 || len(got.Data) != 1 || got.Message != "" {
+			t.Fatalf("已改密超管应返回正常菜单且 message 为空，实际 %+v", got)
+		}
+		if st.adminNoticeQueries != 1 {
+			t.Fatalf("期望查询 1 次，实际 %d", st.adminNoticeQueries)
+		}
+	})
+
+	t.Run("superadmin_no_rows", func(t *testing.T) {
+		db, st := openRecSQLDB(t)
+		st.mustChangePwdNoRows = true
+		tok := &models.SysTokenList{UserType: models.UserTypeAdmin, UserId: utils.SuperAdminUserID}
+		got := call(t, db, tok)
+		if got.Code != 0 || len(got.Data) != 1 || got.Message != "" {
+			t.Fatalf("无匹配超管行时应忽略 ErrNoRows 返回空 message，实际 %+v", got)
+		}
+		if st.adminNoticeQueries != 1 {
+			t.Fatalf("期望查询 1 次，实际 %d", st.adminNoticeQueries)
+		}
+	})
+
+	t.Run("normal_admin_skips_db_query", func(t *testing.T) {
+		db, st := openRecSQLDB(t)
+		st.mustChangePwd = true
+		tok := &models.SysTokenList{
+			UserType:    models.UserTypeAdmin,
+			UserId:      "u_normal_admin",
+			UserMenuSet: []string{"m_sysadmin"},
+		}
+		got := call(t, db, tok)
+		if got.Code != 0 || len(got.Data) != 1 || got.Message != "" {
+			t.Fatalf("普通管理员应返回自身菜单且 message 恒为空，实际 %+v", got)
+		}
+		if st.adminNoticeQueries != 0 {
+			t.Fatalf("普通管理员不应查询 db_sys_admin，实际查询 %d 次", st.adminNoticeQueries)
+		}
+	})
+
+	t.Run("normal_user_named_superadmin_skips_db_query", func(t *testing.T) {
+		db, st := openRecSQLDB(t)
+		st.mustChangePwd = true
+		tok := &models.SysTokenList{
+			UserType:    models.UserTypeUser,
+			UserId:      utils.SuperAdminUserID,
+			UserMenuSet: []string{"m_myprofile"},
+		}
+		got := call(t, db, tok)
+		if got.Code != 0 || len(got.Data) != 1 || got.Data[0]["name"] != "m_myprofile" || got.Message != "" {
+			t.Fatalf("普通用户通道即使同名 superadmin 应仅返用户菜单且 message 恒为空，实际 %+v", got)
+		}
+		if st.adminNoticeQueries != 0 {
+			t.Fatalf("普通用户通道不应查询 db_sys_admin，实际查询 %d 次", st.adminNoticeQueries)
+		}
+	})
+
+	t.Run("db_error_logs_warning_without_blocking_menu", func(t *testing.T) {
+		db, st := openRecSQLDB(t)
+		st.mustChangePwdErr = errors.New("simulated db error")
+
+		logDir := t.TempDir()
+		if err := log.SetDir(logDir); err != nil {
+			t.Fatalf("设置临时日志目录失败: %v", err)
+		}
+		log.InitZapLog(false)
+		t.Cleanup(func() { _ = log.Close() })
+
+		tok := &models.SysTokenList{UserType: models.UserTypeAdmin, UserId: utils.SuperAdminUserID}
+		got := call(t, db, tok)
+		if got.Code != 0 || len(got.Data) != 1 || got.Message != "" {
+			t.Fatalf("查库异常不得阻断菜单返回且 message 应为空，实际 %+v", got)
+		}
+		if st.adminNoticeQueries != 1 {
+			t.Fatalf("期望尝试查询 1 次，实际 %d", st.adminNoticeQueries)
+		}
+
+		// 关闭文件句柄后检查临时目录内确实写入了 WARN 日志
+		_ = log.Close()
+		matches, err := filepath.Glob(filepath.Join(logDir, "*", "*-mylog.log"))
+		if err != nil || len(matches) == 0 {
+			t.Fatalf("未找到写入的日志文件: matches=%v err=%v", matches, err)
+		}
+		raw, err := os.ReadFile(matches[0])
+		if err != nil {
+			t.Fatalf("读取日志文件失败: %v", err)
+		}
+		content := string(raw)
+		if !strings.Contains(content, `"level":"WARN"`) || !strings.Contains(content, "simulated db error") {
+			t.Fatalf("查库异常应记录 WARN 级别日志，实际日志内容: %s", content)
+		}
+	})
 }

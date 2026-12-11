@@ -6,8 +6,13 @@ import {
   createWebHashHistory
 } from "vue-router";
 import { router } from "./index";
-import { isProxy, toRaw } from "vue";
+import { h, isProxy, toRaw } from "vue";
 import { useTimeoutFn } from "@vueuse/core";
+import {
+  ElButton,
+  ElNotification,
+  type NotificationHandle
+} from "element-plus";
 import {
   isString,
   cloneDeep,
@@ -198,10 +203,77 @@ function handleAsyncRoutes(routeList) {
   addPathMatch();
 }
 
+// 管理员管理页路由路径（用于在默认密码等安全告警中提供一键跳转修改密码入口）
+const SYS_ADMIN_ROUTE_PATH = "/sysmgr/sysset/sysadmin/index";
+
+// 当前展示的主菜单安全告警通知句柄（单实例管理，避免路由重初始化时叠加多条常驻通知）
+let mainMenuNoticeHandle: NotificationHandle | null = null;
+
+/** 关闭由 getmainmenu 触发的常驻安全告警通知（退出登录、鉴权失败或新响应无告警时调用） */
+function closeMainMenuNotice() {
+  if (mainMenuNoticeHandle) {
+    const handle = mainMenuNoticeHandle;
+    mainMenuNoticeHandle = null;
+    handle.close();
+  }
+}
+
+/**
+ * 展示 getmainmenu 响应中的安全提示（例如超管仍在使用初始默认密码）。
+ * 采用纯 VNode 渲染（禁止 dangerouslyUseHTMLString 防 XSS），常驻右上角不自动关闭；
+ * 仅当当前登录主体拥有管理员管理路由时附带「去修改密码」一键跳转按钮。
+ */
+function showMainMenuNotice(notice?: string) {
+  closeMainMenuNotice();
+  const text = typeof notice === "string" ? notice.trim() : "";
+  if (!text) return;
+
+  const canJumpSysAdmin = router
+    .getRoutes()
+    .some(r => r.path === SYS_ADMIN_ROUTE_PATH);
+
+  const children = [h("p", { style: "margin: 0; line-height: 1.5;" }, text)];
+  if (canJumpSysAdmin) {
+    children.push(
+      h("div", { style: "margin-top: 10px;" }, [
+        h(
+          ElButton,
+          {
+            type: "warning",
+            size: "small",
+            plain: true,
+            onClick: () => {
+              closeMainMenuNotice();
+              router.push(SYS_ADMIN_ROUTE_PATH);
+            }
+          },
+          () => "去修改密码"
+        )
+      ])
+    );
+  }
+
+  let currentHandle: NotificationHandle | null = null;
+  currentHandle = ElNotification({
+    title: "安全提示",
+    type: "warning",
+    duration: 0,
+    showClose: true,
+    message: h("div", null, children),
+    onClose: () => {
+      if (mainMenuNoticeHandle === currentHandle) {
+        mainMenuNoticeHandle = null;
+      }
+    }
+  });
+  mainMenuNoticeHandle = currentHandle;
+}
+
 /** 加载系统配置并初始化路由（`new Promise` 写法防止在异步请求中造成无限循环）*/
 function initRouter() {
-  /** 动态路由获取失败：清 token + 跳登录 */
+  /** 动态路由获取失败：清 token + 关安全提示 + 跳登录 */
   const onAsyncRoutesFail = () => {
+    closeMainMenuNotice();
     removeToken();
     storageLocal().removeItem("async-routes");
     router.push("/login");
@@ -228,10 +300,11 @@ function initRouter() {
             resolve(router);
           } else {
             getAsyncRoutes()
-              .then(({ code, data }) => {
+              .then(({ code, message, data }) => {
                 if (code === 0) {
                   handleAsyncRoutes(cloneDeep(data));
                   storageLocal().setItem(key, data);
+                  showMainMenuNotice(message);
                 } else {
                   onAsyncRoutesFail();
                 }
@@ -244,9 +317,10 @@ function initRouter() {
           }
         } else {
           getAsyncRoutes()
-            .then(({ code, data }) => {
+            .then(({ code, message, data }) => {
               if (code === 0) {
                 handleAsyncRoutes(cloneDeep(data));
+                showMainMenuNotice(message);
               } else {
                 onAsyncRoutesFail();
               }
@@ -446,6 +520,7 @@ export {
   getParentPaths,
   findRouteByPath,
   handleAliveRoute,
+  closeMainMenuNotice,
   formatTwoStageRoutes,
   formatFlatteningRoutes,
   filterNoPermissionTree

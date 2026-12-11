@@ -387,7 +387,8 @@ func (c *SysAdminService) SwitchState(pnctx *pncontext.PnContext, id int64, stat
 }
 
 // ResetPwd 重置用户的登录密码、二次密码：给了哪个改哪个，空串的不动。
-// 两个值由前端提交三重 MD5 串，服务端统一经 bcrypt 加盐慢哈希入库，并在同一事务内立即吊销该管理员的既有在线会话。
+// 两个值由前端提交三重 MD5 串，服务端统一经 bcrypt 加盐慢哈希入库，并在同一事务内立即吊销该管理员的既有在线会话；
+// 仅当本次确实修改了登录密码（newPwd 非空）时同步清除 must_change_pwd，仅改二次密码时保持不变。
 func (c *SysAdminService) ResetPwd(pnctx *pncontext.PnContext, id int64, newPwd, newPwd2 string) error {
 	if newPwd == "" && newPwd2 == "" {
 		return fmt.Errorf("密码不能为空")
@@ -433,8 +434,11 @@ func (c *SysAdminService) ResetPwd(pnctx *pncontext.PnContext, id int64, newPwd,
 			}
 		}
 
-		if _, err := tx.ExecContext(ctx, `UPDATE db_sys_admin SET password=COALESCE(NULLIF($1,''),password),
-			password2=COALESCE(NULLIF($2,''),password2) WHERE id=$3`, hashed1, hashed2, id); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE db_sys_admin
+			SET password        = COALESCE(NULLIF($1,''), password),
+			    password2       = COALESCE(NULLIF($2,''), password2),
+			    must_change_pwd = CASE WHEN $1 <> '' THEN false ELSE must_change_pwd END
+			WHERE id = $3`, hashed1, hashed2, id); err != nil {
 			return err
 		}
 		// 改密后立即吊销所有旧令牌与在线 WebSocket 连接；重置登录密码时同步清空 30 天免 2FA 受信浏览器

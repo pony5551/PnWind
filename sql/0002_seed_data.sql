@@ -119,5 +119,5 @@ INSERT INTO db_sys_config (config_id, sort, key, value, remark, patrn, expansion
 INSERT INTO db_sys_config (config_id, sort, key, value, remark, patrn, expansion) VALUES ('20', 'web', 'pageSize', '50', '默认分页', NULL, NULL);
 
 -- 默认管理员
-INSERT INTO db_sys_admin (user_id, username, password, real_name, gender, dept_id, roles, status, created_ip)
-VALUES ('superadmin', 'admin', '$2a$12$Qn6uyLPVcoNtmOJqLWNUhO4rkocyDpwypSVP./Fsc0weymQayD1aG', '超级管理员', -1, 1, '{r_AdminSuper}', 1, '127.0.0.1');
+INSERT INTO db_sys_admin (user_id, username, password, must_change_pwd, real_name, gender, dept_id, roles, status, created_ip)
+VALUES ('superadmin', 'admin', '$2a$12$Qn6uyLPVcoNtmOJqLWNUhO4rkocyDpwypSVP./Fsc0weymQayD1aG', true, '超级管理员', -1, 1, '{r_AdminSuper}', 1, '127.0.0.1');

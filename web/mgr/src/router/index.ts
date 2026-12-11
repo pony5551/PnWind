@@ -22,6 +22,7 @@ import {
   getHistoryMode,
   findRouteByPath,
   handleAliveRoute,
+  closeMainMenuNotice,
   formatTwoStageRoutes,
   formatFlatteningRoutes
 } from "./utils";
@@ -108,6 +109,7 @@ export function resetLoadedPaths() {
 
 /** 重置路由 */
 export function resetRouter() {
+  closeMainMenuNotice();
   router.clearRoutes();
   for (const route of initConstantRoutes.concat(...(remainingRouter as any))) {
     router.addRoute(route);

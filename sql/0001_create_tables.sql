@@ -10,6 +10,7 @@ CREATE TABLE db_sys_admin (
     username      varchar(100) NOT NULL,               -- 登录名
     password      varchar(255) NOT NULL,               -- 服务端 bcrypt 慢哈希摘要
     password2     varchar(255) NOT NULL DEFAULT '',    -- 二次密码（bcrypt 摘要）；空串表示没有单独设置，等同登录密码
+    must_change_pwd boolean    NOT NULL DEFAULT false, -- 是否必须修改初始默认密码（true 时在主菜单接口返回安全提示）
     real_name     varchar(100) NOT NULL DEFAULT '',
     gender        smallint     NOT NULL DEFAULT -1,
     avatar        text         NOT NULL DEFAULT '',
@@ -38,6 +39,7 @@ COMMENT ON COLUMN db_sys_admin.user_id IS '用户id';
 COMMENT ON COLUMN db_sys_admin.username IS '登录名';
 COMMENT ON COLUMN db_sys_admin.password IS '密码';
 COMMENT ON COLUMN db_sys_admin.password2 IS '二次密码，空串表示等同登录密码';
+COMMENT ON COLUMN db_sys_admin.must_change_pwd IS '是否必须修改初始默认密码（true 时在主菜单接口返回安全提示）';
 COMMENT ON COLUMN db_sys_admin.real_name IS '真实姓名';
 COMMENT ON COLUMN db_sys_admin.gender IS '性别';
 COMMENT ON COLUMN db_sys_admin.avatar IS '头像';

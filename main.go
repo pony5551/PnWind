@@ -136,12 +136,6 @@ func main() {
 		return
 	}
 
-	// 启动安全巡检：若超级管理员仍使用初始种子口令，输出醒目告警提示尽快改密
-	var superPwd string
-	if qErr := DBOne.Get(&superPwd, "SELECT password FROM db_sys_admin WHERE user_id = 'superadmin' LIMIT 1"); qErr == nil && utils.IsDefaultSeedPassword(superPwd) {
-		log.Warnln("安全警告：超级管理员 superadmin 仍在使用初始默认密码，请尽快登录后修改密码！")
-	}
-
 	// -------------------------------------------------------------------------
 	// 分区表
 	// -------------------------------------------------------------------------
