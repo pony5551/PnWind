@@ -350,12 +350,15 @@ type Service interface {
 
 ## 分区表管理
 
-`pnpartmgr/` 给按月分区的表（PostgreSQL，`PARTITION BY RANGE`，分区键是日期或时间列）提前建好后面几个月的分区。它是可选组件，不在 `Boot` 的流程里，由 `main.go` 装配：
+`pnpartmgr/` 给按月分区的表（PostgreSQL，`PARTITION BY RANGE`，分区键是日期或时间列）提前建好后面几个月的分区，并自动清理超过保留期的过期按月分区（默认保留 6 个月）。它是可选组件，不在 `Boot` 的流程里，由 `main.go` 装配：
 
 ```go
 partTables := []string{"db_demo_partition"} // 要管的表：业务上按月分区的表，往这里加表名
 pm := pnpartmgr.NewPnPartitionManager(DBOne)
-_ = pm.CheckPartitionsAll(partTables, 3, 1) // 启动时检查一次：过去 1 个月到未来 3 个月
+// 可选：修改默认保留月数（0 表示关闭默认自动清理）或按表单独设置（例如订单表永久保留设为 0）：
+// pm.SetKeepMonths(12)
+// _ = pm.SetTableKeepMonths("db_orders", 0)
+_ = pm.CheckPartitionsAll(partTables, 3, 1) // 启动时检查一次：补建过去 1 个月到未来 3 个月，并按保留期清理过期分区
 err = core.GConfig.Tasks.AddTask(pntask.NewTask("检查分区", "0 0 3 * * *", func(ctx context.Context) error {
     return pm.CheckPartitionsAll(partTables, 3, 1) // 之后每天 3 点一次
 }))
@@ -368,7 +371,11 @@ err = core.GConfig.Tasks.AddTask(pntask.NewTask("检查分区", "0 0 3 * * *", f
 - 分区的范围写的是不带时区的日期（`'2026-11-01'` 到 `'2026-12-01'`）。分区键是日期列（`date`，像演示表的 `created_date`）时，范围就是这两个日期本身，和时区没有关系。分区键是带时区的时间（`timestamptz`）时，数据库按会话的时区解释它：哪一刻换月跟着数据库的时区走，不跟程序所在机器的时区（数据库的时区是 UTC、业务在东八区时，`_202611` 这个分区是从北京时间 11 月 1 日 8 点开始的）。两种情况下，连同一个库的几个实例不管各自在什么系统、什么时区，建出来的分区都一样。
 - 建分区使用 `CREATE TABLE IF NOT EXISTS`（多实例并发检查安全）并带超时上下文执行，拿主表锁最多等 5 秒，等不到这一次就放弃，下一轮再建。
 - 每建一个分区往 `db_sys_partition_creation_log` 记一行。这张表不在 `sql/` 的脚本里，是 `NewPnPartitionManager` 建的（没有才建）。
-- 另外几个方法：`GetPartitions`（分区的大小、行数、最近一次清理和分析的时间，可以按表、按大小、按行数过滤）、`PrintPartitionTreeWithStats`（把分区树打印到标准输出）、`RunScheduledTask`（按固定间隔检查的循环，要交给 `Tasks.Go` 运行，`Tasks.Quit()` 关闭时返回）。
+- **过期分区自动清理**：`NewPnPartitionManager` 默认保留 `DefaultKeepMonths = 6` 个月（保留当月及过去 N 个月，早于截止月份的标准 `<表名>_YYYYMM` 叶子分区会在 `CheckPartitions` / `CheckPartitionsAll` / `RunScheduledTask` 补建分区后自动清理）。
+  - **保留期配置**：`SetKeepMonths(months)` 修改管理器默认保留月数（`<= 0` 关闭默认自动清理，上限 1200 个月）；`SetTableKeepMonths(tableName, months)` 按表单独设置保留月数（优先级高于默认值，`<= 0` 关闭该表自动清理，传入的表名格式需与 `CheckPartitions` 一致，忽略大小写）；`GetKeepMonths(tableName)` 查询生效保留月数（并发安全）。
+  - **独立清理方法**：`CleanupExpiredPartitions(tableName, keepMonths...)`、`CleanupExpiredPartitionsAll(tableNames, keepMonths...)`。省略 `keepMonths` 时使用该表生效配置；显式传 `0` 跳过清理；传负数返回错误。
+  - **安全边界**：仅清理目标声明式分区主表（`relkind = 'p'`）的直接叶子普通 RANGE 分区（`relispartition = true`、`relkind = 'r'`、非 `DEFAULT`、无下级子分区、名字严格匹配 `<表名>_YYYYMM`），不触碰 `DEFAULT` 分区、手工命名分区、传统继承表及多级分区父表；每个分区独立事务执行，设置 `lock_timeout = '5s'` 并在事务内二次核验仍挂接在目标主表后执行不带 `CASCADE` 的 `DROP TABLE IF EXISTS`（防多实例并发报错及误删已 `DETACH` 归档表），单个分区失败记日志并继续处理其余分区；`CheckPartitions` 中若生效保留月数小于 `checkPastMonths`，自动抬高至 `checkPastMonths` 并记告警，避免刚补建的分区被立刻删除。
+- 另外几个方法：`GetPartitions`（分区的大小、行数、最近一次清理和分析的时间，可以按表、按大小、按行数过滤）、`PrintPartitionTreeWithStats`（把分区树打印到标准输出）、`RunScheduledTask`（按固定间隔检查并清理的循环，要交给 `Tasks.Go` 运行，`Tasks.Quit()` 关闭时返回）。
 
 ---
 

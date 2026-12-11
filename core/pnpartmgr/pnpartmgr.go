@@ -1,5 +1,6 @@
 // Package pnpartmgr 分区表管理（只适用于 PostgreSQL）：给按月分区的表提前建好后面几个月的分区，
-// 查询分区的大小、行数、最近一次清理和分析的时间。
+// 自动清理超过保留期的过期按月分区（默认保留 6 个月，支持按管理器或单表配置，设为 0 关闭），
+// 并支持查询分区的大小、行数、最近一次清理和分析的时间。
 //
 // 主表要先建好（PARTITION BY RANGE，分区键是日期列或时间列；演示表 db_demo_partition 是单独一列日期 created_date），
 // 分区的名字是 <表名>_<年月>，例如 db_demo_partition_202611。
@@ -14,6 +15,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	log "github.com/pony5551/PnWind/core/pnlogrus"
@@ -23,6 +25,9 @@ import (
 )
 
 const (
+	// DefaultKeepMonths 默认分区保留月数：保留当月及过去 6 个月的按月分区，更早的自动清理。
+	DefaultKeepMonths   = 6
+	maxKeepMonths       = 1200 // 保留月数上限（100 年），防止日期计算溢出
 	partQueryTimeout    = 30 * time.Second
 	partDDLTimeout      = 15 * time.Second
 	maxPartIdentLen     = 63 // PostgreSQL 标识符最大字节数，避免截断冲突
@@ -33,36 +38,52 @@ const (
 // partIdentPattern 校验分区表名与 schema 名每段均为合法下划线标识符，防止 DDL 注入。
 var partIdentPattern = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]{0,62}$`)
 
-// parseAndQuoteTable 校验 "table" 或 "schema.table" 格式的表名，按 PostgreSQL 未加引号规则转小写，
-// 校验追加 "_YYYYMM" 后不超过 63 字节，并返回安全引用的基础表标识符、分区标识符及原始分区名。
-func parseAndQuoteTable(tableName string, monthSuffix string) (quotedBase, quotedPart, rawPart string, err error) {
+// parseTableIdent 校验 "table" 或 "schema.table" 格式的表名，按 PostgreSQL 未加引号规则折叠为小写，
+// 并校验追加 "_YYYYMM" 后不超过 63 字节。
+func parseTableIdent(tableName string) (schemaLower, tableLower string, err error) {
 	parts := strings.Split(tableName, ".")
 	if len(parts) < 1 || len(parts) > 2 {
-		return "", "", "", fmt.Errorf("非法的分区表名 %q：仅支持 table 或 schema.table", tableName)
+		return "", "", fmt.Errorf("非法的分区表名 %q：仅支持 table 或 schema.table", tableName)
 	}
 	var schema, table string
 	if len(parts) == 2 {
 		schema, table = parts[0], parts[1]
 		if !partIdentPattern.MatchString(schema) {
-			return "", "", "", fmt.Errorf("非法的 schema 名 %q", schema)
+			return "", "", fmt.Errorf("非法的 schema 名 %q", schema)
 		}
 	} else {
 		table = parts[0]
 	}
 	if !partIdentPattern.MatchString(table) {
-		return "", "", "", fmt.Errorf("非法的表名 %q", table)
+		return "", "", fmt.Errorf("非法的表名 %q", table)
 	}
 	if len(table)+partSuffixLen > maxPartIdentLen {
-		return "", "", "", fmt.Errorf("表名 %q 过长（追加月份后缀后超过 PostgreSQL 63 字节限制）", table)
+		return "", "", fmt.Errorf("表名 %q 过长（追加月份后缀后超过 PostgreSQL 63 字节限制）", table)
 	}
-	// PostgreSQL 未加引号表名默认折叠为小写，统一折叠后用 QuoteIdentifier 包裹，兼顾安全与大小写兼容
-	tableLower := strings.ToLower(table)
+	// PostgreSQL 未加引号表名默认折叠为小写，统一折叠兼顾安全与大小写兼容
+	return strings.ToLower(schema), strings.ToLower(table), nil
+}
+
+// canonicalTableName 将已校验的小写 schema 和表名拼为规范键（"table" 或 "schema.table"）。
+func canonicalTableName(schemaLower, tableLower string) string {
+	if schemaLower != "" {
+		return schemaLower + "." + tableLower
+	}
+	return tableLower
+}
+
+// parseAndQuoteTable 校验 "table" 或 "schema.table" 格式的表名，按 PostgreSQL 未加引号规则转小写，
+// 校验追加 "_YYYYMM" 后不超过 63 字节，并返回安全引用的基础表标识符、分区标识符及原始分区名。
+func parseAndQuoteTable(tableName string, monthSuffix string) (quotedBase, quotedPart, rawPart string, err error) {
+	schemaLower, tableLower, err := parseTableIdent(tableName)
+	if err != nil {
+		return "", "", "", err
+	}
 	partLower := tableLower
 	if monthSuffix != "" {
 		partLower = tableLower + "_" + monthSuffix
 	}
-	if schema != "" {
-		schemaLower := strings.ToLower(schema)
+	if schemaLower != "" {
 		quotedBase = pq.QuoteIdentifier(schemaLower) + "." + pq.QuoteIdentifier(tableLower)
 		quotedPart = pq.QuoteIdentifier(schemaLower) + "." + pq.QuoteIdentifier(partLower)
 		rawPart = schemaLower + "." + partLower
@@ -71,16 +92,69 @@ func parseAndQuoteTable(tableName string, monthSuffix string) (quotedBase, quote
 	return pq.QuoteIdentifier(tableLower), pq.QuoteIdentifier(partLower), partLower, nil
 }
 
-// PnPartitionManager 分区管理器
-type PnPartitionManager struct {
-	db *sqlx.DB
+// clampKeepMonths 规范化保留月数：<= 0 返回 0（不自动清理），超过 maxKeepMonths 时钳制为上限。
+func clampKeepMonths(months int) int {
+	if months <= 0 {
+		return 0
+	}
+	return min(months, maxKeepMonths)
 }
 
-// NewPnPartitionManager 创建新的分区管理器
+// calcCutoffMonth 计算过期清理的截止月份（UTC 月初 1 日）：当月及之前 keepMonths 个月保留，早于此月的视为过期。
+func calcCutoffMonth(now time.Time, keepMonths int) time.Time {
+	currentMonth := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+	return currentMonth.AddDate(0, -keepMonths, 0)
+}
+
+// parseMonthlyPartitionMonth 从子分区名中解析标准的 "<baseTableLower>_YYYYMM" 月份。
+// 仅匹配严格 6 位合法年月，跳过 DEFAULT、手工命名、备份表或日分区等非本管理器约定的分区名。
+func parseMonthlyPartitionMonth(baseTableLower, childName string) (time.Time, bool) {
+	prefix := baseTableLower + "_"
+	if !strings.HasPrefix(childName, prefix) {
+		return time.Time{}, false
+	}
+	suffix := childName[len(prefix):]
+	if len(suffix) != 6 {
+		return time.Time{}, false
+	}
+	for i := 0; i < 6; i++ {
+		if suffix[i] < '0' || suffix[i] > '9' {
+			return time.Time{}, false
+		}
+	}
+	t, err := time.Parse("200601", suffix)
+	if err != nil || t.Format("200601") != suffix {
+		return time.Time{}, false
+	}
+	return time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, time.UTC), true
+}
+
+// isRangePartitionBound 校验 pg_get_expr(relpartbound, oid) 属于普通 RANGE 分区（显式排除 DEFAULT、LIST、HASH 分区）。
+func isRangePartitionBound(bound string) bool {
+	trimmed := strings.TrimSpace(bound)
+	if trimmed == "" || strings.EqualFold(trimmed, "DEFAULT") {
+		return false
+	}
+	return strings.HasPrefix(strings.ToUpper(trimmed), "FOR VALUES FROM ")
+}
+
+// PnPartitionManager 分区管理器（保留期配置并发安全）
+type PnPartitionManager struct {
+	db              *sqlx.DB
+	mu              sync.RWMutex
+	keepMonths      int            // 默认保留月数（NewPnPartitionManager 默认 6；0 表示关闭默认自动清理）
+	tableKeepMonths map[string]int // 按表覆盖的保留月数（key 为小写 "table" 或 "schema.table"；0 表示该表不清理）
+}
+
+// NewPnPartitionManager 创建新的分区管理器，默认自动清理超过 6 个月的过期按月分区。
 func NewPnPartitionManager(db *sqlx.DB) *PnPartitionManager {
+	pm := &PnPartitionManager{
+		db:         db,
+		keepMonths: DefaultKeepMonths,
+	}
 	if db == nil {
 		log.Warnf("NewPnPartitionManager: 传入的数据库连接为空，跳过分区日志表初始化")
-		return &PnPartitionManager{db: nil}
+		return pm
 	}
 	// 在结构初始化时创建系统分区日志表
 	createLogSQL := `
@@ -100,9 +174,81 @@ func NewPnPartitionManager(db *sqlx.DB) *PnPartitionManager {
 		log.Printf("系统分区日志表初始化完成: db_sys_partition_creation_log")
 	}
 
-	return &PnPartitionManager{
-		db: db,
+	return pm
+}
+
+// SetKeepMonths 设置管理器默认的分区保留月数：保留当月及过去 months 个月，更早的按月分区在检查时自动清理。
+// months <= 0 表示关闭默认自动清理（已通过 SetTableKeepMonths 单独配置的表不受影响）；
+// 超过 1200 个月按 1200 个月处理。
+func (pm *PnPartitionManager) SetKeepMonths(months int) {
+	if pm == nil {
+		return
 	}
+	if months < 0 {
+		log.Warnf("SetKeepMonths 收到负数 %d，按 0 处理（关闭默认自动清理）", months)
+	}
+	keep := clampKeepMonths(months)
+	pm.mu.Lock()
+	pm.keepMonths = keep
+	pm.mu.Unlock()
+	if keep == 0 {
+		log.Printf("分区管理器默认自动清理已关闭")
+	} else {
+		log.Printf("分区管理器默认保留月数设为 %d 个月", keep)
+	}
+}
+
+// SetTableKeepMonths 为指定表单独设置保留月数，优先级高于管理器默认值。
+// months <= 0 表示关闭该表的自动清理（永久保留，如订单/财务类分区表）；超过 1200 个月按 1200 个月处理。
+// tableName 格式（"table" 或 "schema.table"，不区分大小写）应与后续调用 CheckPartitions 时保持一致。
+func (pm *PnPartitionManager) SetTableKeepMonths(tableName string, months int) error {
+	if pm == nil {
+		return errors.New("分区管理器为空")
+	}
+	schemaLower, tableLower, err := parseTableIdent(tableName)
+	if err != nil {
+		log.Errorf("设置表保留月数失败: %v", err)
+		return err
+	}
+	if months < 0 {
+		log.Warnf("SetTableKeepMonths(%s) 收到负数 %d，按 0 处理（关闭该表自动清理）", tableName, months)
+	}
+	key := canonicalTableName(schemaLower, tableLower)
+	keep := clampKeepMonths(months)
+
+	pm.mu.Lock()
+	if pm.tableKeepMonths == nil {
+		pm.tableKeepMonths = make(map[string]int)
+	}
+	pm.tableKeepMonths[key] = keep
+	pm.mu.Unlock()
+
+	if keep == 0 {
+		log.Printf("表 %s 已关闭过期分区自动清理", key)
+	} else {
+		log.Printf("表 %s 分区保留月数设为 %d 个月", key, keep)
+	}
+	return nil
+}
+
+// GetKeepMonths 查询指定表当前生效的保留月数（0 表示关闭自动清理）。
+// tableName 为空时返回管理器默认保留月数；非空时优先返回该表的单独配置，未配置则回落为管理器默认值。
+func (pm *PnPartitionManager) GetKeepMonths(tableName string) int {
+	if pm == nil {
+		return 0
+	}
+	pm.mu.RLock()
+	defer pm.mu.RUnlock()
+
+	if tableName != "" {
+		if schemaLower, tableLower, err := parseTableIdent(tableName); err == nil {
+			key := canonicalTableName(schemaLower, tableLower)
+			if v, ok := pm.tableKeepMonths[key]; ok {
+				return v
+			}
+		}
+	}
+	return pm.keepMonths
 }
 
 // PartitionInfo 分区信息结构体（增加统计字段）
@@ -313,6 +459,237 @@ type PartitionOperationResult struct {
 	StartTime            time.Time
 	EndTime              time.Time
 	Duration             time.Duration
+}
+
+// PartitionCleanupResult 过期分区清理结果
+type PartitionCleanupResult struct {
+	TableName         string
+	KeepMonths        int
+	CutoffMonth       string   // 保留的最早月份（YYYY-MM），早于此月的分区会被清理；未执行清理时为空
+	DroppedPartitions []string // 本次实际删除的分区名列表（schema.table）
+	FailedOperations  int
+	StartTime         time.Time
+	EndTime           time.Time
+	Duration          time.Duration
+}
+
+// resolveKeepMonths 解析本次清理应采用的保留月数。
+// 未传显式参数时使用该表当前生效配置（单表覆盖优先于管理器默认值）；
+// 显式传 0 表示跳过清理；传负数或超过 1 个参数返回错误。
+func (pm *PnPartitionManager) resolveKeepMonths(tableName string, explicit []int) (int, error) {
+	if len(explicit) > 1 {
+		return 0, fmt.Errorf("keepMonths 最多只能传入 1 个参数，实际传入 %d 个", len(explicit))
+	}
+	if len(explicit) == 1 {
+		if explicit[0] < 0 {
+			return 0, fmt.Errorf("keepMonths 参数不能为负数（传 0 表示跳过清理）")
+		}
+		return clampKeepMonths(explicit[0]), nil
+	}
+	return pm.GetKeepMonths(tableName), nil
+}
+
+// childPartitionRow 查询主表直接叶子子分区时使用的行结构。
+type childPartitionRow struct {
+	ChildSchema    string `db:"child_schema"`
+	ChildName      string `db:"child_name"`
+	PartitionBound string `db:"partition_bound"`
+}
+
+// listDirectLeafPartitions 查询指定声明式分区主表的直接叶子分区列表（不含传统继承表、不含多级分区父表）。
+// quotedBase 应为经 parseAndQuoteTable 转义后的表名（如 `"db_demo_partition"` 或 `"public"."db_demo_partition"`），避免保留字表名解析失败。
+func (pm *PnPartitionManager) listDirectLeafPartitions(quotedBase string) ([]childPartitionRow, error) {
+	if pm == nil || pm.db == nil {
+		return nil, errors.New("数据库连接为空")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), partQueryTimeout)
+	defer cancel()
+
+	var rows []childPartitionRow
+	err := pm.db.SelectContext(ctx, &rows, `
+		SELECT
+			c_ns.nspname AS child_schema,
+			c.relname    AS child_name,
+			COALESCE(pg_get_expr(c.relpartbound, c.oid), '') AS partition_bound
+		FROM pg_inherits i
+		JOIN pg_class p ON i.inhparent = p.oid
+		JOIN pg_class c ON i.inhrelid = c.oid
+		JOIN pg_namespace c_ns ON c.relnamespace = c_ns.oid
+		WHERE i.inhparent = to_regclass($1)
+		  AND p.relkind = 'p'
+		  AND c.relispartition = true
+		  AND c.relkind = 'r'
+		  AND NOT EXISTS (SELECT 1 FROM pg_inherits sub WHERE sub.inhparent = c.oid)
+		ORDER BY c.relname ASC
+	`, quotedBase)
+	if err != nil {
+		return nil, err
+	}
+	return rows, nil
+}
+
+// execDropPartition 在独立事务中安全删除单个过期子分区：
+// 1. 设置 lock_timeout = '5s'，防止主表存在长事务时长时间阻塞后续业务读写；
+// 2. 事务内二次核验该子表仍挂接在目标主表下且为叶子分区，消除列表查询到删除之间被手工 DETACH 归档或被其他实例删除的竞态；
+// 3. 执行不带 CASCADE 的 DROP TABLE IF EXISTS，防止意外级联破坏外部依赖对象。
+// 返回值 dropped 表示本次是否实际执行了删除。
+func (pm *PnPartitionManager) execDropPartition(quotedBase, childSchema, childName string) (bool, error) {
+	if pm == nil || pm.db == nil {
+		return false, errors.New("数据库连接为空")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), partDDLTimeout)
+	defer cancel()
+
+	tx, err := pm.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	if _, err = tx.ExecContext(ctx, `SET LOCAL lock_timeout = '5s'`); err != nil {
+		return false, err
+	}
+
+	var stillAttached bool
+	err = tx.GetContext(ctx, &stillAttached, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM pg_inherits i
+			JOIN pg_class p ON i.inhparent = p.oid
+			JOIN pg_class c ON i.inhrelid = c.oid
+			JOIN pg_namespace ns ON c.relnamespace = ns.oid
+			WHERE i.inhparent = to_regclass($1)
+			  AND p.relkind = 'p'
+			  AND ns.nspname = $2
+			  AND c.relname = $3
+			  AND c.relispartition = true
+			  AND c.relkind = 'r'
+			  AND NOT EXISTS (SELECT 1 FROM pg_inherits sub WHERE sub.inhparent = c.oid)
+		)
+	`, quotedBase, childSchema, childName)
+	if err != nil {
+		return false, err
+	}
+	if !stillAttached {
+		return false, nil
+	}
+
+	quotedChild := pq.QuoteIdentifier(childSchema) + "." + pq.QuoteIdentifier(childName)
+	if _, err = tx.ExecContext(ctx, "DROP TABLE IF EXISTS "+quotedChild); err != nil {
+		return false, err
+	}
+	if err = tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// CleanupExpiredPartitions 清理指定主表的过期按月分区：保留当月及过去 keepMonths 个月，删除更早的标准 "<表名>_YYYYMM" 叶子分区。
+// keepMonths 可省略：省略时使用该表当前生效配置（单表覆盖优先于管理器默认 6 个月）；
+// 显式传 0 或生效配置为 0 时跳过清理；传负数返回错误。
+// 仅删除属于目标主表的直接叶子 RANGE 分区，不触碰 DEFAULT 分区、手工命名分区或多级分区父表；
+// 每个过期分区独立事务执行（lock_timeout=5s），某个分区删除失败会记录错误并继续处理后续分区。
+func (pm *PnPartitionManager) CleanupExpiredPartitions(tableName string, keepMonths ...int) (*PartitionCleanupResult, error) {
+	if pm == nil {
+		return nil, errors.New("分区管理器为空")
+	}
+	schemaLower, tableLower, err := parseTableIdent(tableName)
+	if err != nil {
+		return nil, err
+	}
+	keep, err := pm.resolveKeepMonths(tableName, keepMonths)
+	if err != nil {
+		return nil, err
+	}
+	if keep == 0 {
+		now := time.Now()
+		log.Printf("跳过过期分区清理（保留月数为 0）: %s", tableName)
+		return &PartitionCleanupResult{
+			TableName:  tableName,
+			KeepMonths: 0,
+			StartTime:  now,
+			EndTime:    now,
+		}, nil
+	}
+	if err := pm.EnsureBaseTableExists(tableName); err != nil {
+		return nil, err
+	}
+	return pm.cleanupExpiredPartitions(tableName, schemaLower, tableLower, keep, time.Now())
+}
+
+// cleanupExpiredPartitions 执行过期分区清理的核心实现（假定表名已校验且基础表已确认存在）。
+func (pm *PnPartitionManager) cleanupExpiredPartitions(tableName, schemaLower, tableLower string, keepMonths int, now time.Time) (*PartitionCleanupResult, error) {
+	cutoffMonth := calcCutoffMonth(now, keepMonths)
+	result := &PartitionCleanupResult{
+		TableName:   tableName,
+		KeepMonths:  keepMonths,
+		CutoffMonth: cutoffMonth.Format("2006-01"),
+		StartTime:   time.Now(),
+	}
+
+	quotedBase := pq.QuoteIdentifier(tableLower)
+	if schemaLower != "" {
+		quotedBase = pq.QuoteIdentifier(schemaLower) + "." + quotedBase
+	}
+	children, err := pm.listDirectLeafPartitions(quotedBase)
+	if err != nil {
+		result.EndTime = time.Now()
+		result.Duration = result.EndTime.Sub(result.StartTime)
+		return result, fmt.Errorf("查询过期分区列表失败: %w", err)
+	}
+
+	var errs []error
+	for _, ch := range children {
+		if !isRangePartitionBound(ch.PartitionBound) {
+			continue
+		}
+		partMonth, ok := parseMonthlyPartitionMonth(tableLower, ch.ChildName)
+		if !ok || !partMonth.Before(cutoffMonth) {
+			continue
+		}
+
+		dropped, dropErr := pm.execDropPartition(quotedBase, ch.ChildSchema, ch.ChildName)
+		if dropErr != nil {
+			result.FailedOperations++
+			log.Errorf("清理过期分区失败: %s.%s - %v", ch.ChildSchema, ch.ChildName, dropErr)
+			errs = append(errs, fmt.Errorf("清理过期分区失败: %s.%s - %w", ch.ChildSchema, ch.ChildName, dropErr))
+			continue
+		}
+		if dropped {
+			fullName := ch.ChildSchema + "." + ch.ChildName
+			result.DroppedPartitions = append(result.DroppedPartitions, fullName)
+			log.Printf("已清理过期分区: %s (保留 %d 个月, 早于 %s)", fullName, keepMonths, result.CutoffMonth)
+		}
+	}
+
+	result.EndTime = time.Now()
+	result.Duration = result.EndTime.Sub(result.StartTime)
+	if len(result.DroppedPartitions) > 0 || result.FailedOperations > 0 {
+		log.Printf("过期分区清理完成: 表=%s, 保留=%d个月(早于 %s), 已删=%d, 失败=%d, 耗时=%v",
+			tableName, keepMonths, result.CutoffMonth, len(result.DroppedPartitions), result.FailedOperations, result.Duration)
+	}
+	return result, errors.Join(errs...)
+}
+
+// CleanupExpiredPartitionsAll 逐张表清理过期按月分区。一张表出错不影响后面的表；
+// keepMonths 可省略（按各表各自生效配置清理，默认 6 个月，单表设为 0 的跳过）。
+func (pm *PnPartitionManager) CleanupExpiredPartitionsAll(tableNames []string, keepMonths ...int) error {
+	if pm == nil {
+		return errors.New("分区管理器为空")
+	}
+	if len(keepMonths) > 1 {
+		return fmt.Errorf("keepMonths 最多只能传入 1 个参数，实际传入 %d 个", len(keepMonths))
+	}
+	if len(keepMonths) == 1 && keepMonths[0] < 0 {
+		return fmt.Errorf("keepMonths 参数不能为负数（传 0 表示跳过清理）")
+	}
+	var errs []error
+	for _, tableName := range tableNames {
+		if _, err := pm.CleanupExpiredPartitions(tableName, keepMonths...); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", tableName, err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // EnsureBaseTableExists 确保基础表存在
@@ -740,7 +1117,8 @@ func (pm *PnPartitionManager) GetPartitionStats(tableName string) (map[string]an
 	return stats, nil
 }
 
-// CheckPartitions 检查一张表：基础表在不在，补建分区，再把分区的统计信息记进日志
+// CheckPartitions 检查一张表：基础表在不在，补建分区，按保留期自动清理过期分区（默认 6 个月，设为 0 关闭），
+// 再把分区的统计信息记进日志。
 func (pm *PnPartitionManager) CheckPartitions(tableName string, monthsAhead int, checkPastMonths int) error {
 	log.Printf("执行分区检查: %s, %s", tableName, time.Now().Format("2006-01-02 15:04:05"))
 
@@ -751,24 +1129,40 @@ func (pm *PnPartitionManager) CheckPartitions(tableName string, monthsAhead int,
 		return err
 	}
 
-	// 执行分区检查
+	// 执行分区检查与补建
 	result, err := pm.CheckAndCreatePartitions(tableName, monthsAhead, checkPastMonths)
 	if err != nil {
 		log.Errorf("分区检查失败: %v", err)
 		return err
-	} else {
-		log.Printf("分区检查完成: %+v", result)
+	}
+	log.Printf("分区检查完成: %+v", result)
+
+	// 按该表生效的保留月数自动清理过期分区；若保留月数小于 checkPastMonths 则按 checkPastMonths 保护，避免刚补建又立即删除
+	var cleanErr error
+	if keepMonths := pm.GetKeepMonths(tableName); keepMonths > 0 {
+		if keepMonths < checkPastMonths {
+			log.Warnf("表 %s 的保留月数(%d)小于检查过去月数(%d)，本次自动清理按 %d 个月保护，避免刚补建的分区被立即删除",
+				tableName, keepMonths, checkPastMonths, checkPastMonths)
+			keepMonths = checkPastMonths
+		}
+		schemaLower, tableLower, parseErr := parseTableIdent(tableName)
+		if parseErr != nil {
+			cleanErr = parseErr
+		} else if _, err := pm.cleanupExpiredPartitions(tableName, schemaLower, tableLower, keepMonths, time.Now()); err != nil {
+			log.Errorf("清理过期分区失败: %v", err)
+			cleanErr = err
+		}
 	}
 
-	// 获取并记录统计信息
-	stats, err := pm.GetPartitionStats(tableName)
-	if err != nil {
-		log.Errorf("分区统计失败: %v", err)
-		return err
+	// 获取并记录统计信息（放在清理之后以反映最新分区数量和体积）
+	stats, statsErr := pm.GetPartitionStats(tableName)
+	if statsErr != nil {
+		log.Errorf("分区统计失败: %v", statsErr)
+		return errors.Join(cleanErr, statsErr)
 	}
 
 	log.Printf("分区统计: %+v", stats)
-	return nil
+	return cleanErr
 }
 
 // CheckPartitionsAll 逐张表检查分区。一张表出错不影响后面的表（原因 CheckPartitions 已经记进日志）；

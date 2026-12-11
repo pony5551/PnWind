@@ -146,7 +146,8 @@ func main() {
 	// 分区表
 	// -------------------------------------------------------------------------
 
-	// 按月分区的表，后面几个月的分区要提前建出来，交给分区管理器：启动时检查一次，之后每天 3 点再检查一次。
+	// 按月分区的表，后面几个月的分区要提前建出来，过期分区自动清理（默认保留 6 个月，可通过 SetKeepMonths / SetTableKeepMonths 调整或设为 0 关闭）：
+	// 启动时检查一次，之后每天 3 点再检查一次。
 	// 现在只有演示用的 db_demo_partition（建表语句在 sql/0001_create_tables.sql）；业务上按月分区的表，往这个列表里加表名
 	partTables := []string{"db_demo_partition"}
 	pm := pnpartmgr.NewPnPartitionManager(DBOne)
