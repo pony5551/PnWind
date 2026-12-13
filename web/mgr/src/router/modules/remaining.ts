@@ -46,12 +46,23 @@ export default [
       }
     ]
   },
+  // 管理员新邮箱链接确认页（免登录访问）
   {
-    path: "/account-settings",
-    name: "AccountSettings",
-    component: () => import("@/views/account-settings/index.vue"),
+    path: "/sysauth/verify-email",
+    name: "AdminVerifyEmail",
+    component: () => import("@/views/sysauth/profile/verifyEmail.vue"),
     meta: {
-      title: $t("buttons.pureAccountSettings"),
+      title: "管理员邮箱验证",
+      showLink: false
+    }
+  },
+  // 普通用户新邮箱链接确认页（免登录访问）
+  {
+    path: "/sysuser/verify-email",
+    name: "UserVerifyEmail",
+    component: () => import("@/views/sysuser/myprofile/verifyEmail.vue"),
+    meta: {
+      title: "用户邮箱验证",
       showLink: false
     }
   },

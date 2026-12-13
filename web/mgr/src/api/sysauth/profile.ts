@@ -14,10 +14,31 @@ export type ProfileInfo = {
   user_id: string;
   username: string;
   real_name: string;
+  avatar: string;
   email: string;
   phone: string;
+  remark: string;
   auth_src: string;
   totp_on: boolean;
+  has_password2: boolean;
+};
+
+/** 管理员本人安全/操作日志项 */
+export type ProfileLogItem = {
+  id: number;
+  type: string;
+  events: string;
+  details: string;
+  ip: string;
+  created_at: string;
+};
+
+/** 管理员本人安全/操作日志分页结果 */
+export type ProfileLogPage = {
+  list: ProfileLogItem[];
+  total: number;
+  pageSize: number;
+  currentPage: number;
 };
 
 /** 开启两步验证用的密钥（base32）和给验证器 App 扫的 otpauth 地址；这时还没有入库 */
@@ -39,6 +60,39 @@ export type TrustedBrowser = {
 /** 账号信息 */
 export const actProfileGet = (data?: object) => {
   return http.request<Result<ProfileInfo>>("post", pageUrl.concat("/get"), {
+    data
+  });
+};
+/** 修改本人资料：{real_name, remark} */
+export const actProfileEdit = (data: { real_name: string; remark: string }) => {
+  return http.request<Result<unknown>>("post", pageUrl.concat("/edit"), {
+    data
+  });
+};
+/** 更新本人头像：{avatar}（base64 Data URI，上限 200KB） */
+export const actProfileSetAvatar = (data: { avatar: string }) => {
+  return http.request<Result<{ avatar: string }>>(
+    "post",
+    pageUrl.concat("/setavatar"),
+    { data }
+  );
+};
+/** 修改本人登录密码/二次密码：{old_password, new_password?, new_password2?}（前端三重 md5 后提交） */
+export const actProfilePassword = (data: {
+  old_password: string;
+  new_password?: string;
+  new_password2?: string;
+}) => {
+  return http.request<Result<unknown>>("post", pageUrl.concat("/password"), {
+    data
+  });
+};
+/** 管理员本人安全/操作日志（分页） */
+export const actProfileLogs = (data?: {
+  currentPage?: number;
+  pageSize?: number;
+}) => {
+  return http.request<Result<ProfileLogPage>>("post", pageUrl.concat("/logs"), {
     data
   });
 };

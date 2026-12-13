@@ -121,8 +121,10 @@ export function resetRouter() {
   resetLoadedPaths();
 }
 
-/** 路由白名单 */
+/** 路由白名单（已登录时不允许回到这些页面） */
 const whiteList = ["/login"];
+/** 公开确认页（无论是否登录均可直接访问，如新邮箱链接验证页） */
+const publicRoutes = ["/sysauth/verify-email", "/sysuser/verify-email"];
 
 const { VITE_HIDE_HOME } = import.meta.env;
 
@@ -189,8 +191,12 @@ router.beforeEach((to: ToRouteType, _from) => {
             getTopMenu(true);
             // query、params模式路由传参数的标签页不在此处处理
             if (route && route.meta?.title) {
-              if (isAllEmpty(route.parentId) && route.meta?.backstage) {
-                // 此处为动态顶级路由（目录）
+              if (
+                isAllEmpty(route.parentId) &&
+                route.meta?.backstage &&
+                route.children?.length
+              ) {
+                // 此处为动态顶级路由（目录），取首个子页面加入标签页；无 children 的顶级单页（如个人中心 m_profile / m_myprofile）走 else 分支
                 const { path, name, meta } = route.children[0];
                 useMultiTagsStoreHook().handleTags("push", {
                   path,
@@ -215,7 +221,7 @@ router.beforeEach((to: ToRouteType, _from) => {
     }
   } else {
     if (to.path !== "/login") {
-      if (whiteList.indexOf(to.path) !== -1) {
+      if (whiteList.indexOf(to.path) !== -1 || publicRoutes.includes(to.path)) {
         return true;
       } else {
         removeToken();

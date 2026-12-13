@@ -10,7 +10,7 @@ PnWind 是一个 Go 后端框架，用来快速搭建企业中后台的用户管
 - **上手快。** 一个页面三个文件（控制器、服务、结构体），照着现成的页面写。接口地址、参数校验、权限、操作日志都按约定自动对上。
 - **性能好。** HTTP 层是 Fiber v3（fasthttp），数据库用 sqlx 手写 SQL、参数化查询。
 - **登录与鉴权。** JWT 登录，支持管理员（`user_type=1`）与普通用户（`user_type=2`）双通道隔离及双菜单分组（管理菜单 `menu_class=0`、用户菜单 `menu_class=1`），一个账号只能有一处登录，权限细到按钮，操作日志入库；可选配置 LDAP、OIDC 外部认证，支持本地管理员两步验证（TOTP）与 30 天受信浏览器。
-- **八个系统页面与双个人中心。** 基础设置、管理员、角色、菜单、部门、在线用户、操作日志、用户，以及管理员个人中心（两步验证、受信浏览器）与普通用户个人中心（资料、自助改密），带一套管理前端。
+- **八个系统页面与双个人中心。** 基础设置、管理员、角色、菜单、部门、在线用户、操作日志、用户，以及彻底隔离的管理员个人中心（个人资料与头像、登录密码与二次密码自助修改、两步验证、受信浏览器、绑定邮箱前端流程）与普通用户个人中心（个人资料与头像、登录密码与支付密码自助设置/修改、绑定邮箱前端流程），带一套管理前端。
 - **优雅退出。** 退出时等定时任务、后台协程和进行中的请求全部做完，不设超时。
 - **任务管理。** 按 cron 表达式定时执行的任务，和常驻的后台协程，都由内核管着。
 - **分区表管理。** 给按月分区的表提前建好后面几个月的分区，并自动清理过期按月分区（默认保留 6 个月，可按表调整或关闭），带一张演示表。
@@ -33,8 +33,8 @@ PnWind 是一个 Go 后端框架，用来快速搭建企业中后台的用户管
 | `main.go` | 装配清单：读配置、连数据库、挂中间件和路由、登记定时任务、启动 |
 | `core/` | 内核，只做基础设施，不知道业务的约定。说明见 [core/CORE.md](core/CORE.md) |
 | `syscore/` | 业务层的公共部分：页面注册和分发（`routers`）、登录校验和权限（`middleware`）、操作日志（`logutils`）、响应码和助手函数（`utils`）、WebSocket（`PnWebSocket`）、登录增强服务插件（`service/authservice`） |
-| `sysauth/` | 管理员登录与退出（本地/LDAP/OIDC/两步验证/受信浏览器）、管理员个人中心（`/sysauth/profile`）、普通用户登录（`/sysuser/auth`） |
-| `sysuser/` | 普通用户端受鉴权页面（目前含用户个人中心 `/sysuser/myprofile`，`menu_class = 1`） |
+| `sysauth/` | 管理员登录与退出（本地/LDAP/OIDC/两步验证/受信浏览器）、管理员个人中心（`/sysauth/profile`：资料/头像/登录与二次密码/两步验证/受信浏览器）、普通用户登录（`/sysuser/auth`） |
+| `sysuser/` | 普通用户端受鉴权页面（目前含用户个人中心 `/sysuser/myprofile`：资料/头像/登录与支付密码，`menu_class = 1`） |
 | `sysmgr/` | 八个系统页面；页面集中在 `sysmgr/00_registercontroller.go` 里注册 |
 | `sql/` | 建表（`0001_create_tables.sql`）、初始数据（`0002_seed_data.sql`） |
 | `conf/` | 配置文件 `dbconfig.json` |
@@ -131,7 +131,7 @@ _bin/
 
 ## 测试
 
-项目带 18 个单元测试包，运行全量测试：
+项目带 19 个单元测试包，运行全量测试：
 
 ```sh
 go test ./core ./core/database ./core/pnlibs ./core/pnlogrus ./core/pnamqp ./core/pnpartmgr ./core/pntask ./core/util ./core/validation ./syscore/... ./sysauth/... ./sysmgr/... ./sysuser/...

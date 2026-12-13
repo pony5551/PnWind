@@ -22,6 +22,7 @@ const props = withDefaults(defineProps<FormProps>(), {
     roles: [],
     avatar: "",
     dept_id: 0,
+    remark: "",
     deptOptions: [],
     roleOptions: []
   })
@@ -266,6 +267,21 @@ defineExpose({ getRef });
             active-text="启用"
             inactive-text="停用"
             :style="switchStyle"
+          />
+        </el-form-item>
+      </re-col>
+
+      <!-- 备注 -->
+      <re-col :value="24" :xs="24">
+        <el-form-item label="备注" prop="remark">
+          <el-input
+            v-model="newFormInline.remark"
+            type="textarea"
+            :rows="2"
+            :maxlength="2000"
+            show-word-limit
+            clearable
+            placeholder="请输入备注（选填）"
           />
         </el-form-item>
       </re-col>

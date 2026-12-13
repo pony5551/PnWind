@@ -6,6 +6,7 @@ import (
 	"github.com/pony5551/PnWind/core/pageservice"
 	"github.com/pony5551/PnWind/core/pncontext"
 	"github.com/pony5551/PnWind/sysauth/models"
+	sysmodels "github.com/pony5551/PnWind/sysmgr/models"
 
 	"github.com/jmoiron/sqlx"
 	pg "github.com/lib/pq"
@@ -23,13 +24,90 @@ type profileAccount struct {
 	TotpSecret string `db:"totp_secret"`
 }
 
+// profilePasswordAccount 管理员自助改密前需核对的最小字段集：身份来源与当前登录密码摘要。
+type profilePasswordAccount struct {
+	AuthSrc  string `db:"auth_src"`
+	Password string `db:"password"`
+}
+
 // Get 自己的资料
 func (c *ProfileService) Get(pnctx *pncontext.PnContext) (p models.Profile, err error) {
 	ctx, cancel := pnctx.DBContext()
 	defer cancel()
-	err = pnctx.DB.GetContext(ctx, &p, `select user_id, username, real_name, email, phone, auth_src, totp_secret <> '' as totp_on
+	err = pnctx.DB.GetContext(ctx, &p, `select user_id, username, real_name, avatar, email, phone, remark, auth_src,
+		totp_secret <> '' as totp_on, password2 <> '' as has_password2
 		from db_sys_admin where user_id=$1 and deleted_at is null`, pnctx.UserId())
 	return
+}
+
+// Edit 更新当前登录管理员本人的昵称（real_name）与简介（remark）；账号不存在或已删除返回 false。
+func (c *ProfileService) Edit(pnctx *pncontext.PnContext, realName, remark string) (bool, error) {
+	ctx, cancel := pnctx.DBContext()
+	defer cancel()
+	res, err := pnctx.DB.ExecContext(ctx,
+		"UPDATE db_sys_admin SET real_name=$1, remark=$2 WHERE user_id=$3 AND deleted_at IS NULL",
+		realName, remark, pnctx.UserId())
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// SetAvatar 更新当前登录管理员本人的头像（调用方须先经 utils.ValidateAvatar 校验）；账号不存在或已删除返回 false。
+func (c *ProfileService) SetAvatar(pnctx *pncontext.PnContext, avatar string) (bool, error) {
+	ctx, cancel := pnctx.DBContext()
+	defer cancel()
+	res, err := pnctx.DB.ExecContext(ctx,
+		"UPDATE db_sys_admin SET avatar=$1 WHERE user_id=$2 AND deleted_at IS NULL",
+		avatar, pnctx.UserId())
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// Logs 分页读取当前登录管理员本人的安全与操作日志（db_sys_logopt，强制限定 user_type=1 且 user_id=当前管理员）。
+func (c *ProfileService) Logs(pnctx *pncontext.PnContext, params models.ProfileLogSearchParams) (models.ProfileLogPage, error) {
+	page := params.CurrentPage
+	if page <= 0 {
+		page = 1
+	}
+	size := params.PageSize
+	if size <= 0 {
+		size = 10
+	}
+	if size > 100 {
+		size = 100
+	}
+	offset := (page - 1) * size
+	userId := pnctx.UserId()
+
+	out := models.ProfileLogPage{
+		List:        []models.ProfileLogItem{},
+		PageSize:    size,
+		CurrentPage: page,
+	}
+	ctx, cancel := pnctx.DBContext()
+	defer cancel()
+	if err := pnctx.DB.GetContext(ctx, &out.Total,
+		"SELECT COUNT(*) FROM db_sys_logopt WHERE user_type=$1 AND user_id=$2",
+		sysmodels.UserTypeAdmin, userId); err != nil {
+		return out, err
+	}
+	if out.Total == 0 {
+		return out, nil
+	}
+	if err := pnctx.DB.SelectContext(ctx, &out.List,
+		`SELECT id, type, events, details, ip, created_at
+		 FROM db_sys_logopt
+		 WHERE user_type=$1 AND user_id=$2
+		 ORDER BY id DESC LIMIT $3 OFFSET $4`,
+		sysmodels.UserTypeAdmin, userId, size, offset); err != nil {
+		return out, err
+	}
+	return out, nil
 }
 
 // Account 自己的用户名、来源、两步验证密钥
@@ -38,6 +116,59 @@ func (c *ProfileService) Account(pnctx *pncontext.PnContext) (a profileAccount, 
 	defer cancel()
 	err = pnctx.DB.GetContext(ctx, &a, "select username, auth_src, totp_secret from db_sys_admin where user_id=$1 and deleted_at is null", pnctx.UserId())
 	return
+}
+
+// PasswordAccount 读取当前登录管理员的身份来源与当前登录密码摘要；账号不存在或已逻辑删除返回 sql.ErrNoRows。
+func (c *ProfileService) PasswordAccount(pnctx *pncontext.PnContext) (a profilePasswordAccount, err error) {
+	ctx, cancel := pnctx.DBContext()
+	defer cancel()
+	err = pnctx.DB.GetContext(ctx, &a,
+		"SELECT auth_src, password FROM db_sys_admin WHERE user_id=$1 AND deleted_at IS NULL",
+		pnctx.UserId())
+	return
+}
+
+// SetPassword 在单事务内按 CAS 条件更新当前登录管理员的登录密码和/或二次密码：
+//   - 仅当库内仍为本地账号（auth_src=”）、未删除且当前登录密码摘要仍等于 oldStored 时才更新，防止并发重置覆写；
+//   - 仅当本次确实修改了登录密码（newPwdHash 非空）时，同步将 must_change_pwd 置为 false 并清空本人全部 db_sys_trusted 受信浏览器；
+//   - 仅修改二次密码（newPwdHash 为空）时，保留 must_change_pwd 与 db_sys_trusted 不变；
+//   - 不删除当前在线令牌（db_sys_tokenlist），改完后本人当前登录态继续有效。
+func (c *ProfileService) SetPassword(pnctx *pncontext.PnContext, oldStored, newPwdHash, newPwd2Hash string) (bool, error) {
+	userId := pnctx.UserId()
+	ctx, cancel := pnctx.DBContext()
+	defer cancel()
+	updated := false
+	err := pnctx.Tx(func(tx *sqlx.Tx) error {
+		res, err := tx.ExecContext(ctx, `UPDATE db_sys_admin
+			SET password        = COALESCE(NULLIF($1, ''), password),
+			    password2       = COALESCE(NULLIF($2, ''), password2),
+			    must_change_pwd = CASE WHEN $1 <> '' THEN false ELSE must_change_pwd END
+			WHERE user_id = $3
+			  AND auth_src = ''
+			  AND password = $4
+			  AND deleted_at IS NULL`, newPwdHash, newPwd2Hash, userId, oldStored)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return nil
+		}
+		updated = true
+		if newPwdHash != "" {
+			if _, err := tx.ExecContext(ctx, "DELETE FROM db_sys_trusted WHERE user_id=$1", userId); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return updated, nil
 }
 
 // EnableTotp 存上两步验证的密钥。只在本地账号、而且还没开的时候存：已经开了的要先关（关要验现在的验证码），

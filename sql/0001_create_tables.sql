@@ -27,6 +27,7 @@ CREATE TABLE db_sys_admin (
     totp_secret   varchar(64)  NOT NULL DEFAULT '',    -- 两步验证的密钥（base32）；空串表示没有开
     auth_src      varchar(16)  NOT NULL DEFAULT '',    -- 账号的来源：空串本地，ldap、oidc 是第一次外部登录时建的
     ext_id        varchar(255) NOT NULL DEFAULT '',    -- 外部账号的标识：LDAP 的 DN、OIDC 的 sub；本地账号是空串
+    remark        text         NOT NULL DEFAULT '',    -- 备注
     CONSTRAINT db_sys_admin_pkey PRIMARY KEY (id),
     CONSTRAINT db_sys_admin_user_id_key UNIQUE (user_id),
     CONSTRAINT db_sys_admin_username_key UNIQUE (username)
@@ -56,6 +57,7 @@ COMMENT ON COLUMN db_sys_admin.deleted_at IS '删除时间，NULL 表示没有�
 COMMENT ON COLUMN db_sys_admin.totp_secret IS '两步验证的密钥（base32），空串表示没有开';
 COMMENT ON COLUMN db_sys_admin.auth_src IS '账号的来源：空串本地，ldap，oidc';
 COMMENT ON COLUMN db_sys_admin.ext_id IS '外部账号的标识：LDAP 的 DN、OIDC 的 sub';
+COMMENT ON COLUMN db_sys_admin.remark IS '备注';
 
 -- 受信浏览器：开了两步验证的账号登录时勾了"信任这个浏览器"，30 天内在这个浏览器上登录不用再输验证码。
 -- 浏览器的 cookie td 里是一个随机值，这里只存它的 sha256，库里的内容拿去也冒充不了。
@@ -302,6 +304,7 @@ CREATE TABLE db_sys_users (
     created_at     timestamptz   NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at     timestamptz   NOT NULL DEFAULT CURRENT_TIMESTAMP,
     deleted_at     timestamptz,                           -- NULL 表示没有删除
+    avatar         text          NOT NULL DEFAULT '',     -- 头像
     CONSTRAINT db_sys_users_pkey PRIMARY KEY (id),
     CONSTRAINT db_sys_users_user_id_key UNIQUE (user_id),
     CONSTRAINT db_sys_users_email_key UNIQUE (email),
@@ -331,6 +334,7 @@ COMMENT ON COLUMN db_sys_users.created_ip IS '创建时的ip';
 COMMENT ON COLUMN db_sys_users.created_at IS '创建时间';
 COMMENT ON COLUMN db_sys_users.updated_at IS '修改时间';
 COMMENT ON COLUMN db_sys_users.deleted_at IS '删除时间，NULL 表示没有删除';
+COMMENT ON COLUMN db_sys_users.avatar IS '头像';
 
 -- 分区表演示：一张按月分区的表，给分区管理器（core/pnpartmgr）做演示用。
 -- 分区表没有自增的 id：第一列是单号（雪花 ID，由程序给），created_at 记创建的时刻，

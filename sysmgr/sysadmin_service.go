@@ -89,7 +89,7 @@ func (c *SysAdminService) ReadList(pnctx *pncontext.PnContext, dataRoot *SysAdmi
 
 	// 查询列表
 	strSQL := "SELECT id, user_id, username, real_name, gender, avatar, dept_id, " +
-		"roles, phone, email, status, created_at, deleted_at " +
+		"roles, phone, email, status, remark, created_at, deleted_at " +
 		"FROM db_sys_admin" + strWhere +
 		" ORDER BY id DESC LIMIT :pageSize OFFSET :offset"
 	rows, err := pnctx.DB.NamedQueryContext(ctx, strSQL, dbParams)
@@ -166,10 +166,10 @@ func (c *SysAdminService) Insert(pnctx *pncontext.PnContext, form *models.SysAdm
 		_, err = tx.ExecContext(ctx,
 			`INSERT INTO db_sys_admin
 			(id, roles, user_id, username, real_name, gender, password,
-			 phone, email, status, avatar, dept_id, created_ip)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+			 phone, email, status, avatar, dept_id, remark, created_ip)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
 			nextId, pg.Array(roles), userId, form.Username, form.RealName, form.Gender, storedHash,
-			form.Phone, form.Email, form.Status, form.Avatar, form.DeptId, pnctx.IP(),
+			form.Phone, form.Email, form.Status, form.Avatar, form.DeptId, form.Remark, pnctx.IP(),
 		)
 		return c.dupErr(err)
 	})
@@ -263,11 +263,11 @@ func (c *SysAdminService) Update(pnctx *pncontext.PnContext, form *models.SysAdm
 			`UPDATE db_sys_admin SET
 			 username=$1, real_name=$2, gender=$3,
 			 phone=$4, email=$5, status=$6,
-			 roles=$7, avatar=$8, dept_id=$9
-			 WHERE id=$10`,
+			 roles=$7, avatar=$8, dept_id=$9, remark=$10
+			 WHERE id=$11`,
 			form.Username, form.RealName, form.Gender,
 			form.Phone, form.Email, form.Status,
-			pg.Array(roles), form.Avatar, form.DeptId,
+			pg.Array(roles), form.Avatar, form.DeptId, form.Remark,
 			form.Id,
 		)
 		if err = c.dupErr(err); err != nil {

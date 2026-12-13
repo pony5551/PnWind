@@ -154,6 +154,20 @@ export function isUserLogin(): boolean {
   );
 }
 
+/** 局部更新当前登录人的头像/昵称/用户名（同步写 Pinia 与 localStorage，刷新页面后仍保持一致） */
+export function patchUserInfo(
+  patch: Partial<Pick<DataInfo<number>, "avatar" | "nickname" | "username">>
+) {
+  const store = useUserStoreHook();
+  if (patch.avatar !== undefined) store.SET_AVATAR(patch.avatar);
+  if (patch.nickname !== undefined) store.SET_NICKNAME(patch.nickname);
+  if (patch.username !== undefined) store.SET_USERNAME(patch.username);
+  const saved = storageLocal().getItem<DataInfo<number>>(userKey);
+  if (saved) {
+    storageLocal().setItem(userKey, { ...saved, ...patch });
+  }
+}
+
 /** 删除`token`以及key值为`user-info`的localStorage信息 */
 export function removeToken() {
   storageLocal().removeItem(TokenKey);

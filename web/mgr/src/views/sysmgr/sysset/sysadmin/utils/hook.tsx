@@ -162,6 +162,12 @@ export function useAdmin(tableRef: Ref, treeRef: Ref) {
       )
     },
     {
+      label: "备注",
+      prop: "remark",
+      minWidth: 160,
+      showOverflowTooltip: true
+    },
+    {
       label: "删除标记",
       prop: "deleted_at",
       width: 90,
@@ -329,6 +335,7 @@ export function useAdmin(tableRef: Ref, treeRef: Ref) {
           roles: row?.roles ? [...row.roles] : [],
           avatar: row?.avatar ?? "",
           dept_id: row?.dept_id ?? 0,
+          remark: row?.remark ?? "",
           deptOptions: treeData.value,
           roleOptions: roleOptions.value
         } as FormItemProps

@@ -1,18 +1,17 @@
+<!-- 普通用户个人中心页（菜单 m_myprofile，独立调用 /web/sysuser/myprofile/*）：合并账户设置，顶部按标签页划分个人信息、偏好设置与安全设置 -->
 <script setup lang="ts">
-import md5 from "md5";
-import dayjs from "dayjs";
-import { ref, reactive, onMounted } from "vue";
-import type { FormInstance, FormRules } from "element-plus";
+import { ref, onMounted } from "vue";
 import { message } from "@/utils/message";
 import { hasAuth } from "@/router/utils";
-import { deviceDetection } from "@pureadmin/utils";
+import { patchUserInfo } from "@/utils/auth";
 import {
   type MyProfileInfo,
-  actMyProfileGet,
-  actMyProfilePassword
+  actMyProfileGet
 } from "@/api/sysuser/myprofile";
+import ProfileTab from "./components/ProfileTab.vue";
+import PreferencesTab from "./components/PreferencesTab.vue";
+import SecurityTab from "./components/SecurityTab.vue";
 
-// 用户（「用户管理」里的用户）的个人中心：看自己的资料、改登录密码
 defineOptions({
   name: "m_myprofile"
 });
@@ -20,171 +19,79 @@ defineOptions({
 // 按钮权限：进页面时按当前路由判一次（页面会被缓存，之后当前路由可能已经是别的页面）
 const auth = {
   get: hasAuth("m_myprofile:get"),
-  password: hasAuth("m_myprofile:password")
+  edit: hasAuth("m_myprofile:edit"),
+  setavatar: hasAuth("m_myprofile:setavatar"),
+  password: hasAuth("m_myprofile:password"),
+  payPassword: hasAuth("m_myprofile:paypassword")
 };
 
-const fmtTime = (t?: string | null) =>
-  t ? dayjs(t).format("YYYY-MM-DD HH:mm:ss") : "-";
-
-/** 用户类型：1 个人、2 个体户、3 企业 */
-const typeNames = { 1: "个人", 2: "个体户", 3: "企业" };
-
+const activeTab = ref("profile");
 const info = ref<MyProfileInfo | null>(null);
 
 async function loadInfo() {
+  if (!auth.get) return;
   const res = await actMyProfileGet({}).catch(() => null);
   if (res?.code === 0) {
     info.value = res.data ?? null;
+    if (info.value) {
+      patchUserInfo({
+        avatar: info.value.avatar ?? "",
+        nickname: info.value.name ?? "",
+        username: info.value.name ?? ""
+      });
+    }
   } else {
     message(res?.message || "获取资料失败", { type: "error" });
   }
 }
 
-// ─── 修改登录密码 ───────────────────────────────────────────────────────────
-const pwdFormRef = ref<FormInstance>();
-const saving = ref(false);
-const pwdForm = reactive({
-  old_password: "",
-  new_password: "",
-  confirm_password: ""
-});
-
-/** 新密码的规则照「用户管理」页重置密码的：6-255 个字符 */
-const pwdRules: FormRules = {
-  old_password: [{ required: true, message: "请输入原密码", trigger: "blur" }],
-  new_password: [
-    { required: true, message: "请输入新密码", trigger: "blur" },
-    { min: 6, max: 255, message: "密码长度为6-255个字符", trigger: "blur" }
-  ],
-  confirm_password: [
-    { required: true, message: "请再输一次新密码", trigger: "blur" },
-    {
-      validator: (_rule, value, callback) => {
-        if (value !== pwdForm.new_password) {
-          callback(new Error("两次输入的新密码不一样"));
-        } else {
-          callback();
-        }
-      },
-      trigger: "blur"
-    }
-  ]
-};
-
-function onSavePassword() {
-  pwdFormRef.value?.validate(async valid => {
-    if (!valid || saving.value) return;
-    saving.value = true;
-    try {
-      // 和登录一样，三重 md5 之后再提交
-      const res = await actMyProfilePassword({
-        old_password: md5(md5(md5(pwdForm.old_password))),
-        new_password: md5(md5(md5(pwdForm.new_password)))
-      }).catch(() => null);
-      if (res?.code === 0) {
-        message(res.message || "密码已修改", { type: "success" });
-        pwdFormRef.value?.resetFields();
-      } else {
-        // 原密码不正确（-90002）、错太多（-10041）等，显示后端的 message
-        message(res?.message || "修改密码失败", { type: "error" });
-      }
-    } finally {
-      saving.value = false;
-    }
-  });
-}
-
 onMounted(() => {
-  if (auth.get) loadInfo();
+  loadInfo();
 });
 </script>
 
 <template>
   <div class="main">
-    <el-card v-if="auth.get" shadow="never" class="mb-2">
-      <template #header>
-        <span class="font-medium">我的资料</span>
-      </template>
-      <el-descriptions :column="deviceDetection() ? 1 : 2" border>
-        <el-descriptions-item label="编号">
-          {{ info?.user_id || "-" }}
-        </el-descriptions-item>
-        <el-descriptions-item label="名称">
-          {{ info?.name || "-" }}
-        </el-descriptions-item>
-        <el-descriptions-item label="类型">
-          {{ info ? (typeNames[info.type] ?? "-") : "-" }}
-        </el-descriptions-item>
-        <el-descriptions-item label="邮箱">
-          {{ info?.email || "-" }}
-        </el-descriptions-item>
-        <el-descriptions-item label="手机号">
-          {{ info?.phone || "-" }}
-        </el-descriptions-item>
-        <el-descriptions-item label="注册时间">
-          {{ fmtTime(info?.created_at) }}
-        </el-descriptions-item>
-        <el-descriptions-item label="最近登录时间">
-          {{ fmtTime(info?.last_login_at) }}
-        </el-descriptions-item>
-        <el-descriptions-item label="最近登录地址">
-          {{ info?.last_login_ip || "-" }}
-        </el-descriptions-item>
-      </el-descriptions>
-    </el-card>
-
-    <el-card v-if="auth.password" shadow="never" class="mb-2">
-      <template #header>
-        <span class="font-medium">修改登录密码</span>
-      </template>
-      <el-form
-        ref="pwdFormRef"
-        :model="pwdForm"
-        :rules="pwdRules"
-        label-width="120px"
-        class="max-w-130"
-      >
-        <el-form-item label="原密码" prop="old_password">
-          <el-input
-            v-model="pwdForm.old_password"
-            type="password"
-            show-password
-            clearable
-            autocomplete="current-password"
-            placeholder="请输入原密码"
+    <el-card shadow="never" class="profile-card">
+      <el-tabs v-model="activeTab" class="profile-tabs">
+        <el-tab-pane label="个人信息" name="profile">
+          <ProfileTab
+            :profile="info"
+            :can-get="auth.get"
+            :can-edit="auth.edit"
+            :can-set-avatar="auth.setavatar"
+            @updated="loadInfo"
           />
-        </el-form-item>
-        <el-form-item label="新密码" prop="new_password">
-          <el-input
-            v-model="pwdForm.new_password"
-            type="password"
-            show-password
-            clearable
-            autocomplete="new-password"
-            placeholder="6-255 个字符"
+        </el-tab-pane>
+        <el-tab-pane label="偏好设置" name="preferences" lazy>
+          <PreferencesTab />
+        </el-tab-pane>
+        <el-tab-pane label="安全设置" name="security" lazy>
+          <SecurityTab
+            :profile="info"
+            :can-password="auth.password"
+            :can-pay-password="auth.payPassword"
+            @updated="loadInfo"
           />
-        </el-form-item>
-        <el-form-item label="再输一次新密码" prop="confirm_password">
-          <el-input
-            v-model="pwdForm.confirm_password"
-            type="password"
-            show-password
-            clearable
-            autocomplete="new-password"
-            placeholder="请再输一次新密码"
-          />
-        </el-form-item>
-        <el-form-item>
-          <el-button type="primary" :loading="saving" @click="onSavePassword">
-            修改密码
-          </el-button>
-        </el-form-item>
-      </el-form>
+        </el-tab-pane>
+      </el-tabs>
     </el-card>
   </div>
 </template>
 
 <style lang="scss" scoped>
+.profile-card {
+  :deep(.el-card__body) {
+    padding-top: 8px;
+  }
+}
+
+.profile-tabs {
+  :deep(.el-tabs__header) {
+    margin-bottom: 16px;
+  }
+}
+
 .main-content {
   margin: 12px 24px !important;
 }

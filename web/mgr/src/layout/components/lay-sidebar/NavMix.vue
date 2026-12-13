@@ -13,7 +13,6 @@ import LaySidebarExtraIcon from "../lay-sidebar/components/SidebarExtraIcon.vue"
 import LaySidebarFullScreen from "../lay-sidebar/components/SidebarFullScreen.vue";
 
 import GlobalizationIcon from "@/assets/svg/globalization.svg?component";
-import AccountSettingsIcon from "~icons/ri/user-settings-line";
 import ProfileIcon from "~icons/ri/account-circle-line";
 import LogoutCircleRLine from "~icons/ri/logout-circle-r-line";
 import Setting from "~icons/ri/settings-3-line";
@@ -33,7 +32,6 @@ const {
   userAvatar,
   getDivStyle,
   avatarsStyle,
-  toAccountSettings,
   profileRoute,
   toProfile,
   getDropdownItemStyle,
@@ -46,7 +44,10 @@ function getDefaultActive(routePath) {
   const parentRoutes = getParentPaths(routePath, wholeMenus)[0];
   defaultActive.value = !isAllEmpty(route.meta?.activePath)
     ? route.meta.activePath
-    : findRouteByPath(parentRoutes, wholeMenus)?.children[0]?.path;
+    : parentRoutes
+      ? (findRouteByPath(parentRoutes, wholeMenus)?.children?.[0]?.path ??
+        routePath)
+      : routePath;
 }
 
 onMounted(() => {
@@ -148,18 +149,11 @@ watch(
           <p v-if="username" class="dark:text-white">{{ username }}</p>
         </span>
         <template #dropdown>
-          <el-dropdown-item v-if="profileRoute" @click="toProfile">
-            <IconifyIconOffline :icon="ProfileIcon" style="margin: 5px" />
-            个人中心
-          </el-dropdown-item>
-          <el-dropdown-item @click="toAccountSettings">
-            <IconifyIconOffline
-              :icon="AccountSettingsIcon"
-              style="margin: 5px"
-            />
-            {{ t("buttons.pureAccountSettings") }}
-          </el-dropdown-item>
           <el-dropdown-menu class="logout">
+            <el-dropdown-item v-if="profileRoute" @click="toProfile">
+              <IconifyIconOffline :icon="ProfileIcon" style="margin: 5px" />
+              个人中心
+            </el-dropdown-item>
             <el-dropdown-item @click="logout">
               <IconifyIconOffline
                 :icon="LogoutCircleRLine"

@@ -95,7 +95,7 @@ func (c *LoginCont) signIn(pnctx *pncontext.PnContext, user *models.SysUser, men
 	writeAuthAudit(pnctx, sysmodels.UserTypeUser, user.UserId, "login", "用户登录[成功]", ip)
 
 	return fiber.Map{
-		"avatar":       "",
+		"avatar":       user.Avatar,
 		"userid":       user.UserId,
 		"username":     user.Name, // 用户没有登录名：页面右上角显示的是他的名称
 		"nickname":     user.Name,

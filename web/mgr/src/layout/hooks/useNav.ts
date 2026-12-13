@@ -110,10 +110,6 @@ export function useNav() {
     emitter.emit("openPanel");
   }
 
-  function toAccountSettings() {
-    router.push({ name: "AccountSettings" });
-  }
-
   /** 个人中心页：路由由后端菜单生成（菜单行的 name 是 m_profile，用户菜单里是 m_myprofile；登录的人只会有其中一个），
    *  菜单里没有这一页时为 undefined，入口不显示 */
   const profileRoute = computed(() =>
@@ -135,7 +131,10 @@ export function useNav() {
   }
 
   function resolvePath(route) {
-    if (!route.children) return console.error(errorInfo);
+    // 顶级单页菜单（如个人中心 m_profile / m_myprofile）无 children，直接返回自身路径
+    if (!route?.children?.length) {
+      return route?.path || console.error(errorInfo);
+    }
     const httpReg = /^http(s?):\/\//;
     const routeChildPath = route.children[0]?.path;
     if (httpReg.test(routeChildPath)) {
@@ -186,7 +185,6 @@ export function useNav() {
     userAvatar,
     avatarsStyle,
     tooltipEffect,
-    toAccountSettings,
     profileRoute,
     toProfile,
     getDropdownItemStyle,

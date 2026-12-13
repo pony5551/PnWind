@@ -16,6 +16,7 @@ type LoginForm struct {
 type SysUser struct {
 	UserId   string         `db:"user_id"`
 	Name     string         `db:"name"`
+	Avatar   string         `db:"avatar"`
 	Password string         `db:"password"` // bcrypt 慢哈希或升级前的 32 位 MD5；空串表示未设密码，登不上
 	Roles    pg.StringArray `db:"roles"`
 	Status   int16          `db:"status"` // 0 待审核，1 正常，2 冻结，3 注销

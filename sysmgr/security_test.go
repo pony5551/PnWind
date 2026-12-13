@@ -121,9 +121,15 @@ func TestAdminStrongTypedFormBinding(t *testing.T) {
 	}
 
 	var addForm models.SysAdminForm
-	// gender 支持前端 -1（未设置）、0、1、2
-	if err := validation.Bind([]byte(`{"username":"测试","gender":-1,"status":1}`), &addForm); err != nil {
-		t.Fatalf("合法 SysAdminForm（gender=-1）不应失败: %v", err)
+	// gender 支持前端 -1（未设置）、0、1、2；remark 可选且上限 2000 字符
+	if err := validation.Bind([]byte(`{"username":"测试","gender":-1,"status":1,"remark":"值班运维管理员"}`), &addForm); err != nil {
+		t.Fatalf("合法 SysAdminForm（gender=-1, remark）不应失败: %v", err)
+	}
+	if addForm.Remark != "值班运维管理员" {
+		t.Fatalf("SysAdminForm.Remark 绑定值异常: %q", addForm.Remark)
+	}
+	if err := validation.Bind([]byte(`{"username":"测试","gender":-1,"status":1,"remark":"`+strings.Repeat("a", 2001)+`"}`), &addForm); err == nil {
+		t.Fatal("超长 remark（>2000）应当被拒绝")
 	}
 	if err := validation.Bind([]byte(`{"username":"测试","gender":9,"status":1}`), &addForm); err == nil {
 		t.Fatal("非法 gender=9 应当被拒绝")

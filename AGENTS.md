@@ -37,9 +37,9 @@ PnWind：Go 中后台用户管理框架（Fiber v3 · sqlx · PostgreSQL），�
 | `syscore/logutils/` | 操作日志入库 |
 | `syscore/utils/` | 响应码（`mgr_define.go`）、统一的错误出口（`ErrorHandler`）、页面常用的助手函数 |
 | `syscore/PnWebSocket/` | WebSocket（`/ws`，仅限管理员 `user_type=1` 接入） |
-| `syscore/service/authservice/` | 登录增强核心与服务插件：LDAP/OIDC 外部认证、TOTP 两步验证、受信浏览器登记与过期清理、管理员与用户登录限流及普通用户登录核对（`CheckLogin`） |
-| `sysauth/` | 管理员登录/退出（本地/LDAP/OIDC/TOTP/受信浏览器）、管理员个人中心（`/sysauth/profile`）、普通用户登录（`/sysuser/auth`） |
-| `sysuser/` | 普通用户端页面（用户个人中心 `/sysuser/myprofile`，`menu_class = 1`），注册在 `00_registercontroller.go` |
+| `syscore/service/authservice/` | 登录增强核心与服务插件：LDAP/OIDC 外部认证、TOTP 两步验证、受信浏览器登记与过期清理、管理员与用户登录/改密/支付密码独立限流及普通用户登录核对（`CheckLogin`） |
+| `sysauth/` | 管理员登录/退出（本地/LDAP/OIDC/TOTP/受信浏览器）、管理员个人中心（`/sysauth/profile`：资料、头像、登录与二次密码、TOTP、受信浏览器）、普通用户登录（`/sysuser/auth`） |
+| `sysuser/` | 普通用户端页面（用户个人中心 `/sysuser/myprofile`：资料、头像、登录与支付密码，`menu_class = 1`），注册在 `00_registercontroller.go` |
 | `sysmgr/` | 八个系统页面：`<页面>_controller.go`、`<页面>_service.go`，结构体在 `sysmgr/models/<页面>_model.go`，注册在 `00_registercontroller.go` |
 | `sql/` | `0001_create_tables.sql` 建表，`0002_seed_data.sql` 初始数据，`upgrade_<日期>_<表名>.sql` 升级脚本 |
 | `conf/` | 配置文件 `dbconfig.json`。运行时用的那一份里有数据库口令和签名密钥：内容不要输出，不要复制到别处 |
@@ -61,7 +61,7 @@ PnWind：Go 中后台用户管理框架（Fiber v3 · sqlx · PostgreSQL），�
 | `go build ./...` | 只检查编不编得过。交出去之前三个系统都要过：`GOOS` 设成 `windows`、`linux`、`darwin` 各编一遍（加 `CGO_ENABLED=0`） |
 | `gofmt -l <改过的文件>` | 检查格式，应当没有输出 |
 | `go vet <改过的包>` | 静态检查，连测试文件一起 |
-| `go test ./core ./core/database ./core/pnlibs ./core/pnlogrus ./core/pnamqp ./core/pnpartmgr ./core/pntask ./core/util ./core/validation ./syscore/... ./sysauth/... ./sysmgr/... ./sysuser/...` | 全量单元测试（18 个测试包）。连数据库的要设 `PNWIND_TEST_DSN`，没设时自动跳过。不要写成 `./core/...`：第三方库的副本 `core/validation/govalidator` 自己的测试代码过不了 `go test` 自带的 `go vet` 检查，会显示失败 |
+| `go test ./core ./core/database ./core/pnlibs ./core/pnlogrus ./core/pnamqp ./core/pnpartmgr ./core/pntask ./core/util ./core/validation ./syscore/... ./sysauth/... ./sysmgr/... ./sysuser/...` | 全量单元测试（19 个测试包）。连数据库的要设 `PNWIND_TEST_DSN`，没设时自动跳过。不要写成 `./core/...`：第三方库的副本 `core/validation/govalidator` 自己的测试代码过不了 `go test` 自带的 `go vet` 检查，会显示失败 |
 | `pnpm install`、`pnpm build`（在 `web/mgr/` 里） | 构建前端，产物在 `web/mgr/dist/mgr`，复制成 `_bin/public/mgr`（访问地址 `/mgr/`） |
 | `pnpm dev`（在 `web/mgr/` 里） | 前端开发服务器，8848 端口，`/web` 开头的请求转给 `http://127.0.0.1:9001` |
 
@@ -80,7 +80,7 @@ PnWind：Go 中后台用户管理框架（Fiber v3 · sqlx · PostgreSQL），�
 - **控制器**（`<页面>_controller.go`）：结构体内嵌 `controller.ControllerBase`。一个操作一个方法 `Page_<act>(pnctx *pncontext.PnContext) error`，act 是方法名去掉 `Page_` 再转成小写。方法里必须用强类型表单结构体配合 `pnctx.Bind(&表单)` 取参数并校验，严禁直接绑定 `map[string]any` 或将数据库实体结构体裸绑入库；成功 `pnctx.RespOK(数据, 提示)`，业务上不行 `pnctx.RespErr(错误码, 提示)`（错误码一律为负数，参见 `syscore/utils/mgr_define.go`）；别的错误直接 `return err`，由统一的错误出口转成响应、记日志。删除类操作（物理删除）先看 `core.GConfig.OpenDataDelete`。列表没有数据时返回 `[]`，不返回 `null`。
 - **注册**：`routers.RegisterController(core.GConfig, "web", 页面地址, 控制器)`；不用登录的页面用 `routers.RegisterPublicController`。接口地址是 `/web<页面地址>/<act>`，**默认仅允许 POST**；确需允许 GET 的只读接口须链式调用 `.AllowGet("act名")`，非白名单 GET 返回 `405`。不同路径的页面末段名称（`path.Base`）不可碰撞，否则启动期直接 panic。控制器写了 `PageMain` 方法时，这个页面的请求全部交给它，不按 act 分。
 - **权限**：每个 act 要在菜单表 `db_sys_menus` 里有一行按钮（`menu_type = 3`，`name` 是 `m_<页面地址的最后一段>:<act>`，`menu_class` 为 `0` 管理菜单或 `1` 用户菜单），没有的话登录校验回 `-30001` 未配置权限。这一行的 `loged` 为真才记操作日志。鉴权先核对 `menu_class` 与登录身份是否匹配（`user_type = 1` 管理员仅可访问 `menu_class = 0`，`user_type = 2` 普通用户仅可访问 `menu_class = 1`，超级管理员也不例外），再核对个人权限：超级管理员（`user_type = 1` 且 `user_id` 是 `superadmin` 的账号，不是角色 `r_AdminSuper`）之外的人，菜单权限里要有这个 `name`，否则回 `-30002`；菜单权限在登录时由账号的各个角色合起来，改了角色权限、改密、禁用或踢下线时会立即清理受影响账号的令牌并断开在线 WebSocket。取主菜单（`/web/sysmgr/sysset/sysmenus/getmainmenu`）、取公开系统参数（`/web/sysmgr/sysset/sysconfigs/getsysconfig`，仅返回 `sys.*`/`web.*` 白名单分组）例外，登录了就能调，参数表里仍不要放口令、密钥。主菜单只给登录者所属菜单分组内有权限的菜单：页面行或它下面某个按钮的 `name` 在菜单权限里，这个页面就给；目录要下面有给出去的菜单才给；`meta.auths` 只放有权限的按钮；`meta.roles` 按分组分别输出 `r_Admin` / `r_Users`；超级管理员在管理菜单组全给。新加的页面要在角色管理里给角色勾上，不然只有超级管理员看得到。手写 SQL 加菜单行时每一列都要给值（照 `0002` 的写法）：哪一列是 NULL，所有人的菜单都读不出来。
-- **前端**：照部门管理写。管理端页面文件放在 `web/mgr/src/views/sysmgr/<组>/<页面>/`（`index.vue`、`form.vue`、`utils/`），接口文件是 `web/mgr/src/api/sysmgr/<组>/<页面>.ts`，接口地址常量加在 `web/mgr/src/api/sysmgr/sysmgr_define.ts` 里（管理员个人中心在 `web/mgr/src/views/sysauth/profile/`）；用户端页面文件放在 `web/mgr/src/views/sysuser/<页面>/`（如 `myprofile/`），接口文件在 `web/mgr/src/api/sysuser/`，接口地址常量加在 `web/mgr/src/api/sysuser/sysuser_define.ts` 里；请求地址都是常量后接 `/<act>`。菜单表里页面那一行的 `path` 就是页面文件的位置（部门管理是 `/sysmgr/sysset/sysdept/index`，对应 `web/mgr/src/views/sysmgr/sysset/sysdept/index.vue`）；`index.vue` 里 `defineOptions` 的 `name` 要和菜单这一行的 `name` 一样（`m_sysdept`）。管理前端构建到 `web/mgr/dist/mgr`，部署在 `_bin/public/mgr/`，访问路径为 `/mgr/`。
+- **前端**：照部门管理写。管理端页面文件放在 `web/mgr/src/views/sysmgr/<组>/<页面>/`（`index.vue`、`form.vue`、`utils/`），接口文件是 `web/mgr/src/api/sysmgr/<组>/<页面>.ts`，接口地址常量加在 `web/mgr/src/api/sysmgr/sysmgr_define.ts` 里（管理员个人中心在 `web/mgr/src/views/sysauth/profile/`，合并了账户设置，顶部按「个人信息 / 偏好设置 / 安全设置」分标签页）；用户端页面文件放在 `web/mgr/src/views/sysuser/<页面>/`（如 `myprofile/`，同结构 3 标签页，与管理员端完全独立），接口文件在 `web/mgr/src/api/sysuser/`，接口地址常量加在 `web/mgr/src/api/sysuser/sysuser_define.ts` 里；请求地址都是常量后接 `/<act>`。登录密码与管理员二次密码前端一律做 3 重 MD5 后提交，普通用户支付（资金）密码前端做 5 重 MD5 后提交，服务端统一经 bcrypt 慢哈希落库。菜单表里页面那一行的 `path` 就是页面文件的位置（部门管理是 `/sysmgr/sysset/sysdept/index`，对应 `web/mgr/src/views/sysmgr/sysset/sysdept/index.vue`）；`index.vue` 里 `defineOptions` 的 `name` 要和菜单这一行的 `name` 一样（`m_sysdept`）。免登录公开确认页（如 `/sysauth/verify-email`、`/sysuser/verify-email`）注册在 `remaining.ts` 并在 `router/index.ts` 的 `publicRoutes` 放行。管理前端构建到 `web/mgr/dist/mgr`，部署在 `_bin/public/mgr/`，访问路径为 `/mgr/`。
 
 ## 数据库
 

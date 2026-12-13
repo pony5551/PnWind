@@ -17,6 +17,7 @@ export interface FormItemProps {
   roles: string[]; // 角色code数组
   avatar: string; // base64 头像
   dept_id: number; // 所属部门id，0=未设置
+  remark: string; // 备注
   deptOptions?: any[];
   roleOptions?: RoleOption[];
 }

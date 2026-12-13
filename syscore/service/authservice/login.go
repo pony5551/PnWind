@@ -127,7 +127,7 @@ func findUser(ctx context.Context, db *sqlx.DB, account string) (*models.SysUser
 // findUsers 按条件 cond 找没删除的用户，最多取两个（够分清是不是只有一个）。cond 只是上面写死的两种，值一律走参数
 func findUsers(ctx context.Context, db *sqlx.DB, cond string, args ...any) ([]models.SysUser, error) {
 	var list []models.SysUser
-	err := db.SelectContext(ctx, &list, "select user_id, name, password, roles, status from db_sys_users where ("+cond+
+	err := db.SelectContext(ctx, &list, "select user_id, name, avatar, password, roles, status from db_sys_users where ("+cond+
 		") and deleted_at is null limit 2", args...)
 	return list, err
 }

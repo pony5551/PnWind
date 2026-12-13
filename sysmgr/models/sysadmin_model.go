@@ -19,6 +19,7 @@ type SysAdmin struct {
 	Phone     string         `db:"phone"      json:"phone"`
 	Email     string         `db:"email"      json:"email"`
 	Status    int            `db:"status"     json:"status"`
+	Remark    string         `db:"remark"     json:"remark"`
 	CreatedAt time.Time      `db:"created_at" json:"created_at"`
 	DeletedAt *time.Time     `db:"deleted_at" json:"deleted_at"` // 删除时间，没有删除时是 null
 }
@@ -36,6 +37,7 @@ type SysAdminForm struct {
 	Status   int            `db:"status"    json:"status"    validate:"oneof=-1 0 1"            label:"状态"`
 	Roles    pg.StringArray `db:"roles"     json:"roles"`
 	Avatar   string         `db:"avatar"    json:"avatar"    validate:"omitempty,max=204800"    label:"头像"`
+	Remark   string         `db:"remark"    json:"remark"    validate:"omitempty,max=2000"      label:"备注"`
 }
 
 // SysAdminSwitchForm 切换管理员启用/停用状态强类型表单（仅允许 0=停用 / 1=启用；使用指针避免漏传 status 时默认为 0 误停用）

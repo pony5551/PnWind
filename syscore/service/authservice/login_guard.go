@@ -1,4 +1,4 @@
-// 文件职责：普通用户登录（账号/公网 IP）与个人中心改密失败次数限制器。
+// 文件职责：普通用户登录（账号/公网 IP）与普通用户/管理员个人中心改密失败次数限制器。
 // 并发安全：每个 failGuard 实例内部由 sync.Mutex 保护全部读写；采用双侵入式双向链表（未锁定链表 + 锁定保护链表）
 // 实现严格 O(1) 满表淘汰与增量过期清理，杜绝随机不存在账号洪泛导致合法用户全站锁死（DoS）或持锁全表扫描停顿。
 package authservice
@@ -36,9 +36,11 @@ const (
 )
 
 var (
-	userAcctGuard = failGuard{max: userAcctFailMax, window: userAcctWindow, lock: userLockLife, limit: userGuardMax}
-	userIPGuard   = failGuard{max: userIPFailMax, window: userIPWindow, lock: userLockLife, limit: userGuardMax}
-	userPwdGuard  = failGuard{max: userAcctFailMax, window: userAcctWindow, lock: userLockLife, limit: userGuardMax}
+	userAcctGuard   = failGuard{max: userAcctFailMax, window: userAcctWindow, lock: userLockLife, limit: userGuardMax}
+	userIPGuard     = failGuard{max: userIPFailMax, window: userIPWindow, lock: userLockLife, limit: userGuardMax}
+	userPwdGuard    = failGuard{max: userAcctFailMax, window: userAcctWindow, lock: userLockLife, limit: userGuardMax}
+	userPayPwdGuard = failGuard{max: userAcctFailMax, window: userAcctWindow, lock: userLockLife, limit: userGuardMax}
+	adminPwdGuard   = failGuard{max: userAcctFailMax, window: userAcctWindow, lock: userLockLife, limit: userGuardMax}
 )
 
 // UserPwdTake 用户在个人中心改密码、核对原密码之前调：先记成一次失败（原密码对了再用 UserPwdReset 清掉）。
@@ -47,6 +49,21 @@ func UserPwdTake(userID string) bool { return userPwdGuard.take(userID, time.Now
 
 // UserPwdReset 原密码核对通过了：清掉这个用户的失败次数
 func UserPwdReset(userID string) { userPwdGuard.reset(userID) }
+
+// UserPayPwdTake 用户在个人中心修改支付密码、核对原支付密码之前调用：先预占一次失败（核对通过后由 UserPayPwdReset 清零）。
+// 与登录密码的 userPwdGuard 独立分表，同一用户 15 分钟内连错 5 次锁定 15 分钟，防止已登录会话暴力试探原支付密码。
+func UserPayPwdTake(userID string) bool { return userPayPwdGuard.take(userID, time.Now()) }
+
+// UserPayPwdReset 原支付密码核对通过后清零该用户的支付密码试错计数。
+func UserPayPwdReset(userID string) { userPayPwdGuard.reset(userID) }
+
+// AdminPwdTake 管理员在个人中心修改密码、核对原密码前调用：先记一次失败（原密码核对通过后由 AdminPwdReset 清零）。
+// 同一管理员 15 分钟内连错 5 次锁定 15 分钟，返回 false 表示正处于锁定态；在 bcrypt 校验前预占失败次数，消除并发 TOCTOU 穿透。
+// 与普通用户的 userPwdGuard 独立分表，避免跨通道 user_id 碰撞。
+func AdminPwdTake(userID string) bool { return adminPwdGuard.take(userID, time.Now()) }
+
+// AdminPwdReset 原密码核对通过后清零该管理员的改密失败计数。
+func AdminPwdReset(userID string) { adminPwdGuard.reset(userID) }
 
 // failGuard 一张有界失败计数表：一个键 window 里错满 max 次，之后 lock 这么久里这个键一律不让试。
 // 内部通过两条侵入式双向链表维护插入/活跃顺序：

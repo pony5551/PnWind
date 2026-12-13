@@ -232,3 +232,101 @@ func TestPublicIP(t *testing.T) {
 		}
 	}
 }
+
+// TestAdminPwdGuard 验证管理员个人中心改密限流守卫：
+//   - 连续错满 5 次后锁定 15 分钟（第 6 次及锁定期内均拒绝，到期放行）；
+//   - 原密码核对通过后调用 AdminPwdReset 清零计数；
+//   - 与普通用户改密守卫 UserPwdTake/UserPwdReset 使用相同 userID 时完全独立互不干扰。
+func TestAdminPwdGuard(t *testing.T) {
+	const sharedID = "test-shared-pwd-guard-uid"
+	const clockID = "test-admin-pwd-clock-uid"
+	t.Cleanup(func() {
+		AdminPwdReset(sharedID)
+		AdminPwdReset(clockID)
+		UserPwdReset(sharedID)
+	})
+
+	// 1. 通过公开 API 验证连错 5 次锁定、清零复位及与 UserPwdTake 隔离
+	for i := 1; i <= userAcctFailMax; i++ {
+		if !AdminPwdTake(sharedID) {
+			t.Fatalf("管理员第 %d 次改密尝试不应提前被锁", i)
+		}
+	}
+	if AdminPwdTake(sharedID) {
+		t.Fatal("管理员连续错满 5 次后第 6 次应返回 false 锁定")
+	}
+
+	// 普通用户同 userID 通道不受管理员锁定影响
+	if !UserPwdTake(sharedID) {
+		t.Fatal("管理员改密锁定不应影响普通用户同 userID 的 UserPwdTake")
+	}
+	UserPwdReset(sharedID)
+
+	// 反向隔离：普通用户连错 5 次锁定，管理员先清零后不受其影响
+	AdminPwdReset(sharedID)
+	for i := 1; i <= userAcctFailMax; i++ {
+		if !UserPwdTake(sharedID) {
+			t.Fatalf("普通用户第 %d 次改密尝试不应提前被锁", i)
+		}
+	}
+	if UserPwdTake(sharedID) {
+		t.Fatal("普通用户连续错满 5 次后第 6 次应返回 false 锁定")
+	}
+	if !AdminPwdTake(sharedID) {
+		t.Fatal("普通用户改密锁定不应影响管理员同 userID 的 AdminPwdTake")
+	}
+
+	// 验证 AdminPwdReset 清零后可重新获得完整 5 次额度
+	AdminPwdReset(sharedID)
+	for i := 1; i <= userAcctFailMax; i++ {
+		if !AdminPwdTake(sharedID) {
+			t.Fatalf("AdminPwdReset 清零后第 %d 次尝试应放行", i)
+		}
+	}
+	if AdminPwdTake(sharedID) {
+		t.Fatal("AdminPwdReset 清零后再错满 5 次应重新锁定")
+	}
+
+	// 2. 验证 adminPwdGuard 的 15 分钟窗口与 15 分钟锁定精确时长
+	if adminPwdGuard.max != 5 || adminPwdGuard.window != 15*time.Minute || adminPwdGuard.lock != 15*time.Minute {
+		t.Fatalf("adminPwdGuard 配置不符合预期: max=%d window=%v lock=%v",
+			adminPwdGuard.max, adminPwdGuard.window, adminPwdGuard.lock)
+	}
+	now := time.Unix(1_900_000_000, 0)
+	for i := 1; i <= 5; i++ {
+		if !adminPwdGuard.take(clockID, now) {
+			t.Fatalf("第 %d 次尝试应放行", i)
+		}
+	}
+	if adminPwdGuard.take(clockID, now.Add(14*time.Minute+59*time.Second)) {
+		t.Fatal("锁定期未满 15 分钟不应放行")
+	}
+	if !adminPwdGuard.take(clockID, now.Add(15*time.Minute)) {
+		t.Fatal("锁定满 15 分钟后应当自动解锁放行")
+	}
+}
+
+// TestUserPayPwdGuard 验证普通用户支付密码限流守卫与登录密码守卫完全独立：
+// 连错 5 次锁定、UserPayPwdReset 清零复位，且与 UserPwdTake 使用相同 userID 互不干扰。
+func TestUserPayPwdGuard(t *testing.T) {
+	const uid = "test-user-paypwd-guard-uid"
+	t.Cleanup(func() {
+		UserPayPwdReset(uid)
+		UserPwdReset(uid)
+	})
+	for i := 1; i <= userAcctFailMax; i++ {
+		if !UserPayPwdTake(uid) {
+			t.Fatalf("支付密码第 %d 次尝试不应提前被锁", i)
+		}
+	}
+	if UserPayPwdTake(uid) {
+		t.Fatal("支付密码连错 5 次后第 6 次应返回 false 锁定")
+	}
+	if !UserPwdTake(uid) {
+		t.Fatal("支付密码锁定不应影响登录密码同 userID 的 UserPwdTake")
+	}
+	UserPayPwdReset(uid)
+	if !UserPayPwdTake(uid) {
+		t.Fatal("UserPayPwdReset 清零后应重新放行")
+	}
+}
