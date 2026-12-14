@@ -35,5 +35,5 @@ type SysDeptForm struct {
 // SysDeptSearchParams 部门搜索参数（全量返回，前端处理树结构）
 type SysDeptSearchParams struct {
 	Name   string `json:"name"   default:""`
-	Status string `json:"status" default:""`
+	Status string `json:"status" default:"" validate:"omitempty,oneof=0 1" label:"状态"`
 }

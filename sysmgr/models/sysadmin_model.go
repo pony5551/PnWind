@@ -81,7 +81,7 @@ type ParentIdForm struct {
 type SysAdminSearchParams struct {
 	Username string `json:"username"`
 	Phone    string `json:"phone"`
-	Status   string `json:"status"`  // "" 全部 / "0" 停用 / "1" 启用
-	DeptId   int64  `json:"dept_id"` // 0 = 不过滤，>0 = 按部门过滤
+	Status   string `json:"status" validate:"omitempty,oneof=0 1" label:"状态"` // "" 全部 / "0" 停用 / "1" 启用
+	DeptId   int64  `json:"dept_id"`                                          // 0 = 不过滤，>0 = 按部门过滤
 	PageParams
 }

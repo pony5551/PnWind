@@ -32,10 +32,10 @@ type SysRoleForm struct {
 
 // SysRoleSearchParams 角色列表搜索参数
 type SysRoleSearchParams struct {
-	Name   string `json:"name"        default:""`
-	Code   string `json:"code"        default:""`
-	Status string `json:"status"      default:""`
-	Total  uint64 `json:"total"       default:"0"` // 修复：原为 son:"total"（tag 拼写错误）
+	Name   string `json:"name"   default:""`
+	Code   string `json:"code"   default:""`
+	Status string `json:"status" default:"" validate:"omitempty,oneof=0 1" label:"状态"`
+	Total  uint64 `json:"total"  default:"0"` // 修复：原为 son:"total"（tag 拼写错误）
 }
 
 // SysRole_MenuSetSaveForm 角色菜单权限保存表单。
