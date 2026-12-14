@@ -20,6 +20,8 @@ type SysAdmin struct {
 	Email     string         `db:"email"      json:"email"`
 	Status    int            `db:"status"     json:"status"`
 	Remark    string         `db:"remark"     json:"remark"`
+	AuthSrc   string         `db:"auth_src"   json:"auth_src"` // 账号来源：空串本地，ldap/oidc 外部登录
+	TotpOn    bool           `db:"totp_on"    json:"totp_on"`  // 是否已开启两步验证（totp_secret <> ''，绝不返回明文密钥）
 	CreatedAt time.Time      `db:"created_at" json:"created_at"`
 	DeletedAt *time.Time     `db:"deleted_at" json:"deleted_at"` // 删除时间，没有删除时是 null
 }
@@ -51,6 +53,11 @@ type SysAdminResetPwdForm struct {
 	Id      int64  `json:"id"       validate:"required,gt=0"           label:"管理员ID"`
 	NewPwd  string `json:"new_pwd"  validate:"omitempty,min=6,max=128" label:"登录密码"`
 	NewPwd2 string `json:"new_pwd2" validate:"omitempty,min=6,max=128" label:"二次密码"`
+}
+
+// SysAdminResetTotpForm 重置管理员两步验证强类型表单
+type SysAdminResetTotpForm struct {
+	Id int64 `json:"id" validate:"required,gt=0" label:"管理员ID"`
 }
 
 // SysAdminAvatarForm 保存管理员头像强类型表单（上限 200KB）

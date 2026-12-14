@@ -4,10 +4,12 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/pony5551/PnWind/core/pageservice"
 	"github.com/pony5551/PnWind/core/pncontext"
 	"github.com/pony5551/PnWind/core/util"
+	"github.com/pony5551/PnWind/syscore/service/authservice"
 	"github.com/pony5551/PnWind/syscore/utils"
 	"github.com/pony5551/PnWind/sysmgr/models"
 
@@ -87,9 +89,10 @@ func (c *SysAdminService) ReadList(pnctx *pncontext.PnContext, dataRoot *SysAdmi
 	}
 	dataRoot.Data.Total = total
 
-	// 查询列表
+	// 查询列表（仅返回 totp_on 布尔状态与 auth_src，绝不查询或暴露明文 totp_secret）
 	strSQL := "SELECT id, user_id, username, real_name, gender, avatar, dept_id, " +
-		"roles, phone, email, status, remark, created_at, deleted_at " +
+		"roles, phone, email, status, remark, auth_src, " +
+		"totp_secret <> '' AS totp_on, created_at, deleted_at " +
 		"FROM db_sys_admin" + strWhere +
 		" ORDER BY id DESC LIMIT :pageSize OFFSET :offset"
 	rows, err := pnctx.DB.NamedQueryContext(ctx, strSQL, dbParams)
@@ -453,6 +456,98 @@ func (c *SysAdminService) ResetPwd(pnctx *pncontext.PnContext, id int64, newPwd,
 	if err != nil {
 		return err
 	}
+	utils.NotifyKickUsers(kicked)
+	return nil
+}
+
+// ResetTotp 重置/关闭指定管理员的两步验证（2FA）：
+//   - 单事务内以 FOR UPDATE 行锁读取目标管理员快照，防并发重复重置或状态竞态；
+//   - 禁止自重置（防会话劫持绕过本人当前验证码关闭 2FA），须由其他具备权限的管理员操作；
+//   - 依次校验高权限/superadmin 保护（EnsureNotProtectedAdmin）与部门 DataScope 隔离，防跨范围探针与越权；
+//   - 校验已删除状态、账号来源（外部登录无本地 TOTP）与开关态（未开启 2FA 不执行无意义踢线）；
+//   - 单事务内原子清空 totp_secret、清除 db_sys_trusted 受信浏览器并吊销 db_sys_tokenlist 在线令牌；
+//   - 仅在事务提交成功后调用 authservice.TotpReset 释放内存锁定/防重放计数并踢断在线 WebSocket。
+func (c *SysAdminService) ResetTotp(pnctx *pncontext.PnContext, id int64) error {
+	if id <= 0 {
+		return pncontext.NewError(utils.Resp_code_paramParsel20002, "管理员ID无效")
+	}
+
+	var targetUserId string
+	var kicked []string
+	err := pnctx.Tx(func(tx *sqlx.Tx) error {
+		ctx, cancel := pnctx.DBContext()
+		defer cancel()
+
+		type adminTotpSnap struct {
+			UserId     string     `db:"user_id"`
+			DeptId     int64      `db:"dept_id"`
+			AuthSrc    string     `db:"auth_src"`
+			TotpSecret string     `db:"totp_secret"`
+			DeletedAt  *time.Time `db:"deleted_at"`
+		}
+		var cur adminTotpSnap
+		if err := tx.GetContext(ctx, &cur,
+			"SELECT user_id, dept_id, auth_src, totp_secret, deleted_at FROM db_sys_admin WHERE id = $1 FOR UPDATE",
+			id,
+		); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return pncontext.NewError(utils.Resp_code_paramParsel20002, "管理员不存在")
+			}
+			return err
+		}
+
+		// 1. 禁止自重置（必须由本人前往个人中心通过当前验证码关闭，防会话劫持绕过 2FA）
+		if callerUID := utils.CallerUserID(pnctx); callerUID != "" && cur.UserId == callerUID {
+			return pncontext.NewError(utils.Resp_code_authFail30002, "不能在此重置自己的两步验证，请前往个人中心通过验证码关闭")
+		}
+
+		// 2. 高权限与 superadmin 保护（allowSelf=false，阻止非超管重置超管、r_AdminSuper 及更高权限账号的 2FA）
+		if err := utils.EnsureNotProtectedAdmin(ctx, tx, pnctx, []int64{id}, false); err != nil {
+			return err
+		}
+
+		// 3. 部门 DataScope 隔离校验（置于业务态判断之前，防非授权管理员探测跨部门账号的删除或 2FA 状态）
+		scope, err := utils.ResolveAdminScope(ctx, tx, pnctx)
+		if err != nil {
+			return err
+		}
+		if !scope.Unrestricted && !utils.CheckDeptInScope(scope, cur.DeptId) {
+			return pncontext.NewError(utils.Resp_code_authFail30002, "无权重置超出自身部门范围的管理员两步验证")
+		}
+
+		// 4. 目标账号删除态、来源与两步验证开关态校验
+		if cur.DeletedAt != nil {
+			return pncontext.NewError(utils.Resp_code_paramParsel20002, "已删除的管理员无需重置两步验证")
+		}
+		if cur.AuthSrc != "" {
+			return pncontext.NewError(utils.Resp_code_paramParsel20002, "外部登录账号未启用本地两步验证")
+		}
+		if cur.TotpSecret == "" {
+			return pncontext.NewError(utils.Resp_code_paramParsel20002, "该管理员当前未开启两步验证")
+		}
+
+		// 5. 原子清理：清空密钥 → 删除 30 天免 2FA 受信浏览器 → 吊销全部在线令牌
+		if _, err := tx.ExecContext(ctx,
+			"UPDATE db_sys_admin SET totp_secret = '' WHERE id = $1 AND totp_secret <> ''",
+			id,
+		); err != nil {
+			return err
+		}
+		if err := utils.DropAdminTrustedByIDs(ctx, tx, id); err != nil {
+			return err
+		}
+		kicked, err = utils.DropAdminTokensByIDs(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		targetUserId = cur.UserId
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	// 事务提交成功后再清除进程内存 TOTP 失败锁定/防重放状态并踢断在线 WebSocket，避免回滚引入副作用
+	authservice.TotpReset(targetUserId)
 	utils.NotifyKickUsers(kicked)
 	return nil
 }

@@ -146,6 +146,18 @@ func TotpCheck(userId, secret, code string) int {
 	return respCode
 }
 
+// TotpReset 清除指定账号在进程内存中的两步验证失败计数、锁定状态与防重放时间步。
+// 并发安全（受 totpGuard.mu 互斥锁保护）；供管理员在后台替他人重置两步验证提交成功后调用，
+// 确保对方重新登录后可立即重新绑定新验证器，不会被重置前的锁定或同时间步记录阻断。
+func TotpReset(userId string) {
+	if userId == "" {
+		return
+	}
+	totpGuard.mu.Lock()
+	delete(totpGuard.m, userId)
+	totpGuard.mu.Unlock()
+}
+
 // totpCode 第 counter 步的验证码（RFC 4226 的 HOTP：HMAC-SHA1 之后动态截取 31 位，取后 6 位十进制）
 func totpCode(key []byte, counter uint64) string {
 	mac := hmac.New(sha1.New, key)

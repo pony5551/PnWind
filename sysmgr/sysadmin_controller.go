@@ -101,6 +101,19 @@ func (c *SysAdminCont) Page_resetpwd(pnctx *pncontext.PnContext) error {
 	return pnctx.RespOK(nil, "密码重置成功.")
 }
 
+// Page_resettotp 重置指定管理员的两步验证（清空 TOTP 密钥与受信浏览器，并吊销其在线会话）
+// 请求体：{ "id": 1 }
+func (c *SysAdminCont) Page_resettotp(pnctx *pncontext.PnContext) error {
+	var form models.SysAdminResetTotpForm
+	if err := pnctx.Bind(&form); err != nil {
+		return err
+	}
+	if err := c.SVC.ResetTotp(pnctx, form.Id); err != nil {
+		return err
+	}
+	return pnctx.RespOK(nil, "已重置该管理员的两步验证，对方需重新登录并可在个人中心重新绑定。")
+}
+
 // Page_setavatar 保存用户 base64 头像（强类型绑定 + 图片格式白名单校验）
 // 请求体：{ "id": 1, "avatar": "data:image/png;base64,..." }
 func (c *SysAdminCont) Page_setavatar(pnctx *pncontext.PnContext) error {
