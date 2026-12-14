@@ -113,8 +113,20 @@ defineExpose({ getRef });
       <re-col>
         <el-form-item label="菜单类型">
           <Segmented
-            v-model="newFormInline.menuType"
+            :modelValue="
+              Math.max(
+                0,
+                menuTypeOptions.findIndex(
+                  o => o.value === newFormInline.menuType
+                )
+              )
+            "
             :options="menuTypeOptions"
+            @change="
+              ({ option: { value } }) => {
+                newFormInline.menuType = value;
+              }
+            "
           />
         </el-form-item>
       </re-col>
@@ -133,7 +145,16 @@ defineExpose({ getRef });
             }"
             clearable
             filterable
-            placeholder="请选择上级菜单"
+            :placeholder="
+              newFormInline.menuType === 4
+                ? 'Tab菜单须选择上级普通菜单'
+                : '请选择上级菜单'
+            "
+            @change="
+              val => {
+                if (!val) newFormInline.parentId = 0;
+              }
+            "
           >
             <template #default="{ node, data }">
               <span>{{ transformI18n(data.title) }}</span>
@@ -172,7 +193,7 @@ defineExpose({ getRef });
         </el-form-item>
       </re-col>
       <re-col
-        v-show="newFormInline.menuType === 0"
+        v-show="newFormInline.menuType === 0 || newFormInline.menuType === 4"
         :value="12"
         :xs="24"
         :sm="24"
@@ -198,7 +219,7 @@ defineExpose({ getRef });
         </el-form-item>
       </re-col>
       <re-col
-        v-show="newFormInline.menuType === 0"
+        v-show="newFormInline.menuType === 0 || newFormInline.menuType === 4"
         :value="12"
         :xs="24"
         :sm="24"
@@ -255,7 +276,7 @@ defineExpose({ getRef });
       </re-col>
 
       <re-col
-        v-show="newFormInline.menuType === 0"
+        v-show="newFormInline.menuType === 0 || newFormInline.menuType === 4"
         :value="12"
         :xs="24"
         :sm="24"
@@ -340,7 +361,7 @@ defineExpose({ getRef });
         </el-form-item>
       </re-col>
       <re-col
-        v-show="newFormInline.menuType !== 3"
+        v-show="newFormInline.menuType !== 3 && newFormInline.menuType !== 4"
         :value="12"
         :xs="24"
         :sm="24"
@@ -358,7 +379,12 @@ defineExpose({ getRef });
         </el-form-item>
       </re-col>
 
-      <re-col v-show="newFormInline.menuType < 2" :value="12" :xs="24" :sm="24">
+      <re-col
+        v-show="newFormInline.menuType < 2 || newFormInline.menuType === 4"
+        :value="12"
+        :xs="24"
+        :sm="24"
+      >
         <el-form-item label="缓存页面">
           <Segmented
             :modelValue="newFormInline.keepAlive ? 0 : 1"

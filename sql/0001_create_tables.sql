@@ -153,7 +153,7 @@ CREATE INDEX idx_db_sys_menus_rank ON db_sys_menus USING btree (rank);
 COMMENT ON TABLE db_sys_menus IS '系统菜单路由配置表';
 COMMENT ON COLUMN db_sys_menus.id IS '主键 ID';
 COMMENT ON COLUMN db_sys_menus.menu_class IS '菜单分组：0=管理菜单，1=用户菜单';
-COMMENT ON COLUMN db_sys_menus.menu_type IS '菜单类型：0=菜单，1=iframe，2=外链，3=按钮';
+COMMENT ON COLUMN db_sys_menus.menu_type IS '菜单类型：0=菜单，1=iframe，2=外链，3=按钮，4=Tab菜单';
 COMMENT ON COLUMN db_sys_menus.parent_id IS '父级菜单 ID，0 为根节点';
 COMMENT ON COLUMN db_sys_menus.title IS '菜单名称（兼容国际化，若为 key 需在 locales 中配置）';
 COMMENT ON COLUMN db_sys_menus.name IS '路由名称（必须唯一，需与组件 defineOptions name 一致）';

@@ -5,11 +5,20 @@ import (
 	"time"
 )
 
+// 菜单类型常量（对应 db_sys_menus.menu_type）
+const (
+	MenuTypeMenu   = 0 // 菜单（目录或左侧页面）
+	MenuTypeIframe = 1 // iframe
+	MenuTypeLink   = 2 // 外链
+	MenuTypeButton = 3 // 按钮（接口权限标识）
+	MenuTypeTab    = 4 // Tab菜单（展示在父页面右侧顶部的标签页）
+)
+
 // SysMenus 系统菜单路由配置表 (public.db_sys_menus)
 type SysMenus struct {
 	Id              int64           `db:"id" json:"id"`                            // 主键 ID
 	MenuClass       int16           `db:"menu_class" json:"menuClass"`             // 菜单分组：0=管理菜单，1=用户菜单
-	MenuType        int16           `db:"menu_type" json:"menuType"`               // 菜单类型：0=菜单，1=iframe，2=外链，3=按钮
+	MenuType        int16           `db:"menu_type" json:"menuType"`               // 菜单类型：0=菜单，1=iframe，2=外链，3=按钮，4=Tab菜单
 	ParentId        int64           `db:"parent_id" json:"parentId"`               // 父级菜单 ID，0 为根节点
 	Title           string          `db:"title" json:"title"`                      // 菜单名称（兼容国际化，若为 key 需在 locales 中配置）
 	Name            string          `db:"name" json:"name"`                        // 路由名称（必须唯一，需与组件 defineOptions name 一致）
@@ -38,7 +47,7 @@ type SysMenus struct {
 type MenusForm struct {
 	Id                int64           `db:"id" json:"id"`                                                       // 修改时必填，由控制器检查
 	MenuClass         int16           `db:"menu_class" json:"menuClass"      validate:"oneof=0 1" label:"菜单分组"` // 有上级的跟上级走，这里填的不算（见 SysMenusService.fixClass）
-	MenuType          int             `db:"menu_type" json:"menuType"        validate:"oneof=0 1 2 3" label:"菜单类型"`
+	MenuType          int             `db:"menu_type" json:"menuType"        validate:"oneof=0 1 2 3 4" label:"菜单类型"`
 	HigherMenuOptions []any           `db:"higher_menu_options" json:"higherMenuOptions"`
 	ParentId          int             `db:"parent_id" json:"parentId"        validate:"gte=0" label:"上级菜单"`
 	Title             string          `db:"title" json:"title"           validate:"required" label:"菜单名称" trim:"true"`

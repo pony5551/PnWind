@@ -70,7 +70,7 @@ const fixedTags = [
 
 const dynamicTagView = async () => {
   await nextTick();
-  const index = multiTags.value.findIndex(item => {
+  let index = multiTags.value.findIndex(item => {
     if (!isAllEmpty(route.query)) {
       return isEqual(route.query, item.query);
     } else if (!isAllEmpty(route.params)) {
@@ -79,6 +79,9 @@ const dynamicTagView = async () => {
       return route.path === item.path;
     }
   });
+  if (index === -1) {
+    index = multiTags.value.findIndex(item => route.path === item.path);
+  }
   moveToView(index);
 };
 
@@ -401,8 +404,12 @@ function showMenuModel(
     currentIndex = allRoute.findIndex(v => isEqual(v.params, params));
   } else if (!isAllEmpty(query)) {
     currentIndex = allRoute.findIndex(v => isEqual(v.query, query));
-  } else {
-    currentIndex = allRoute.findIndex(v => v.path === currentPath);
+  }
+  if (currentIndex === -1) {
+    const purePath = currentPath.split("?")[0];
+    currentIndex = allRoute.findIndex(
+      v => v.path === currentPath || v.path === purePath
+    );
   }
   function fixedTagDisabled() {
     if (allRoute[currentIndex]?.meta?.fixedTag) {

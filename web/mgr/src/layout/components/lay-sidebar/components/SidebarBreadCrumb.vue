@@ -28,7 +28,9 @@ const getBreadcrumb = (): void => {
         currentRoute = toRaw(item);
       }
     });
-  } else {
+  }
+  // 含 query（如 Tab 容器页的 ?tab=<name>）但未单独建 query 标签页时，回退按路由 path 匹配，避免面包屑丢失
+  if (!currentRoute) {
     currentRoute = findRouteByPath(router.currentRoute.value.path, routes);
   }
 

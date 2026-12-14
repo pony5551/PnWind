@@ -18,6 +18,7 @@ export const routerArrays: Array<RouteConfigs> =
 export type routeMetaType = {
   title?: string;
   icon?: string | FunctionalComponent;
+  menuType?: number;
   showLink?: boolean;
   savedPosition?: boolean;
   auths?: Array<string>;
@@ -72,6 +73,7 @@ export type menuType = {
     icon?: string;
     title?: string;
     rank?: number;
+    menuType?: number;
     showParent?: boolean;
     extraIcon?: string;
   };

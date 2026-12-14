@@ -6,7 +6,7 @@ import {
   createWebHashHistory
 } from "vue-router";
 import { router } from "./index";
-import { h, isProxy, toRaw } from "vue";
+import { h, isProxy, toRaw, defineComponent } from "vue";
 import { useTimeoutFn } from "@vueuse/core";
 import {
   ElButton,
@@ -30,6 +30,7 @@ import { type menuType, routerArrays } from "@/layout/types";
 import { useMultiTagsStoreHook } from "@/store/modules/multiTags";
 import { usePermissionStoreHook } from "@/store/modules/permission";
 const IFrame = () => import("@/layout/frame.vue");
+const TabPage = () => import("@/layout/tab-page.vue");
 // https://cn.vitejs.dev/guide/features.html#glob-import
 const modulesRoutes = import.meta.glob("/src/views/**/*.{vue,tsx}");
 
@@ -166,7 +167,9 @@ function handleAsyncRoutes(routeList) {
   if (routeList.length === 0) {
     usePermissionStoreHook().handleWholeMenus(routeList);
   } else {
-    formatFlatteningRoutes(addAsyncRoutes(routeList)).map(
+    const tabRedirectRoutes: Array<RouteRecordRaw> = [];
+    const resolvedRoutes = addAsyncRoutes(routeList, tabRedirectRoutes) ?? [];
+    [...formatFlatteningRoutes(resolvedRoutes), ...tabRedirectRoutes].map(
       (v: RouteRecordRaw) => {
         // 防止重复添加路由
         if (
@@ -414,32 +417,136 @@ function handleAliveRoute({ name }: ToRouteType, mode?: string) {
   }
 }
 
+/** 按既有规则解析路由对应的视图组件（iframe 走 IFrame，其余按 component 或 path 匹配视图文件） */
+function resolveViewComponent(
+  route: RouteRecordRaw,
+  modulesRoutesKeys: string[]
+): RouteComponent | undefined {
+  if (route.meta?.frameSrc) {
+    return IFrame;
+  }
+  const index = route?.component
+    ? modulesRoutesKeys.findIndex(ev => ev.includes(route.component as any))
+    : modulesRoutesKeys.findIndex(
+        ev =>
+          ev.includes(route.path + ".vue") || ev.includes(route.path + ".tsx")
+      );
+  return index !== -1 ? modulesRoutes[modulesRoutesKeys[index]] : undefined;
+}
+
+/** 为每个 Tab 容器路由生成与路由 name 一致的容器组件包装，保证 KeepAlive 按路由 name 正常缓存与刷新 */
+function createTabPageComponent(routeName: string): RouteComponent {
+  return () =>
+    TabPage().then(mod =>
+      defineComponent({
+        name: routeName,
+        render() {
+          return h(mod.default);
+        }
+      })
+    );
+}
+
 /** 过滤后端传来的动态路由 重新生成规范路由 */
-function addAsyncRoutes(arrRoutes: Array<RouteRecordRaw>) {
+function addAsyncRoutes(
+  arrRoutes: Array<RouteRecordRaw>,
+  tabRedirectRoutes: Array<RouteRecordRaw> = []
+) {
   if (!arrRoutes || !arrRoutes.length) return;
   const modulesRoutesKeys = Object.keys(modulesRoutes);
   arrRoutes.forEach((v: RouteRecordRaw) => {
     // 将backstage属性加入meta，标识此路由为后端返回路由
     v.meta.backstage = true;
-    // 父级的redirect属性取值：如果子级存在且父级的redirect属性不存在，默认取第一个子级的path；如果子级存在且父级的redirect属性存在，取存在的redirect属性，会覆盖默认值
-    if (v?.children && v.children.length && !v.redirect)
-      v.redirect = v.children[0].path;
-    // 父级的name属性取值：如果子级存在且父级的name属性不存在，默认取第一个子级的name；如果子级存在且父级的name属性存在，取存在的name属性，会覆盖默认值（注意：测试中发现父级的name不能和子级name重复，如果重复会造成重定向无效（跳转404），所以这里给父级的name起名的时候后面会自动加上`Parent`，避免重复）
-    if (v?.children && v.children.length && !v.name)
-      v.name = (v.children[0].name as string) + "Parent";
-    if (v.meta?.frameSrc) {
-      v.component = IFrame;
-    } else {
-      // 对后端传component组件路径和不传做兼容（如果后端传component组件路径，那么path可以随便写，如果不传，component组件路径会跟path保持一致）
-      const index = v?.component
-        ? modulesRoutesKeys.findIndex(ev => ev.includes(v.component as any))
-        : modulesRoutesKeys.findIndex(
-            ev => ev.includes(v.path + ".vue") || ev.includes(v.path + ".tsx")
-          );
-      v.component = modulesRoutes[modulesRoutesKeys[index]];
-    }
+
+    // 先按现有规则解析当前节点自身组件（纯目录或纯 Tab 容器未命中视图文件时为 undefined）
+    const ownComponent = resolveViewComponent(v, modulesRoutesKeys);
+    v.component = ownComponent;
+
     if (v?.children && v.children.length) {
-      addAsyncRoutes(v.children);
+      const rawTabChildren = v.children.filter(c => c.meta?.menuType === 4);
+      const normalChildren = v.children.filter(c => c.meta?.menuType !== 4);
+
+      if (rawTabChildren.length > 0) {
+        // Tab菜单不进入左侧导航栏；过滤 showLink === false 后按 rank 升序排列存入 meta.tabChildren
+        const visibleTabChildren: Array<TabChildRoute> = ascending(
+          rawTabChildren.filter(c => c.meta?.showLink !== false)
+        ).map(tab => ({
+          name: (tab.name as string) || tab.path,
+          path: tab.path,
+          component: resolveViewComponent(tab, modulesRoutesKeys),
+          meta: {
+            ...tab.meta,
+            backstage: true
+          }
+        }));
+
+        if (visibleTabChildren.length > 0) {
+          const ownAuths = Array.isArray(v.meta.auths) ? [...v.meta.auths] : [];
+          v.meta.ownComponent = ownComponent;
+          v.meta.ownAuths = ownAuths;
+          v.meta.tabChildren = visibleTabChildren;
+
+          // 去重合并父节点与全部可见子 Tab 的按钮权限，保障子页面内原有 hasAuth(...) 原生命中
+          const mergedAuths = new Set<string>(ownAuths);
+          visibleTabChildren.forEach(tab => {
+            (tab.meta?.auths ?? []).forEach(a => mergedAuths.add(a));
+          });
+          v.meta.auths = Array.from(mergedAuths);
+
+          // 替换为通用 Tab 页面容器
+          v.component = createTabPageComponent(
+            (v.name as string) || "LayTabPage"
+          );
+
+          // 为每个可见子 Tab 注册隐藏直达兼容路由，保障旧书签与跨页 router.push(tab.path) 自动落入父容器并激活对应 Tab
+          const parentPath = v.path;
+          visibleTabChildren.forEach(tab => {
+            if (!tab.path || tab.path === parentPath) return;
+            tabRedirectRoutes.push({
+              path: tab.path,
+              name: tab.name,
+              redirect: to => ({
+                path: parentPath,
+                query: {
+                  ...to.query,
+                  tab: tab.name
+                }
+              }),
+              meta: {
+                ...tab.meta,
+                showLink: false,
+                hiddenTag: true
+              }
+            });
+          });
+
+          // 若父节点原有 redirect 恰好指向已转为 Tab 的子路径，清除该 redirect 以防形成重定向死循环
+          if (
+            v.redirect &&
+            visibleTabChildren.some(tab => tab.path === v.redirect)
+          ) {
+            delete v.redirect;
+          }
+        }
+
+        if (normalChildren.length > 0) {
+          v.children = normalChildren;
+          if (!v.name) v.name = (normalChildren[0].name as string) + "Parent";
+          if (!v.redirect && visibleTabChildren.length === 0) {
+            v.redirect = normalChildren[0].path;
+          }
+          addAsyncRoutes(v.children, tabRedirectRoutes);
+        } else {
+          // 全部子项皆为 Tab菜单时移除 children，使父节点在左侧栏呈现为一级可点叶菜单（无多余折叠箭头）
+          delete v.children;
+        }
+      } else {
+        // 父级的redirect属性取值：如果子级存在且父级的redirect属性不存在，默认取第一个子级的path；如果子级存在且父级的redirect属性存在，取存在的redirect属性，会覆盖默认值
+        if (!v.redirect) v.redirect = v.children[0].path;
+        // 父级的name属性取值：如果子级存在且父级的name属性不存在，默认取第一个子级的name；如果子级存在且父级的name属性存在，取存在的name属性，会覆盖默认值（注意：测试中发现父级的name不能和子级name重复，如果重复会造成重定向无效（跳转404），所以这里给父级的name起名的时候后面会自动加上`Parent`，避免重复）
+        if (!v.name) v.name = (v.children[0].name as string) + "Parent";
+        addAsyncRoutes(v.children, tabRedirectRoutes);
+      }
     }
   });
   return arrRoutes;

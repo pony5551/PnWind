@@ -138,7 +138,7 @@ func fixAuths(dataForm *models.MenusForm) error {
 	if len(dataForm.Auths) == 0 || string(dataForm.Auths) == "null" {
 		dataForm.Auths = []byte(`""`)
 	}
-	if dataForm.MenuType == 3 {
+	if dataForm.MenuType == models.MenuTypeButton {
 		var authStr string
 		if err := json.Unmarshal(dataForm.Auths, &authStr); err != nil {
 			return pncontext.NewError(utils.Resp_code_paramParsel20002, "按钮权限标识必须为合法字符串")

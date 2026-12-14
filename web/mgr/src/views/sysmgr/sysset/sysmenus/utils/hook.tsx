@@ -27,7 +27,11 @@ export function useMenu() {
   const dataList = ref([]);
   const loading = ref(true);
 
-  const getMenuType = (type, text = false) => {
+  type MenuTagType = "primary" | "success" | "warning" | "danger" | "info";
+
+  function getMenuType(type: number, text: true): string;
+  function getMenuType(type: number, text?: false): MenuTagType;
+  function getMenuType(type: number, text = false): string {
     switch (type) {
       case 0:
         return text ? "菜单" : "primary";
@@ -37,8 +41,12 @@ export function useMenu() {
         return text ? "外链" : "danger";
       case 3:
         return text ? "按钮" : "info";
+      case 4:
+        return text ? "Tab菜单" : "success";
+      default:
+        return text ? "" : "info";
     }
-  };
+  }
 
   const columns: TableColumnList = [
     {

@@ -141,7 +141,7 @@ const transitionMain = defineComponent({
                   >
                     <component
                       :is="Comp"
-                      :key="fullPath"
+                      :key="route.meta?.tabChildren?.length ? route.path : fullPath"
                       :frameInfo="frameInfo"
                       class="main-content"
                     />
@@ -149,7 +149,7 @@ const transitionMain = defineComponent({
                   <component
                     :is="Comp"
                     v-else
-                    :key="fullPath"
+                    :key="route.meta?.tabChildren?.length ? route.path : fullPath"
                     :frameInfo="frameInfo"
                     class="main-content"
                   />
@@ -164,7 +164,7 @@ const transitionMain = defineComponent({
                 >
                   <component
                     :is="Comp"
-                    :key="fullPath"
+                    :key="route.meta?.tabChildren?.length ? route.path : fullPath"
                     :frameInfo="frameInfo"
                     class="main-content"
                   />
@@ -172,7 +172,7 @@ const transitionMain = defineComponent({
                 <component
                   :is="Comp"
                   v-else
-                  :key="fullPath"
+                  :key="route.meta?.tabChildren?.length ? route.path : fullPath"
                   :frameInfo="frameInfo"
                   class="main-content"
                 />

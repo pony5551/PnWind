@@ -83,6 +83,24 @@ func TestFixAuthsAndMenuFrameSrcValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("合法 https FrameSrc 不应校验失败: %v", err)
 	}
+
+	// Tab菜单（MenuType=4）校验：menuType=4 放行，menuType=5 拒绝，menuType=4 时 name/path 必填
+	var tabMenu models.MenusForm
+	if err := validation.Bind([]byte(`{"menuType":4,"parentId":10,"title":"机主代理","name":"m_owner_agent","path":"/sysmgr/rental/owner/index"}`), &tabMenu); err != nil {
+		t.Fatalf("合法 Tab菜单（menuType=4）不应校验失败: %v", err)
+	}
+	var badType models.MenusForm
+	if err := validation.Bind([]byte(`{"menuType":5,"parentId":10,"title":"非法类型","name":"m_bad","path":"/bad"}`), &badType); err == nil {
+		t.Fatal("MenusForm.MenuType=5 应当被 oneof 校验拒绝")
+	}
+	var missingName models.MenusForm
+	if err := validation.Bind([]byte(`{"menuType":4,"parentId":10,"title":"缺路由名","path":"/tab/a"}`), &missingName); err == nil {
+		t.Fatal("Tab菜单缺少 name 时应当被拒绝")
+	}
+	var missingPath models.MenusForm
+	if err := validation.Bind([]byte(`{"menuType":4,"parentId":10,"title":"缺路由路径","name":"m_tab_a"}`), &missingPath); err == nil {
+		t.Fatal("Tab菜单缺少 path 时应当被拒绝")
+	}
 }
 
 // TestSysConfigsSecurityGuards 验证公开系统配置分组白名单与禁止新增 sys 分组配置。

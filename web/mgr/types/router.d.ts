@@ -9,11 +9,31 @@ declare global {
   }
 
   /**
+   * @description Tab容器下挂载的可见 Tab 子页面路由信息
+   */
+  interface TabChildRoute {
+    /** 路由名称（用于 ?tab=<name> 定位与切换） */
+    name: string;
+    /** 路由路径 */
+    path: string;
+    /** 按需加载组件 */
+    component?: RouteComponent;
+    /** 子 Tab 元信息 */
+    meta: CustomizeRouteMeta;
+  }
+
+  /**
    * @description 完整子路由的`meta`配置表
    */
   interface CustomizeRouteMeta {
     /** 菜单名称（兼容国际化、非国际化，如何用国际化的写法就必须在根目录的`locales`文件夹下对应添加） `必填` */
     title: string;
+    /** 菜单类型：0=菜单，1=iframe，2=外链，3=按钮，4=Tab菜单 `可选` */
+    menuType?: number;
+    /** 菜单排序 `可选` */
+    rank?: number;
+    /** 是否为后端返回的动态路由 `可选` */
+    backstage?: boolean;
     /** 菜单图标 `可选` */
     icon?: string | FunctionalComponent;
     /** 菜单名称右侧的额外图标 */
@@ -58,6 +78,12 @@ declare global {
     activePath?: string;
     /** 当前页面是否已经加载过 */
     loaded?: boolean;
+    /** Tab容器下挂载的可见 Tab 子页面列表（按 rank 升序，已过滤 showLink === false） */
+    tabChildren?: Array<TabChildRoute>;
+    /** 混合 Tab 容器自身的原始业务组件（未命中视图文件时为 undefined） */
+    ownComponent?: RouteComponent;
+    /** 混合 Tab 容器自身的直接按钮权限（合并子 Tab 权限前的快照） */
+    ownAuths?: Array<string>;
   }
 
   /**

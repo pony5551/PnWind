@@ -16,6 +16,10 @@ const menuTypeOptions: Array<OptionsType> = [
   {
     label: "按钮",
     value: 3
+  },
+  {
+    label: "Tab菜单",
+    value: 4
   }
 ];
 

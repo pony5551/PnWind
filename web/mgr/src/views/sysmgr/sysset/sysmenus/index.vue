@@ -132,7 +132,12 @@ function onFullscreen() {
               type="primary"
               :size="size"
               :icon="useRenderIcon(AddFill)"
-              @click="openDialog('新增', { parentId: row.id } as any)"
+              @click="
+                openDialog('新增', {
+                  parentId: row.id,
+                  menuType: row.menuType === 4 ? 3 : 0
+                } as any)
+              "
             >
               新增
             </el-button>

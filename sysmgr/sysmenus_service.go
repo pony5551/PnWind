@@ -172,7 +172,7 @@ func collectChildAuths(children []models.SysMenus, allow map[string]bool) []stri
 	return authsList
 }
 
-// ReadLevelMenuMemForMain 递归组装前端路由菜单（仅包含 type 0/1/2 的菜单项，含完整 meta 结构）。
+// ReadLevelMenuMemForMain 递归组装前端路由菜单（仅包含 type 0/1/2/4 的菜单项，含完整 meta 结构）。
 // parentRank 为父节点的 effectiveRank（顶层传 0），子节点 effectiveRank = parentRank+10000 + v.Rank，
 // 保证扁平化排序后父节点始终在子节点前面，面包屑 getParentPaths DFS 能正确识别层级。
 // allow 是账号的权限键，按它过滤；nil 表示不过滤（超级管理员）。
@@ -213,7 +213,10 @@ func (c *SysMenusService) buildMainMenuNodes(byParent map[int64][]models.SysMenu
 	}
 	result := make([]SysMenusListItem, 0, len(childrenRows))
 	for _, v := range childrenRows {
-		if v.MenuType != 0 && v.MenuType != 1 && v.MenuType != 2 {
+		if v.MenuType != models.MenuTypeMenu &&
+			v.MenuType != models.MenuTypeIframe &&
+			v.MenuType != models.MenuTypeLink &&
+			v.MenuType != models.MenuTypeTab {
 			continue
 		}
 		if visited[v.Id] {
@@ -247,6 +250,7 @@ func (c *SysMenusService) buildMainMenuNodes(byParent map[int64][]models.SysMenu
 		}
 		mnMeta := SysMenusListItemMate{
 			"title":        v.Title,
+			"menuType":     v.MenuType,
 			"icon":         v.Icon,
 			"extraIcon":    v.ExtraIcon,
 			"showLink":     v.ShowLink,
@@ -265,11 +269,15 @@ func (c *SysMenusService) buildMainMenuNodes(byParent map[int64][]models.SysMenu
 
 		subNodes := c.buildMainMenuNodes(byParent, v.Id, depth+1, false, effectiveRank, allow, visited)
 
-		// 按权限过滤：目录（下面有菜单项）要下面有给出去的菜单才给；
-		// 页面在它自己的权限键、或者下面某个按钮的权限键在 allow 里时给
-		if allow != nil && len(subNodes) == 0 {
-			isDir := slices.ContainsFunc(directChildren, func(m models.SysMenus) bool { return m.MenuType != 3 })
-			if isDir || (len(auths) == 0 && !allow[v.Name]) {
+		// 按权限过滤：
+		//   - 若已有通过权限校验的下级页面/Tab（len(subNodes) > 0），父节点保留作为目录或 Tab 容器；
+		//   - 若无下级通过，但节点本身拥有已授权的直接按钮权限（len(auths) > 0），保留页面自身（兼容「主页面 + 下挂 Tab 子页」混合结构）；
+		//   - 若既无下级通过也无自身按钮权限：库中存在非按钮子节点（纯目录或纯 Tab 容器）时整项裁掉；叶子页仅在 allow[v.Name] 显式授权时保留。
+		if allow != nil && len(subNodes) == 0 && len(auths) == 0 {
+			isContainer := slices.ContainsFunc(directChildren, func(m models.SysMenus) bool {
+				return m.MenuType != models.MenuTypeButton
+			})
+			if isContainer || !allow[v.Name] {
 				continue
 			}
 		}
@@ -305,10 +313,61 @@ func (c *SysMenusService) fixClass(ctx context.Context, q utils.TreeQuerier, dat
 	return nil
 }
 
-// Insert 新增菜单。菜单分组见 fixClass
+// validateTabMenu 校验 Tab菜单（MenuType=4）相关的父子结构约束：
+//   - Tab菜单必须指定上级菜单，且上级必须存在并为普通菜单（MenuType=0）；
+//   - 修改为 Tab菜单时，自身不能已挂有非按钮子菜单（MenuType!=3）；
+//   - 非按钮菜单（MenuType!=3）不允许挂载在已有的 Tab菜单下，防止构造 Tab 套子菜单。
+func (c *SysMenusService) validateTabMenu(ctx context.Context, q utils.TreeQuerier, dataForm *models.MenusForm, isUpdate bool) error {
+	if dataForm.MenuType == models.MenuTypeTab {
+		if dataForm.ParentId <= 0 {
+			return pncontext.NewError(utils.Resp_code_paramParsel20002, "Tab菜单必须指定上级菜单")
+		}
+		var parentType int16
+		err := q.GetContext(ctx, &parentType, "SELECT menu_type FROM db_sys_menus WHERE id=$1", dataForm.ParentId)
+		if errors.Is(err, sql.ErrNoRows) {
+			return pncontext.NewError(utils.Resp_code_paramParsel20002, "上级菜单不存在")
+		}
+		if err != nil {
+			return err
+		}
+		if parentType != models.MenuTypeMenu {
+			return pncontext.NewError(utils.Resp_code_paramParsel20002, "Tab菜单的上级只能是普通菜单")
+		}
+		if isUpdate {
+			var hasSubMenu bool
+			err := q.GetContext(ctx, &hasSubMenu,
+				"SELECT EXISTS (SELECT 1 FROM db_sys_menus WHERE parent_id=$1 AND menu_type<>$2)",
+				dataForm.Id, models.MenuTypeButton)
+			if err != nil {
+				return err
+			}
+			if hasSubMenu {
+				return pncontext.NewError(utils.Resp_code_paramParsel20002, "该菜单下存在子菜单，请先移除或调整子菜单后再改为Tab菜单")
+			}
+		}
+		return nil
+	}
+
+	if dataForm.MenuType != models.MenuTypeButton && dataForm.ParentId > 0 {
+		var parentType int16
+		err := q.GetContext(ctx, &parentType, "SELECT menu_type FROM db_sys_menus WHERE id=$1", dataForm.ParentId)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if err == nil && parentType == models.MenuTypeTab {
+			return pncontext.NewError(utils.Resp_code_paramParsel20002, "Tab菜单下不能挂载子菜单")
+		}
+	}
+	return nil
+}
+
+// Insert 新增菜单。菜单分组见 fixClass；Tab菜单父子结构校验见 validateTabMenu
 func (c *SysMenusService) Insert(pnctx *pncontext.PnContext, dataForm *models.MenusForm) (err error) {
 	ctx, cancel := pnctx.DBContext()
 	defer cancel()
+	if err = c.validateTabMenu(ctx, pnctx.DB, dataForm, false); err != nil {
+		return err
+	}
 	if err = c.fixClass(ctx, pnctx.DB, dataForm); err != nil {
 		return err
 	}
@@ -338,7 +397,7 @@ INSERT INTO db_sys_menus (
 // 按钮行的 name 取自权限标识（见 fixAuths），按钮就说权限标识重复
 func (c *SysMenusService) dupErr(err error, dataForm *models.MenusForm) error {
 	msg := "路由名称已存在"
-	if dataForm.MenuType == 3 {
+	if dataForm.MenuType == models.MenuTypeButton {
 		msg = "权限标识已存在"
 	}
 	return utils.DupErr(err, map[string]string{"idx_db_sys_menus_name": msg})
@@ -359,6 +418,9 @@ func (c *SysMenusService) Update(pnctx *pncontext.PnContext, dataForm *models.Me
 			return err
 		}
 		if err := utils.CheckNoTreeCycle(ctx, tx, "db_sys_menus", dataForm.Id, int64(dataForm.ParentId)); err != nil {
+			return err
+		}
+		if err := c.validateTabMenu(ctx, tx, dataForm, true); err != nil {
 			return err
 		}
 		if err := c.fixClass(ctx, tx, dataForm); err != nil {
