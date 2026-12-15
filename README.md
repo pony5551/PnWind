@@ -76,7 +76,7 @@ _bin/
    | `JwtSecret` | 登录令牌的签名密钥，至少 32 个字符，自己随机生成一串，不要外传。不够长服务不启动 |
    | `LoadRuters` | 装哪几组路由，每一项是组名和地址前缀，例如 `{"name": "web", "prefix": "/web"}` |
    | `DeviceId` | 节点号（0 到 1023），用来生成雪花 ID，几个实例不能相同 |
-   | `OpenDataDelete` | 是否开放删除数据 |
+   | `OpenDataDelete` | 是否对非超级管理员开放删除数据（超级管理员 `superadmin` 不受此开关限制，生产环境推荐 `false`） |
    | `Ldap`、`Oidc` | 可选，外部认证配置节，默认都不启用；启用后启动期自动校验必填项与默认角色 |
 
    其余的（`ProxyProtocol`、`ProxyTrusted`、`PprofAddr`、`LogDir`、`LogFileOnly`、`LogKeepDays` 等）见 [core/CORE.md](core/CORE.md)。

@@ -175,9 +175,9 @@ func (c *SysMenusCont) Page_edit(pnctx *pncontext.PnContext) error {
 	return pnctx.RespOK(nil, "修改菜单成功.")
 }
 
-// 删除菜单（使用强类型 DataIdsForm，支持批量删除）
+// 删除菜单（使用强类型 DataIdsForm，支持批量删除；OpenDataDelete=false 时仅 superadmin 放行）
 func (c *SysMenusCont) Page_del(pnctx *pncontext.PnContext) error {
-	if !core.GConfig.OpenDataDelete {
+	if !core.GConfig.OpenDataDelete && !utils.IsSuperAdmin(pnctx) {
 		return utils.RespDeleteDisabled(pnctx)
 	}
 	var dataForm models.DataIdsForm

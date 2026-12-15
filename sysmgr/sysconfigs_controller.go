@@ -64,9 +64,9 @@ func (c *SysConfigsCont) Page_edit(pnctx *pncontext.PnContext) error {
 	return pnctx.RespOK(nil, "修改成功.")
 }
 
-// Page_del 删除配置项（非 sys 项）
+// Page_del 删除配置项（非 sys 项；OpenDataDelete=false 时仅 superadmin 放行）
 func (c *SysConfigsCont) Page_del(pnctx *pncontext.PnContext) error {
-	if !core.GConfig.OpenDataDelete {
+	if !core.GConfig.OpenDataDelete && !utils.IsSuperAdmin(pnctx) {
 		return utils.RespDeleteDisabled(pnctx)
 	}
 	var form models.DataIdsForm

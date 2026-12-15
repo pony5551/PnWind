@@ -65,7 +65,7 @@ type SysConfig struct { ... }
 | `TrustedProxies` | `[]string` | L7 反向代理可信 IP 或网段清单，只信任清单内代理发来的 `TrustProxyHeader` |
 | `PprofAddr` | `string` | 性能剖析的监听地址，空着不开，见"性能剖析（pprof）说明" |
 | `SysApiEnabled` | `bool` | 是否启用系统内置 API（现在没有代码读它）|
-| `OpenDataDelete` | `bool` | 是否允许数据删除操作（默认 `false`）|
+| `OpenDataDelete` | `bool` | 是否对非超级管理员开放数据删除操作（默认 `false`；超级管理员 `user_type=1` 且 `user_id="superadmin"` 不受该开关限制）|
 | `Debug` | `bool` | 调试模式（默认 `false`），影响模板热重载与调试入口页 |
 | `Fiber` | `fiber.Config` | Fiber 框架配置 |
 | `IdGen` | `*PnIDGenerator` | 雪花ID生成器，`Boot` 第 1 步创建，在这之前是 nil |
@@ -454,7 +454,7 @@ log.Errorf("请求 %s 出错: %v", path, err) // 带 f：按格式串
 ## 注意事项
 
 - `GConfig.Debug` 默认为 `false`（由配置文件 `Debug` 控制），生产环境应保持 `false`；仅本地开发需要模板热重载或查看 `/web/` 路由清单时设为 `true`
-- `OpenDataDelete` 控制是否开放数据删除接口，生产环境应保持 `false`
+- `OpenDataDelete` 控制是否对非超级管理员开放数据删除接口，生产环境应保持 `false`；超级管理员（`user_type=1` 且 `user_id="superadmin"`）不受该开关限制
 - `core/util` 的 `PnHttpGet` / `PnHttpPost` / `HttpPost` / `HttpPostEx` 保持默认兼容（支持可信内网地址调用，带超时与 10MB 响应体上限）；凡涉及外部回调、Webhook 或用户可控 URL，请显式使用 `PnHttpGetSafe` / `PnHttpPostSafe`（经 `SafeDial` 拦截环回、私网、云元数据 `169.254.169.254`、`0.0.0.0/8` 与 CGNAT 地址并防 DNS Rebinding）
 - `GConfig.IdGen` 由 `Boot` 第 1 步创建，在这之前是 nil；`Boot()` 返回时会调用 `Stop()`，业务代码不应在 `Boot()` 返回后继续使用
 - 多个节点同时运行时，每个节点的 `DeviceId` 要不一样，雪花ID才不会重复

@@ -28,9 +28,9 @@ func (c *SysLogOptCont) Page_list(pnctx *pncontext.PnContext) error {
 	return pnctx.RespOK(dataRoot.Data, "")
 }
 
-// Page_del 批量删除操作日志（仅限 superadmin，且受 OpenDataDelete 物理删除开关约束）
+// Page_del 批量删除操作日志（仅限 superadmin；OpenDataDelete=false 时仅 superadmin 放行，非超管返回 -90001）
 func (c *SysLogOptCont) Page_del(pnctx *pncontext.PnContext) error {
-	if !core.GConfig.OpenDataDelete {
+	if !core.GConfig.OpenDataDelete && !utils.IsSuperAdmin(pnctx) {
 		return utils.RespDeleteDisabled(pnctx)
 	}
 	if !utils.IsSuperAdmin(pnctx) {
@@ -46,9 +46,9 @@ func (c *SysLogOptCont) Page_del(pnctx *pncontext.PnContext) error {
 	return pnctx.RespOK(nil, "删除操作日志成功.")
 }
 
-// Page_clear 清空操作日志（仅限 superadmin，且受 OpenDataDelete 物理删除开关约束）
+// Page_clear 清空操作日志（仅限 superadmin；OpenDataDelete=false 时仅 superadmin 放行，非超管返回 -90001）
 func (c *SysLogOptCont) Page_clear(pnctx *pncontext.PnContext) error {
-	if !core.GConfig.OpenDataDelete {
+	if !core.GConfig.OpenDataDelete && !utils.IsSuperAdmin(pnctx) {
 		return utils.RespDeleteDisabled(pnctx)
 	}
 	if !utils.IsSuperAdmin(pnctx) {

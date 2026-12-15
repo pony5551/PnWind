@@ -56,9 +56,9 @@ func (c *SysDeptCont) Page_edit(pnctx *pncontext.PnContext) error {
 	return pnctx.RespOK(nil, "修改部门成功.")
 }
 
-// Page_del 批量删除部门
+// Page_del 批量删除部门（OpenDataDelete=false 时仅 superadmin 放行）
 func (c *SysDeptCont) Page_del(pnctx *pncontext.PnContext) error {
-	if !core.GConfig.OpenDataDelete {
+	if !core.GConfig.OpenDataDelete && !utils.IsSuperAdmin(pnctx) {
 		return utils.RespDeleteDisabled(pnctx)
 	}
 	var dataForm models.DataIdsForm

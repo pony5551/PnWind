@@ -78,9 +78,9 @@ func (c *SysRoleCont) Page_edit(pnctx *pncontext.PnContext) error {
 	return pnctx.RespOK(nil, "修改角色成功.")
 }
 
-// pageDel 删除角色（当前业务不启用，保留完整骨架供后续使用）
+// pageDel 删除角色（当前业务不启用，保留完整骨架供后续使用；OpenDataDelete=false 时仅 superadmin 放行）
 func (c *SysRoleCont) pageDel(pnctx *pncontext.PnContext) error {
-	if !core.GConfig.OpenDataDelete {
+	if !core.GConfig.OpenDataDelete && !utils.IsSuperAdmin(pnctx) {
 		return utils.RespDeleteDisabled(pnctx)
 	}
 	var dataForm models.DataIdsForm
