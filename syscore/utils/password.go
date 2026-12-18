@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -34,6 +35,11 @@ const (
 	argon2SaltLen        = 16
 	argon2KeyLen  uint32 = 32
 
+	// Argon2id 全局并发度护栏默认边界：单次计算瞬时分配 64 MiB，将并发上限约束在 [2, 8]（128~512 MiB 峰值），
+	// 防止分布式并发登录洪峰在低配容器上瞬间打爆内存（OOM Kill）。
+	argon2MinConcurrent = 2
+	argon2MaxConcurrent = 8
+
 	// 口令传输模式常量与请求头名（4B 可协商双轨协议）。
 	PwdModeLegacyMD5 = "md5x3"
 	PwdModePlain     = "plain"
@@ -45,11 +51,59 @@ var (
 	dummyHash         []byte
 	allowLegacyMD5    atomic.Bool
 	lastPlainWarnUnix atomic.Int64
+	// argon2SemPtr 指向当前生效的 Argon2id 并发度有界信号量；通过局部快照配对申请与释放，确保运行期动态调整无死锁。
+	argon2SemPtr atomic.Pointer[chan struct{}]
 )
+
+func defaultArgon2MaxConcurrent() int {
+	n := runtime.GOMAXPROCS(0)
+	if n < argon2MinConcurrent {
+		return argon2MinConcurrent
+	}
+	if n > argon2MaxConcurrent {
+		return argon2MaxConcurrent
+	}
+	return n
+}
+
+// SetArgon2MaxConcurrent 动态设置进程内同时执行 Argon2id 慢哈希的最大并发数（防止并发登录瞬时内存放大导致 OOM）。
+// 传入 <= 0 时恢复为按 CPU 核数自动计算的默认值（[2, 8]）。并发安全：替换信号量不影响已在执行中的配对释放。
+func SetArgon2MaxConcurrent(limit int) {
+	if limit <= 0 {
+		limit = defaultArgon2MaxConcurrent()
+	}
+	ch := make(chan struct{}, limit)
+	argon2SemPtr.Store(&ch)
+}
+
+// Argon2MaxConcurrent 返回当前生效的 Argon2id 最大并发槽位数。
+func Argon2MaxConcurrent() int {
+	return cap(getArgon2Sem())
+}
+
+func getArgon2Sem() chan struct{} {
+	if ptr := argon2SemPtr.Load(); ptr != nil && *ptr != nil {
+		return *ptr
+	}
+	ch := make(chan struct{}, defaultArgon2MaxConcurrent())
+	if argon2SemPtr.CompareAndSwap(nil, &ch) {
+		return ch
+	}
+	return *argon2SemPtr.Load()
+}
+
+// deriveArgon2IDKey 在有界并发信号量保护下执行 argon2.IDKey，严格限制同一时刻驻留内存的 64 MiB 哈希工作区总数。
+func deriveArgon2IDKey(password, salt []byte, iterations, memory uint32, parallelism uint8, keyLen uint32) []byte {
+	sem := getArgon2Sem()
+	sem <- struct{}{}
+	defer func() { <-sem }()
+	return argon2.IDKey(password, salt, iterations, memory, parallelism, keyLen)
+}
 
 func init() {
 	// 默认兼容传统 3×MD5 客户端以便平滑迁移；可通过配置 PwdAllowLegacyMD5=false 关闭
 	allowLegacyMD5.Store(true)
+	SetArgon2MaxConcurrent(0)
 }
 
 // IsLegacyMD5Allowed 返回当前是否允许未升级的账号通过传统 3×MD5 协议登录。
@@ -156,7 +210,7 @@ func HashPasswordArgon2id(raw string) (string, error) {
 	if _, err := rand.Read(salt); err != nil {
 		return "", fmt.Errorf("生成口令随机盐失败: %w", err)
 	}
-	key := argon2.IDKey([]byte(raw), salt, argon2Time, argon2Memory, argon2Threads, argon2KeyLen)
+	key := deriveArgon2IDKey([]byte(raw), salt, argon2Time, argon2Memory, argon2Threads, argon2KeyLen)
 	return fmt.Sprintf("$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s",
 		argon2.Version,
 		argon2Memory,
@@ -193,7 +247,7 @@ func verifyArgon2id(stored, raw string) bool {
 	if err != nil || len(wantHash) < 16 || len(wantHash) > 128 {
 		return false
 	}
-	gotHash := argon2.IDKey([]byte(raw), salt, iterations, memory, parallelism, uint32(len(wantHash)))
+	gotHash := deriveArgon2IDKey([]byte(raw), salt, iterations, memory, parallelism, uint32(len(wantHash)))
 	return subtle.ConstantTimeCompare(gotHash, wantHash) == 1
 }
 

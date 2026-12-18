@@ -20,6 +20,7 @@ import (
 	"github.com/pony5551/PnWind/syscore/models"
 
 	"github.com/jackc/pgx/v5"
+	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -134,13 +135,19 @@ type tokenRowWithDept struct {
 	HasDept bool  `db:"has_dept"`
 }
 
-// Store 托管在线令牌的 L1/L2 缓存、用户到令牌倒排索引、活跃时间异步刷盘及跨节点失效联动。
+// Store 托管在线令牌的 L1/L2 缓存、活跃时间异步刷盘及跨节点失效联动。
+//
+// 内存与并发安全约定：
+//   - 不再额外维护可能随 TTL/容量淘汰持续残留的独立倒排 map，按用户吊销直接对有界 16 分片 L1 执行 DeleteFunc，
+//     既彻底杜绝倒排索引无界泄漏，又消除 Lookup 热路径额外加锁；
+//   - revokeGen 为全局单调吊销代际号：每次本地/集群失效或清空先递增 revokeGen，Lookup 回源前采样代际号，
+//     仅当加载期间未发生任何吊销（revokeGen 未变化）时才回写 L1/L2，彻底封堵“冷回源旧快照覆盖并发吊销”的令牌复活竞态。
 type Store struct {
 	l1  *cache.TypedCache[string, *Principal]
 	ttl time.Duration
 
-	idxMu      sync.RWMutex
-	userTokens map[string]map[string]struct{}
+	sf        singleflight.Group
+	revokeGen atomic.Uint64
 
 	touch *touchBuffer
 }
@@ -176,25 +183,34 @@ func NewStore(maxEntries int, ttl time.Duration) *Store {
 		ttl = DefaultTTL
 	}
 	return &Store{
-		l1:         cache.NewStringTypedCache[*Principal](maxEntries),
-		ttl:        ttl,
-		userTokens: make(map[string]map[string]struct{}),
-		touch:      newTouchBuffer(),
+		l1:    cache.NewStringTypedCache[*Principal](maxEntries),
+		ttl:   ttl,
+		touch: newTouchBuffer(),
 	}
 }
 
 // Lookup 按 tokenID 解析只读认证主体：优先命中 L1 内存分片缓存，未命中时经 singleflight 查 L2（外接 Redis）与 PostgreSQL。
 // 令牌不存在时返回 pgx.ErrNoRows（可用 database.IsNoRows 判断）。
+// 回源前后比对 revokeGen 代际号：若回源期间并发触发了吊销/清空，则拒绝将潜在旧快照写回 L1/L2，防止已吊销会话复活。
 func (s *Store) Lookup(ctx context.Context, db database.Querier, tokenID string) (*Principal, error) {
 	if tokenID == "" {
 		return nil, pgx.ErrNoRows
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if p, ok := s.l1.Get(tokenID); ok && p != nil {
 		return p, nil
 	}
-	return s.l1.GetOrLoad(ctx, tokenID, s.ttl, func(loadCtx context.Context) (*Principal, error) {
+	ch := s.sf.DoChan(tokenID, func() (any, error) {
+		if p, ok := s.l1.Get(tokenID); ok && p != nil {
+			return p, nil
+		}
+		// 采样当前吊销代际号；任何并发失效都会在删缓存前先递增 revokeGen
+		gen := s.revokeGen.Load()
+
 		// 脱离首个请求取消链但保留严格 10s 上限，防止首个客户端断开连带取消 singleflight 合并等待的其余请求
-		qCtx, qCancel := context.WithTimeout(context.WithoutCancel(loadCtx), 10*time.Second)
+		qCtx, qCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer qCancel()
 
 		// 若接入了外部分布式缓存（如 Redis），优先尝试 L2
@@ -203,7 +219,9 @@ func (s *Store) Lookup(ctx context.Context, db database.Querier, tokenID string)
 		if useL2 {
 			if cp, ok := cache.GetJSON[cachedPrincipal](qCtx, l2, l2KeyPrefix+tokenID); ok {
 				p := NewPrincipal(cp.Token, cp.DeptID, cp.HasDept)
-				s.indexToken(p.Token.UserId, tokenID)
+				if s.revokeGen.Load() == gen {
+					s.l1.Set(tokenID, p, s.ttl)
+				}
 				return p, nil
 			}
 		}
@@ -218,79 +236,78 @@ func (s *Store) Lookup(ctx context.Context, db database.Querier, tokenID string)
 			return nil, err
 		}
 		p := NewPrincipal(row.SysTokenList, row.DeptID, row.HasDept)
-		s.indexToken(p.Token.UserId, tokenID)
-		if useL2 {
-			_ = cache.SetJSON(qCtx, l2, l2KeyPrefix+tokenID, cachedPrincipal{
-				Token:   row.SysTokenList,
-				DeptID:  row.DeptID,
-				HasDept: row.HasDept,
-			}, s.ttl)
+		// 仅当回源窗口内未发生任何吊销时才回填 L1/L2，防止并发踢线/登出后旧快照写回缓存复活 60s
+		if s.revokeGen.Load() == gen {
+			s.l1.Set(tokenID, p, s.ttl)
+			if useL2 {
+				_ = cache.SetJSON(qCtx, l2, l2KeyPrefix+tokenID, cachedPrincipal{
+					Token:   row.SysTokenList,
+					DeptID:  row.DeptID,
+					HasDept: row.HasDept,
+				}, s.ttl)
+			}
 		}
 		return p, nil
 	})
-}
-
-func (s *Store) indexToken(userID, tokenID string) {
-	if userID == "" || tokenID == "" {
-		return
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		p, _ := res.Val.(*Principal)
+		return p, nil
 	}
-	s.idxMu.Lock()
-	set := s.userTokens[userID]
-	if set == nil {
-		set = make(map[string]struct{}, 2)
-		s.userTokens[userID] = set
-	}
-	set[tokenID] = struct{}{}
-	s.idxMu.Unlock()
 }
 
 func (s *Store) evictLocalTokens(tokenIDs ...string) {
 	if len(tokenIDs) == 0 {
 		return
 	}
-	for _, tid := range tokenIDs {
-		if p, ok := s.l1.Get(tid); ok && p != nil {
-			s.idxMu.Lock()
-			if set := s.userTokens[p.Token.UserId]; set != nil {
-				delete(set, tid)
-				if len(set) == 0 {
-					delete(s.userTokens, p.Token.UserId)
-				}
-			}
-			s.idxMu.Unlock()
-		}
-	}
+	// 先推进吊销代际号，确保此刻尚未完成回源的并发 Lookup 均无法将旧快照回填 L1
+	s.revokeGen.Add(1)
 	s.l1.Delete(tokenIDs...)
 	s.touch.discard(tokenIDs...)
 }
 
-func (s *Store) evictLocalUsers(userIDs ...string) {
+// evictLocalUsers 清除指定用户在本节点 L1 中缓存的全部令牌与待刷活跃时间，并返回被移除的 tokenID 列表（供外接 L2 联动删除）。
+func (s *Store) evictLocalUsers(userIDs ...string) []string {
 	if len(userIDs) == 0 {
-		return
+		return nil
 	}
-	var tids []string
-	s.idxMu.Lock()
+	// 先推进吊销代际号，阻断正在途中的回源请求回填已被吊销用户的旧令牌
+	s.revokeGen.Add(1)
+	uidSet := make(map[string]struct{}, len(userIDs))
 	for _, uid := range userIDs {
-		if set := s.userTokens[uid]; len(set) > 0 {
-			for tid := range set {
-				tids = append(tids, tid)
-			}
-			delete(s.userTokens, uid)
+		if uid != "" {
+			uidSet[uid] = struct{}{}
 		}
 	}
-	s.idxMu.Unlock()
+	if len(uidSet) == 0 {
+		return nil
+	}
+	var tids []string
+	s.l1.DeleteFunc(func(tid string, p *Principal) bool {
+		if p == nil {
+			return false
+		}
+		if _, hit := uidSet[p.Token.UserId]; hit {
+			tids = append(tids, tid)
+			return true
+		}
+		return false
+	})
 	if len(tids) > 0 {
-		s.l1.Delete(tids...)
 		s.touch.discard(tids...)
 	}
+	return tids
 }
 
-// ClearLocal 清空本节点全部会话 L1 缓存与倒排索引（用于单测或重连兜底）。
+// ClearLocal 清空本节点全部会话 L1 缓存（用于单测或重连兜底），并推进吊销代际号阻断在途回源旧快照回写。
 func (s *Store) ClearLocal() {
+	s.revokeGen.Add(1)
 	s.l1.Clear()
-	s.idxMu.Lock()
-	clear(s.userTokens)
-	s.idxMu.Unlock()
 }
 
 // InvalidateTokens 主动失效指定 tokenID 列表（同步删 L1/L2 并向集群广播）。
@@ -314,12 +331,12 @@ func (s *Store) InvalidateTokens(ctx context.Context, tokenIDs ...string) {
 	if len(keys) == 0 {
 		return
 	}
+	// 先 0ms 失效本节点 L1 并推进 revokeGen（防止外部自定义异步 ClusterSync 总线存在回环窗口）
+	s.evictLocalTokens(tokenIDs...)
 	if useL2 && len(l2Keys) > 0 {
 		l2.Delete(ctx, l2Keys...)
 	}
-	// 仅在默认总线或本地执行：非默认独立 Store 实例也保证本机立即失效
 	if s != defaultStore.Load() {
-		s.evictLocalTokens(tokenIDs...)
 		return
 	}
 	_ = clustersync.PublishDefault(ctx, clustersync.Event{
@@ -339,24 +356,18 @@ func (s *Store) InvalidateUsers(ctx context.Context, kickWS bool, userIDs ...str
 	if kickWS {
 		prefix = "u:" // revoke + kick WS
 	}
-	// 若存在外部 L2 缓存，一并删除本节点索引到的该用户令牌键
+	// 先 0ms 摘除本节点 L1 对应令牌并推进 revokeGen；若存在外部 L2 缓存则联动删除对应键
+	evicted := s.evictLocalUsers(userIDs...)
 	l2 := cache.Default()
-	if !cache.IsLocalStore(l2) {
-		var l2Keys []string
-		s.idxMu.RLock()
-		for _, uid := range userIDs {
-			for tid := range s.userTokens[uid] {
-				l2Keys = append(l2Keys, l2KeyPrefix+tid)
-			}
+	if !cache.IsLocalStore(l2) && len(evicted) > 0 {
+		l2Keys := make([]string, 0, len(evicted))
+		for _, tid := range evicted {
+			l2Keys = append(l2Keys, l2KeyPrefix+tid)
 		}
-		s.idxMu.RUnlock()
-		if len(l2Keys) > 0 {
-			l2.Delete(ctx, l2Keys...)
-		}
+		l2.Delete(ctx, l2Keys...)
 	}
 
 	if s != defaultStore.Load() {
-		s.evictLocalUsers(userIDs...)
 		return
 	}
 	keys := make([]string, 0, len(userIDs))

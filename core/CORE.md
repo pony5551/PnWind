@@ -491,7 +491,7 @@ log.Errorf("请求 %s 出错: %v", path, err) // 带 f：按格式串
 
 - **模块生命周期（`core/module.go`、`core/app.go`）**：业务模块实现极简 `Module` 接口（`Name() string`），并按需组合 `Initializer`、`RouteRegistrar`、`Starter`、`Stopper`、`MigrationProvider`，经 `app.Use(mods...)` 显式装配；`Boot` 按注册顺序执行 `Init` → `RegisterRoutes` → `Start`，优雅退出时在 `Tasks.Stop()` 之后按注册逆序无超时执行 `Stop`。
 - **类型安全扩展（`core/ext.go`）**：基于 `SysExtension` 提供泛型助手 `core.RegisterExt[T]`、`core.GetExt[T]`、`core.MustExt[T]`、`core.RangeExt[T]`，避免跨模块弱类型断言风险。
-- **高性能有界缓存（`core/cache`）**：定义 `Store` 接口（`Get` / `Set` / `Delete` / `DeletePrefix`，`[]byte` 值语义）、可选 `AtomicPopStore` 原子弹出接口（`GetAndDelete`，供 OIDC 一次性票据等防重放场景）、泛型 `GetJSON`/`SetJSON`/`GetOrLoad`（内置 `Singleflight` 防击穿）与零序列化只读泛型缓存 `TypedCache[K, V]`；默认采用 16 分片 FNV-1a 有界 O(1) 抽样淘汰、不额外起协程的 `MemoryStore`，多活部署可经 `app.SetCache(redisStore)` 替换为 Redis。
+- **高性能有界缓存（`core/cache`）**：定义 `Store` 接口（`Get` / `Set` / `Delete` / `DeletePrefix`，`[]byte` 值语义）、可选 `AtomicPopStore` 原子弹出接口（`GetAndDelete`，供 OIDC 一次性票据等防重放场景）、泛型 `GetJSON`/`SetJSON`/`GetOrLoad`（内置 `Singleflight` 防击穿与 `DoChan + WithoutCancel` 取消隔离，防首个调用方取消毒害同键等待者）与零序列化只读泛型缓存 `TypedCache[K, V]`；默认采用 16 分片 FNV-1a 有界 O(1) 抽样淘汰、不额外起协程的 `MemoryStore`，多活部署可经 `app.SetCache(redisStore)` 替换为 Redis。
 - **命名空间 SQL 迁移（`core/pnmigrate`）**：底座与各业务模块通过 `embed.FS` 注册独立命名空间（如 `pnwind`、`demo_todo`），记录于 `db_sys_migrations`；`Up`/`Baseline` 持 PostgreSQL 咨询锁并执行 LF 归一化 SHA-256 校验和比对，提供 `Status`/`Up`/`Baseline` 三种操作与命令行入口 `PnWind migrate status|up|baseline`。
 
 ---

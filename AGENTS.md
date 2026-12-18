@@ -86,7 +86,7 @@ PnWind：Go 中后台用户管理框架（Fiber v3 · pgx/v5/pgxpool · PostgreS
 | `pnpm install`、`pnpm build`（在 `frontend/mgr-vue/` 里） | 构建前端，产物在 `frontend/mgr-vue/dist/mgr`，复制成 `_bin/public/mgr`（访问地址 `/mgr/`） |
 | `pnpm dev`（在 `frontend/mgr-vue/` 里） | 前端开发服务器，8848 端口，`/web` 开头的请求转给 `http://127.0.0.1:9001` |
 
-需要 Go 1.26.11 及以上。
+需要 Go 1.26.12 及以上。
 
 静态检查另有 golangci-lint，配置是仓库根目录的 `.golangci.yml`。不用安装，直接从源码运行（第一次要下载、构建，之后走缓存）：`go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run ./...`。不在检查范围里的仅有一处：项目自带的通用库 `core/pnlibs/`（`core/util/` 与 `syscore/utils/` 均已纳入全仓门禁）。
 

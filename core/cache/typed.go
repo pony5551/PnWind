@@ -175,26 +175,39 @@ func (tc *TypedCache[K, V]) evictOtherShard(skip *typedShard[K, V], now time.Tim
 }
 
 // GetOrLoad 先读缓存，未命中时经 singleflight 合并并发加载并回填缓存；loader 报错时不缓存。
+// 取消隔离语义：通过 DoChan + detachSingleflightCtx 确保首个调用方提前取消时立即返回 ctx.Err()，
+// 且不会连带取消同一 singleflight 组内其他未取消的并发等待者。
 func (tc *TypedCache[K, V]) GetOrLoad(ctx context.Context, key K, ttl time.Duration, loader func(context.Context) (V, error)) (V, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if v, ok := tc.Get(key); ok {
 		return v, nil
 	}
-	val, err, _ := tc.sf.Do(fmt.Sprint(key), func() (any, error) {
+	ch := tc.sf.DoChan(fmt.Sprint(key), func() (any, error) {
 		if v, ok := tc.Get(key); ok {
 			return v, nil
 		}
-		loaded, loadErr := loader(ctx)
+		loadCtx, cancel := detachSingleflightCtx(ctx)
+		defer cancel()
+		loaded, loadErr := loader(loadCtx)
 		if loadErr != nil {
 			return nil, loadErr
 		}
 		tc.Set(key, loaded, ttl)
 		return loaded, nil
 	})
-	if err != nil {
+	select {
+	case <-ctx.Done():
 		var zero V
-		return zero, err
+		return zero, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			var zero V
+			return zero, res.Err
+		}
+		return res.Val.(V), nil
 	}
-	return val.(V), nil
 }
 
 // Delete 删除一个或多个指定键。

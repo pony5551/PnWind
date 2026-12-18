@@ -208,24 +208,46 @@ func redactValidJSON(raw []byte) (string, bool) {
 	return strings.TrimSuffix(buf.String(), "\n"), true
 }
 
-// redactTruncatedJSON 用于 >64KB 截断或语法畸形 JSON 的增强正则回退脱敏。
+// redactTruncatedJSON 用于 >64KB 截断或语法畸形 JSON 的单遍扫描增强正则回退脱敏。
+// 通过 FindAllStringSubmatchIndex 一次定位全部匹配与子组起止位置（避免 ReplaceAllStringFunc 回调内二次跑正则的 CPU 放大），
 // 对匹配到的键先做 JSON 字符串解码，确保即使在截断 JSON 中使用 "\u0070assword" 等 Unicode 转义也无法绕过。
 func redactTruncatedJSON(s string) string {
-	return jsonKVFallback.ReplaceAllStringFunc(s, func(match string) string {
-		sub := jsonKVFallback.FindStringSubmatch(match)
-		if len(sub) < 3 {
-			return match
+	locs := jsonKVFallback.FindAllStringSubmatchIndex(s, -1)
+	if len(locs) == 0 {
+		return s
+	}
+	var (
+		b       strings.Builder
+		lastEnd int
+		changed bool
+	)
+	for _, m := range locs {
+		if len(m) < 6 || m[2] < 0 || m[4] < 0 {
+			continue
 		}
-		keyTok, sep := sub[1], sub[2]
+		keyTok := s[m[2]:m[3]]
 		var decodedKey string
 		if err := json.Unmarshal([]byte(keyTok), &decodedKey); err != nil {
 			decodedKey = strings.Trim(keyTok, `"`)
 		}
-		if isSensitiveKey(decodedKey) {
-			return keyTok + sep + `"***"`
+		if !isSensitiveKey(decodedKey) {
+			continue
 		}
-		return match
-	})
+		if !changed {
+			b.Grow(len(s))
+			changed = true
+		}
+		b.WriteString(s[lastEnd:m[0]])
+		b.WriteString(keyTok)
+		b.WriteString(s[m[4]:m[5]])
+		b.WriteString(`"***"`)
+		lastEnd = m[1]
+	}
+	if !changed {
+		return s
+	}
+	b.WriteString(s[lastEnd:])
+	return b.String()
 }
 
 // redactFormOrQuery 按 & 切分并脱敏 URL 查询串或 application/x-www-form-urlencoded 表单负载中的敏感键值。

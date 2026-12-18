@@ -31,6 +31,8 @@ func TestTotpURLAndCheck(t *testing.T) {
 		t.Fatalf("DecodeString 失败: %v", err)
 	}
 	uid := "totp-unit-test-user"
+	TotpReset(uid)
+	t.Cleanup(func() { TotpReset(uid) })
 	code := totpCode(key, uint64(time.Now().Unix()/totpStep))
 
 	if rc := TotpCheck(uid, secret, code); rc != 0 {
@@ -40,13 +42,18 @@ func TestTotpURLAndCheck(t *testing.T) {
 	if rc := TotpCheck(uid, secret, code); rc != utils.Resp_code_loginFail10037 {
 		t.Fatalf("重放同一步验证码应返回 %d，got %d", utils.Resp_code_loginFail10037, rc)
 	}
+	// 构造确定性错误码，避免极小概率与当前时间窗合法码碰撞
+	wrongCode := "000000"
+	if _, matched := totpMatch(secret, wrongCode, time.Now()); matched {
+		wrongCode = "999999"
+	}
 	// 累计错满 totpFailMax 次（上面重放已记 1 次）触发锁定
 	for i := 0; i < totpFailMax-2; i++ {
-		if rc := TotpCheck(uid, secret, "000000"); rc != utils.Resp_code_loginFail10037 {
+		if rc := TotpCheck(uid, secret, wrongCode); rc != utils.Resp_code_loginFail10037 {
 			t.Fatalf("第 %d 次错误期望 %d，got %d", i+2, utils.Resp_code_loginFail10037, rc)
 		}
 	}
-	if rc := TotpCheck(uid, secret, "000000"); rc != utils.Resp_code_loginFail10039 {
+	if rc := TotpCheck(uid, secret, wrongCode); rc != utils.Resp_code_loginFail10039 {
 		t.Fatalf("达到错误上限应返回锁定码 %d，got %d", utils.Resp_code_loginFail10039, rc)
 	}
 }

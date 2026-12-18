@@ -265,3 +265,21 @@ func TestAsyncLogFlushReadYourOwnWrites(t *testing.T) {
 		t.Fatalf("Flush 返回后应立即落库 2 条，实际 %d 条", got)
 	}
 }
+
+// TestRedactTruncatedJSONSinglePass 验证单遍扫描回退脱敏正确覆盖 Unicode 键转义、截断边界与非敏感零改动。
+func TestRedactTruncatedJSONSinglePass(t *testing.T) {
+	pad := strings.Repeat("a", maxBody+256)
+	raw := []byte(`{"\u0070assword":"TRUNC_SECRET_001","totp":123456,"user":"alice","pad":"` + pad + `"}`)
+	out := Body(raw)
+	if strings.Contains(out, "TRUNC_SECRET_001") || strings.Contains(out, "123456") {
+		t.Fatalf("超 64KB 截断 JSON 敏感字段未脱敏: %s", out[:min(200, len(out))])
+	}
+	if !strings.Contains(out, `"alice"`) || !strings.Contains(out, `"***"`) {
+		t.Fatalf("普通字段应保留且敏感值应替换为 ***: %s", out[:min(200, len(out))])
+	}
+
+	plain := `{"name":"bob","count":42`
+	if got := redactTruncatedJSON(plain); got != plain {
+		t.Fatalf("无敏感键时应原样返回，期望 %q，实际 %q", plain, got)
+	}
+}

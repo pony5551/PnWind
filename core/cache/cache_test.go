@@ -209,3 +209,100 @@ func TestGetOrLoadSingleflightAndTypedCache(t *testing.T) {
 		t.Fatal("DeleteFunc 后 b 不应命中")
 	}
 }
+
+// TestGetOrLoadCallerCancelDoesNotPoisonPeers 验证首个调用方提前取消上下文时：
+// 1. 被取消的调用方立即返回 context.Canceled；
+// 2. 同键其他未取消的并发等待者不受连带影响，照常取得共享回源结果并写入缓存。
+func TestGetOrLoadCallerCancelDoesNotPoisonPeers(t *testing.T) {
+	t.Run("TypedCache", func(t *testing.T) {
+		tc := NewStringTypedCache[string](16)
+		started := make(chan struct{})
+		release := make(chan struct{})
+
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		var (
+			err1, err2 error
+			val2       string
+			wg         sync.WaitGroup
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, err1 = tc.GetOrLoad(ctx1, "shared", time.Minute, func(c context.Context) (string, error) {
+				close(started)
+				select {
+				case <-c.Done():
+					return "", c.Err()
+				case <-release:
+					return "ok-typed", nil
+				}
+			})
+		}()
+		<-started
+		go func() {
+			defer wg.Done()
+			val2, err2 = tc.GetOrLoad(context.Background(), "shared", time.Minute, func(_ context.Context) (string, error) {
+				return "should-not-run", nil
+			})
+		}()
+
+		time.Sleep(15 * time.Millisecond)
+		cancel1()
+		time.Sleep(15 * time.Millisecond)
+		close(release)
+		wg.Wait()
+
+		if err1 == nil {
+			t.Fatal("被取消的首个调用方应返回取消错误")
+		}
+		if err2 != nil || val2 != "ok-typed" {
+			t.Fatalf("未取消的并发等待者不应被毒害，实际 val=%q err=%v", val2, err2)
+		}
+	})
+
+	t.Run("MemoryStore", func(t *testing.T) {
+		ms := NewMemoryStore(16)
+		started := make(chan struct{})
+		release := make(chan struct{})
+
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		var (
+			err1, err2 error
+			val2       string
+			wg         sync.WaitGroup
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, err1 = GetOrLoad(ctx1, ms, "shared-ms", time.Minute, func(c context.Context) (string, error) {
+				close(started)
+				select {
+				case <-c.Done():
+					return "", c.Err()
+				case <-release:
+					return "ok-store", nil
+				}
+			})
+		}()
+		<-started
+		go func() {
+			defer wg.Done()
+			val2, err2 = GetOrLoad(context.Background(), ms, "shared-ms", time.Minute, func(_ context.Context) (string, error) {
+				return "should-not-run", nil
+			})
+		}()
+
+		time.Sleep(15 * time.Millisecond)
+		cancel1()
+		time.Sleep(15 * time.Millisecond)
+		close(release)
+		wg.Wait()
+
+		if err1 == nil {
+			t.Fatal("被取消的首个调用方应返回取消错误")
+		}
+		if err2 != nil || val2 != "ok-store" {
+			t.Fatalf("未取消的并发等待者不应被毒害，实际 val=%q err=%v", val2, err2)
+		}
+	})
+}

@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"sync"
 	"testing"
 )
 
@@ -74,5 +75,45 @@ func TestValidatePasswordInput(t *testing.T) {
 	}
 	if err := ValidatePasswordInput("not-a-32-char-md5", PwdModeLegacyMD5); err == nil {
 		t.Fatal("非 32 位十六进制串在 md5x3 模式下应被拒绝")
+	}
+}
+
+func TestArgon2ConcurrencyGuard(t *testing.T) {
+	orig := Argon2MaxConcurrent()
+	t.Cleanup(func() { SetArgon2MaxConcurrent(orig) })
+
+	if orig < argon2MinConcurrent || orig > argon2MaxConcurrent {
+		t.Fatalf("默认 Argon2id 并发护栏应位于 [%d, %d]，实际 %d", argon2MinConcurrent, argon2MaxConcurrent, orig)
+	}
+	SetArgon2MaxConcurrent(2)
+	if got := Argon2MaxConcurrent(); got != 2 {
+		t.Fatalf("SetArgon2MaxConcurrent(2) 未生效，实际 %d", got)
+	}
+
+	hash, err := HashPasswordArgon2id("GuardTest!2026")
+	if err != nil {
+		t.Fatalf("HashPasswordArgon2id 失败: %v", err)
+	}
+	// 并发校验并穿插动态调整并发上限，配合 -race 验证无死锁、无竞态且结果恒正确
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		idx := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if idx == 3 {
+				SetArgon2MaxConcurrent(3)
+			}
+			ok, _, rej := VerifyPasswordForMode(hash, "GuardTest!2026", PwdModePlain)
+			if !ok || rej {
+				t.Errorf("并发 Argon2id 校验应通过，实际 ok=%v rej=%v", ok, rej)
+			}
+		}()
+	}
+	wg.Wait()
+
+	SetArgon2MaxConcurrent(0)
+	if got := Argon2MaxConcurrent(); got != defaultArgon2MaxConcurrent() {
+		t.Fatalf("SetArgon2MaxConcurrent(0) 未恢复默认并发上限，实际 %d", got)
 	}
 }

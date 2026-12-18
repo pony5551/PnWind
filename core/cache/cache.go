@@ -120,29 +120,58 @@ func SetJSON[T any](ctx context.Context, s Store, key string, val T, ttl time.Du
 	return nil
 }
 
+// defaultSingleflightTimeout 是 GetOrLoad 隔离首个调用方取消后的默认回源保底超时，
+// 防止所有调用方提前取消且外层未设 deadline 时后台回源协程无限挂起。
+const defaultSingleflightTimeout = 30 * time.Second
+
+// detachSingleflightCtx 构造独立于首个调用方取消与短超时的回源上下文（避免 caller1 断连或极短超时毒害同键其他并发等待者），
+// 仅保留比默认保底超时更长的 deadline，否则统一施加 defaultSingleflightTimeout（30s）安全上限，杜绝后台协程泄漏。
+func detachSingleflightCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		return context.WithTimeout(context.Background(), defaultSingleflightTimeout)
+	}
+	base := context.WithoutCancel(ctx)
+	if dl, ok := ctx.Deadline(); ok && time.Until(dl) > defaultSingleflightTimeout {
+		return context.WithDeadline(base, dl)
+	}
+	return context.WithTimeout(base, defaultSingleflightTimeout)
+}
+
 // GetOrLoad 先查缓存，未命中时经 singleflight 合并同键并发回源并回填缓存；loader 返回错误时不写入缓存。
+// 取消隔离语义：通过 DoChan + WithoutCancel 确保单个调用方取消时立即返回 ctx.Err()，同时不连带取消同键其他并发等待者的共享回源。
 func GetOrLoad[T any](ctx context.Context, s Store, key string, ttl time.Duration, loader func(context.Context) (T, error)) (T, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if v, ok := GetJSON[T](ctx, s, key); ok {
 		return v, nil
 	}
 	sfKey := fmt.Sprintf("%p|%s", s, key)
-	val, err, _ := sfGroup.Do(sfKey, func() (any, error) {
+	ch := sfGroup.DoChan(sfKey, func() (any, error) {
+		loadCtx, cancel := detachSingleflightCtx(ctx)
+		defer cancel()
 		// 二次检查：等待 singleflight 期间可能已有前序调用回填
-		if v, ok := GetJSON[T](ctx, s, key); ok {
+		if v, ok := GetJSON[T](loadCtx, s, key); ok {
 			return v, nil
 		}
-		loaded, loadErr := loader(ctx)
+		loaded, loadErr := loader(loadCtx)
 		if loadErr != nil {
 			return nil, loadErr
 		}
-		_ = SetJSON(ctx, s, key, loaded, ttl)
+		_ = SetJSON(loadCtx, s, key, loaded, ttl)
 		return loaded, nil
 	})
-	if err != nil {
+	select {
+	case <-ctx.Done():
 		var zero T
-		return zero, err
+		return zero, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			var zero T
+			return zero, res.Err
+		}
+		return res.Val.(T), nil
 	}
-	return val.(T), nil
 }
 
 // -------------------------------------------------------------------------
