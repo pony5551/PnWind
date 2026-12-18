@@ -9,8 +9,8 @@ import (
 	"time"
 
 	"github.com/jmoiron/sqlx"
-	pg "github.com/lib/pq"
 
+	"github.com/pony5551/PnWind/core/database"
 	log "github.com/pony5551/PnWind/core/pnlogrus"
 	"github.com/pony5551/PnWind/sysauth/models"
 	"github.com/pony5551/PnWind/syscore/utils"
@@ -30,7 +30,14 @@ const userLoginDBTimeout = 15 * time.Second
 //
 // 核对通过时 code 是 0，返回这个用户和他在用户菜单里的权限键；不通过时 code 是上面的错误码（syscore/utils 的响应码）、
 // user 是 nil。err 是查库出错。
+// CheckLogin 核对一次用户登录（兼容入口：默认按 3×MD5 协议校验）。
+// 新客户端或支持双轨口令协议的入口请使用 CheckLoginWithMode。
 func CheckLogin(db *sqlx.DB, account, password, ip string) (user *models.SysUser, menuSet []string, code int, err error) {
+	return CheckLoginWithMode(db, account, password, ip, utils.PwdModeLegacyMD5)
+}
+
+// CheckLoginWithMode 按指定口令协议（plain / md5x3）核对一次用户登录，并在账号正常时自动原地升级存量摘要。
+func CheckLoginWithMode(db *sqlx.DB, account, password, ip, pwdMode string) (user *models.SysUser, menuSet []string, code int, err error) {
 	now := time.Now()
 	acct := strings.ToLower(account)
 	limitIP := publicIP(ip)
@@ -51,13 +58,16 @@ func CheckLogin(db *sqlx.DB, account, password, ip string) (user *models.SysUser
 		return nil, nil, 0, err
 	}
 	// 库里密码是空串的（新增用户时不设密码）一律登不上：不然直接调接口、密码传空串就对上了；
-	// 账号不存在、未设密码或存量 MD5 不匹配时补跑一次 bcrypt 空转，平衡耗时防账号枚举侧信道。
-	pwdOK, needUpgrade := false, false
+	// 账号不存在、未设密码或存量 MD5 不匹配时补跑一次慢哈希空转，平衡耗时防账号枚举侧信道。
+	pwdOK, needUpgrade, downgradeRejected := false, false, false
 	if user != nil && user.Password != "" {
-		pwdOK, needUpgrade = utils.VerifyPassword(user.Password, password)
+		pwdOK, needUpgrade, downgradeRejected = utils.VerifyPasswordForMode(user.Password, password, pwdMode)
+	}
+	if downgradeRejected {
+		return nil, nil, utils.Resp_code_loginFail10040, nil
 	}
 	if !pwdOK {
-		if user == nil || !utils.IsBcryptHash(user.Password) {
+		if user == nil || !utils.IsModernHash(user.Password) {
 			utils.VerifyDummyPassword(password)
 		}
 		if limitIP {
@@ -77,11 +87,11 @@ func CheckLogin(db *sqlx.DB, account, password, ip string) (user *models.SysUser
 		return nil, nil, utils.Resp_code_loginFail10043, nil
 	}
 
-	// 存量 32 位 MD5 口令核对通过且账号正常，原地升级为带随机盐的 bcrypt 慢哈希（升级失败只记日志，不阻断本次登录）
+	// 存量摘要核对通过且账号正常，按协议原地升级（plain 升级为 Argon2id，兼容模式升级为 bcrypt；失败只记日志，不阻断本次登录）
 	if needUpgrade {
-		if upgraded, herr := utils.HashPassword(password); herr == nil {
+		if upgraded, herr := utils.HashPasswordForMode(password, pwdMode); herr == nil {
 			if _, uerr := db.ExecContext(ctx, "UPDATE db_sys_users SET password=$1 WHERE user_id=$2 AND deleted_at IS NULL", upgraded, user.UserId); uerr != nil {
-				log.Warnf("原地升级用户登录密码为 bcrypt 失败 user_id=%s: %v", user.UserId, uerr)
+				log.Warnf("原地升级用户登录密码摘要失败 user_id=%s: %v", user.UserId, uerr)
 			} else {
 				user.Password = upgraded
 			}
@@ -134,8 +144,8 @@ func findUsers(ctx context.Context, db *sqlx.DB, cond string, args ...any) ([]mo
 
 // userMenuSet 这几个角色合起来的用户菜单权限：只认启用的角色（和管理员登录一样），只留用户菜单（menu_class 1）里有的权限键。
 // 角色里勾了管理菜单的权限键不带进令牌：用户的令牌里只有用户菜单的东西。一个都没有返回空的
-func userMenuSet(ctx context.Context, db *sqlx.DB, roles pg.StringArray) ([]string, error) {
-	menuSet := pg.StringArray{}
+func userMenuSet(ctx context.Context, db *sqlx.DB, roles database.StringArray) ([]string, error) {
+	menuSet := database.StringArray{}
 	err := db.GetContext(ctx, &menuSet, `select coalesce(array_agg(distinct k order by k), '{}') from db_sys_role r, unnest(r.menuset) as k
 		where r.code = any($1) and r.status = 1 and k in (select name from db_sys_menus where menu_class = $2)`,
 		roles, sysmodels.MenuClassUser)

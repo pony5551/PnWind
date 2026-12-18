@@ -78,10 +78,13 @@ func (c *SysRoleCont) Page_edit(pnctx *pncontext.PnContext) error {
 	return pnctx.RespOK(nil, "修改角色成功.")
 }
 
-// pageDel 删除角色（当前业务不启用，保留完整骨架供后续使用；OpenDataDelete=false 时仅 superadmin 放行）
-func (c *SysRoleCont) pageDel(pnctx *pncontext.PnContext) error {
+// Page_del 删除角色（仅限超级管理员 superadmin 操作）
+func (c *SysRoleCont) Page_del(pnctx *pncontext.PnContext) error {
 	if !core.GConfig.OpenDataDelete && !utils.IsSuperAdmin(pnctx) {
 		return utils.RespDeleteDisabled(pnctx)
+	}
+	if !utils.IsSuperAdmin(pnctx) {
+		return pnctx.RespErr(utils.Resp_code_authFail30002, "无权操作，仅限超级管理员")
 	}
 	var dataForm models.DataIdsForm
 	if err := pnctx.Bind(&dataForm); err != nil {

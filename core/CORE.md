@@ -4,8 +4,10 @@
 
 `core` 包是 PnWind 的框架核心层，负责：
 
-- 全局配置管理（`SysConfig` / `GConfig`）
+- 全局配置与应用容器管理（`SysConfig` / `App` / `GConfig`，支持 `PNWIND_*` 环境变量覆盖）
 - 数据库连接池初始化与管理
+- 命名空间 SQL 迁移引擎（`core/pnmigrate`）
+- 模块生命周期编排（`Module`：`Init` / `RegisterRoutes` / `Start` / `Stop` / `MigrationProvider`）与类型安全扩展（`RegisterExt[T]` / `GetExt[T]` / `MustExt[T]` / `RangeExt[T]`）
 - Fiber HTTP 服务启动与生命周期管理
 - 基础中间件（安全响应头、请求编号、访问日志、panic 兜底）和健康检查
 - 监听（可选的 L4 PROXY 协议与 L7 HTTP 反向代理信任链）和性能剖析（pprof）
@@ -26,16 +28,21 @@
 core/
 ├── 00_init.go         包初始化：初始化日志
 ├── core.go            NewSysConfig、GConfig、Boot
+├── app.go             App 类型别名、NewApp、Use、Run、ApplyConfig、RouterConfigs、环境变量覆盖、迁移入口
+├── ext.go             泛型类型安全扩展（RegisterExt[T]、GetExt[T]、MustExt[T]、RangeExt[T]）
+├── module.go          模块生命周期接口（Module、Initializer、RouteRegistrar、Starter、Stopper、MigrationProvider）
 ├── config.go          SysConfig 结构体和它的方法（读配置文件、数据库连接池、页面对象池）
 ├── middleware.go      基础中间件（安全响应头、请求编号、访问日志、panic 兜底）和健康检查
 ├── listen.go          监听（L4 PROXY 协议、可信代理网段校验）和性能剖析（pprof）
+├── pnmigrate/         命名空间 SQL 迁移引擎（db_sys_migrations、PG 咨询锁、SHA-256 校验和、Status/Up/Baseline）
+├── cache/             最小化键值缓存接口（Store）、默认有界并发安全内存实现（MemoryStore）与泛型 JSON 助手
 ├── router/            路由接口定义（Router、RouterItem）
 ├── pncontext/         请求上下文 PnContext（Bind、RespOK、RespErr、DBContext、Tx、TxContext、业务错误 Error）
-├── validation/        请求参数的解析和校验（Bind）；govalidator/ 是字符串校验函数库
+├── validation/        请求参数的解析和校验（Bind）
 ├── controller/        控制器基类（ControllerBase）
 ├── pageservice/       页面服务的基类（PageService）：每个页面的 XxxService 内嵌它
 ├── service/           服务插件的接口（Service），见"服务插件"
-├── database/          数据库连接封装（DBConn、DBConfig），支持 PostgreSQL、ClickHouse
+├── database/          数据库连接封装（DBConn、DBConfig，PostgreSQL 使用 pgx/v5/stdlib、保留 ClickHouse）及 PG 数组/错误工具
 ├── pnlibs/            通用工具库（PnObjects、PnIDGenerator、PnQueue、ExitWatch 等）
 ├── pnlogrus/          日志（log.Println、log.Errorf 这一套函数，底层是 zap），见"日志"
 ├── pnpartmgr/         分区表管理器（PnPartitionManager），见"分区表管理"
@@ -67,6 +74,8 @@ type SysConfig struct { ... }
 | `SysApiEnabled` | `bool` | 是否启用系统内置 API（现在没有代码读它）|
 | `OpenDataDelete` | `bool` | 是否对非超级管理员开放数据删除操作（默认 `false`；超级管理员 `user_type=1` 且 `user_id="superadmin"` 不受该开关限制）|
 | `Debug` | `bool` | 调试模式（默认 `false`），影响模板热重载与调试入口页 |
+| `AutoMigrate` | `bool` | 是否在启动期自动执行已注册模块的 SQL 迁移（默认 `false`，生产环境建议通过 `PnWind migrate up` 显式执行）|
+| `LogDir` / `LogFileOnly` / `LogKeepDays` | `string` / `bool` / `int` | 日志目录、仅写文件开关、保留天数（由 `ApplyConfig()` 统一应用并支持 `PNWIND_LOG_*` 环境变量覆盖）|
 | `Fiber` | `fiber.Config` | Fiber 框架配置 |
 | `IdGen` | `*PnIDGenerator` | 雪花ID生成器，`Boot` 第 1 步创建，在这之前是 nil |
 | `Tasks` | `*pntask.Manager` | 任务管理器：定时任务和常驻的后台协程，见"任务管理" |
@@ -74,7 +83,9 @@ type SysConfig struct { ... }
 | `PagePool` | `*PnObjects[string, *PnObjects[string, any]]` | 页面对象池，每组路由一个，key 为这一组的名字（如 "web"）|
 | `Routers` | `[]router.Router` | 各组路由，`Boot` 按顺序逐组安装 |
 | `Services` | `[]service.Service` | 服务插件，在开始监听接收连接之前 `Boot` 按顺序调它们的 `Setup(app)`，见"服务插件" |
+| `Modules` | `[]Module` | 业务模块列表，经 `app.Use(...)` 注册，由 `Boot` 按生命周期驱动 `Init` / `RegisterRoutes` / `Start` / 逆序 `Stop` |
 | `SysConfigCache` | `*PnObjects[string, string]` | 系统参数缓存：参数表读进内存的一份，key 为 "分组.参数名"，值是参数值。由 `syscore/utils` 的 `LoadSysConfig` 在启动、写配置和点"加载设置"时刷新；`sysconfigs/getsysconfig` 优先从中按公开白名单读取 |
+| `Cache` | `cache.Store` | 平台最小化键值缓存（默认进程内有界 `MemoryStore`，支持 TTL 与前缀失效；多活部署可经 `SetCache` 替换为 Redis 适配器） |
 | `PreSetup` | `func(*fiber.App)` | 中间件注册钩子，在业务路由之前执行 |
 | `Setup` | `func(*fiber.App)` | 兜底路由钩子，在业务路由之后执行 |
 | `SetupViewEngine` | `func(any)` | 视图引擎自定义配置钩子 |
@@ -82,12 +93,18 @@ type SysConfig struct { ... }
 
 默认值（`NewSysConfig()` 给的）：`ServerAddr` 是 `:3000`，`SysApiEnabled` 是 `true`，`Debug`、`OpenDataDelete` 是 `false`；`Fiber` 默认 `BodyLimit` 为 10MB、`ReadTimeout` 为 30 秒、`WriteTimeout` 为 60 秒、`IdleTimeout` 为 60 秒、`Concurrency` 为 65536、`Immutable` 为 `true`、`ServerHeader` 为空（隐藏服务指纹），其余是零值。`main.go` 读完配置文件之后，把 `DeviceId`、`ServerAddr`、`ProxyProtocol`、`ProxyTrusted`、`TrustProxyHeader`、`TrustedProxies`、`PprofAddr`、`SysApiEnabled`、`OpenDataDelete`、`Debug` 都换成配置里的值，配置里不写就成了零值，所以这几项以配置文件为准；另外支持可选的 `BodyLimitMB`、`ReadTimeoutSec`、`WriteTimeoutSec`、`IdleTimeoutSec`、`TokenLifeHours`、`RateLimitPerMin`、`WsAllowedOrigins` 覆盖默认值（不写时沿用内核安全默认值）。`ServerAddr` 一定要写：不写是空串，服务会监听在一个随机端口上。
 
-方法（都在 `config.go`）：
+方法（在 `config.go` 与 `app.go`）：
 
 | 方法 | 说明 |
 |------|------|
-| `LoadConfig(path)` | 读配置文件，见"配置文件" |
-| `InitDbPool()` | 按配置连接各个数据库，有一个写错了或者连不上就返回错误，见"数据库连接池" |
+| `LoadConfig(path)` | 读配置文件并开启 `PNWIND_*` 环境变量前缀解析，见"配置文件" |
+| `ApplyConfig()` | 统一从配置文件与 `PNWIND_*` 环境变量应用基础架构项并初始化日志目录/保留天数 |
+| `RouterConfigs()` | 读取路由分组配置（优先 `LoadRouters`，兼容 `LoadRuters`） |
+| `ConfigString/Int/Int64/Bool/StringSlice` | 按「环境变量 > 配置文件 > 默认值」优先级读取配置项 |
+| `Use(mods...)` / `Run(exitFn)` | 注册业务模块 / 启动服务并阻塞至优雅退出完成 |
+| `CacheStore()` / `SetCache(s)` | 读取或替换应用级键值缓存实现（操作 `GConfig` 时同步更新 `cache.Default()`） |
+| `RunMigrations` / `BaselineMigrations` / `MigrationStatus` | 汇总所有实现 `MigrationProvider` 的模块迁移源并执行 `pnmigrate` 升级/基线/状态检查 |
+| `InitDbPool()` | 按配置连接各个数据库（支持 `PNWIND_DB_<TAG>_<FIELD>` 覆盖），有一个写错了或者连不上就返回错误 |
 | `GetMainDB()` / `GetDBByName(name)` | 取主库 / 取指定的库 |
 | `GetPagePool(name)` | 取一组路由的页面对象池，没有就建一个 |
 
@@ -138,8 +155,8 @@ Setup(app)              ← 兜底静态文件层（前端页面在这里）
 ```
 Boot(c *SysConfig, exitFn func() error) error
 │
-├── 1. 按 c.DeviceId 创建雪花ID生成器（c.IdGen）
-│       └── DeviceId 不在 0～1023 之内时 Boot 直接返回错误，不启动
+├── 1. 按 c.DeviceId 创建雪花ID生成器（c.IdGen），并按注册顺序调用业务模块的 Init(c)
+│       └── DeviceId 不在 0～1023 之内或模块 Init 失败时 Boot 直接返回错误，不启动
 │
 ├── 2. 初始化视图引擎
 │       └── 若 c.Fiber.Views == nil，使用默认 html 引擎（./views/*.tpl），
@@ -152,16 +169,17 @@ Boot(c *SysConfig, exitFn func() error) error
 ├── 4. 执行 PreSetup（若不为 nil）
 │       └── main.go 里注册的是：compress、可配置全局限流、首页不缓存和精确后缀静态文件的 Content-Type、WebSocket（/ws）
 │
-├── 5. 注册业务路由
-│       └── 按 Routers 的顺序，每一组：Setup(app, GetPagePool(这一组的名字))
-│           现在的实现是 syscore/routers 的 SysRouter，
-│           组名和地址前缀来自配置的 LoadRuters（例如 web → /web、api → /api）
+├── 5. 注册业务路由与模块自定义路由
+│       ├── 按 Routers 的顺序，每一组：Setup(app, GetPagePool(这一组的名字))
+│       │   组名和地址前缀来自配置的 LoadRouters（兼容 LoadRuters，例如 web → /web、api → /api）
+│       └── 按注册顺序调用实现了 RouteRegistrar 的模块 RegisterRoutes(c, app)
 │
 ├── 6. 执行 Setup（若不为 nil）
 │       └── 注册静态文件路由：/（public目录）、/uploads；走到这一步的请求不记访问日志
 │
-├── 7. 安装服务插件（Services，见"服务插件"）
-│       └── 在开始监听接收连接之前，按 Services 顺序调用每个插件的 Setup(app)；任意插件返回错误即终止启动
+├── 7. 安装服务插件（Services）并启动实现了 Starter 的业务模块
+│       ├── 按 Services 顺序调用 plugin.Setup(app)
+│       └── 按 Modules 顺序调用 starter.Start(ctx, c)；任一失败即逆序无超时停止已启动模块并终止启动
 │
 ├── 8. 启动监听和性能剖析（listen.go）
 │       ├── net.Listen("tcp", ServerAddr)：端口被占用时 Boot 直接返回错误，不启动
@@ -172,7 +190,8 @@ Boot(c *SysConfig, exitFn func() error) error
 │
 └── 9. ExitWatch 登记退出信号并同时监听 HTTP 监听异常通道，收到信号或运行期监听异常退出后依次执行（每一步都等到做完，不设超时）
         ├── Tasks.Stop()：不再调度，等正在执行的定时任务和常驻协程（服务插件登记的也在内）全部结束（这期间 HTTP 还在线）
-        ├── exitFn（业务自己的清理；这时任务都已经结束，HTTP 还在线）
+        ├── 业务模块逆序 Stop(ctx)：所有实现了 Stopper 的模块按注册逆序无超时完成清理
+        ├── exitFn（业务自己的清理；这时任务与模块都已停止，HTTP 还在线）
         ├── app.Shutdown()：不再接收新连接，等进行中的请求全部完成
         ├── 清空 c.PagePool 各页面对象池，断开 c.DbPool 所有数据库连接
         ├── 停止性能剖析服务：等正在进行的剖析做完
@@ -273,15 +292,15 @@ if err := core.GConfig.InitDbPool(); err != nil {
 
 ClickHouse（`clickhouseDSN()`）是 `clickhouse://用户:口令@主机:端口/库名`，用户名和口令按 URL 的规则转义。
 
-PostgreSQL（`postgresDSN()`）是 `host='…' port='…' …` 这种写法，每个值加单引号并转义，空值不写。另外默认带以下参数（及可选的 `statement_timeout`、`sslrootcert`）：
+PostgreSQL（`postgresDSN()`）是 `host='…' port='…' …` 这种写法，每个值加单引号并转义，空值不写；配置文件里 `DBDriver` 仍写 `"postgres"`，底层通过 `pgx/v5/stdlib` 注册的 `"pgx"` 驱动建立连接（`sqlx` 原生支持 `$1` 占位符）。另外默认带以下参数（及可选的 `statement_timeout`、`sslrootcert`）：
 
 - `sslmode`：默认 `disable`（兼容本地无 TLS 开发库），支持经配置项 `DBSSLMode` 设为 `disable` / `require` / `verify-ca` / `verify-full` 及可选 `DBSSLRootCert`（CA 根证书路径）；连接非本机地址且未开启 TLS 时，启动期输出安全警告。ClickHouse 支持配置项 `DBTLS: true`（附带 `secure=true`）。
 - `application_name=PnWind`：在数据库那边（`pg_stat_activity`）认得出是谁的连接。
-- `binary_parameters=yes`：带参数的 SQL 一次网络往返发完，不开是两次。代价是 `[]byte` 类型的参数会按二进制格式发，所以**传给 jsonb 列的值不能直接用 `[]byte`、`json.RawMessage`、`json.Marshal` 的结果**，要过一下 `syscore/utils` 的 `JsonbParam`（空的发 NULL，其余转成 string），否则数据库报 `unsupported jsonb version number`。
+- **数组与 JSONB 参数**：`pgx/v5` 原生使用扩展协议，不再配置 `binary_parameters=yes`，可直接安全处理 `[]byte` / `json.RawMessage`（`syscore/utils.JsonbParam` 仍保留用于空切片归一化为 SQL `NULL`）。PostgreSQL `text[]`/`bigint[]` 读写统一使用 `core/database` 提供的 `database.StringArray`、`database.Int64Array` 与 `database.Array(...)`（同时实现 `pgtype.ArrayGetter`、`driver.Valuer` 与 `sql.Scanner`）。
 
 写 SQL 时还有一条：结果集要读到头（`for rows.Next()`）或者及时 `Close()`，再发下一条。没读完的结果集一直占着连接，一个请求就同时占了两个，连接池小的时候会自己等自己。
 
-PostgreSQL 的驱动 lib/pq 会读进程环境里以 `PG` 开头的变量，连接串里没写的项以它们为准：`PGOPTIONS`、`PGHOSTADDR`、`PGSERVICE`、`PGCONNECT_TIMEOUT`、`PGCLIENTENCODING` 等，`DBPass` 是空的时候还有 `PGPASSWORD` 和口令文件。**正式运行的环境里不要留这些变量。** 测试时要让服务只看某个 schema，可以在启动它之前设 `PGOPTIONS=-c search_path=<schema>`，用完要清掉，不然同一个终端里再启动的服务读写的也是那个 schema。
+PostgreSQL 的驱动 `pgx/v5` 会读进程环境里以 `PG` 开头的变量，连接串里没写的项以它们为准：`PGOPTIONS`、`PGHOSTADDR`、`PGSERVICE`、`PGCONNECT_TIMEOUT`、`PGCLIENTENCODING` 等，`DBPass` 是空的时候还有 `PGPASSWORD` 和口令文件。**正式运行的环境里不要留这些变量。** 测试时要让服务只看某个 schema，可以在启动它之前设 `PGOPTIONS=-c search_path=<schema>`，用完要清掉，不然同一个终端里再启动的服务读写的也是那个 schema。
 
 ### 获取连接
 
@@ -366,7 +385,7 @@ err = core.GConfig.Tasks.AddTask(pntask.NewTask("检查分区", "0 0 3 * * *", f
 
 - 主表要先建好：`db_demo_partition` 是演示用的，建表语句在 `sql/0001_create_tables.sql`。分区的名字是 `<表名>_<年月>`，例如 `db_demo_partition_202611`。
 - 分区表的样子照演示表来：没有自增的 `id`；第一列是单号 `order_no`（`bigint`，雪花 ID，由程序给）；`created_at`（`timestamptz`）记创建的时刻；另有一列日期 `created_date`（`date`，默认 `CURRENT_DATE`）专门当分区键；主键是 `(order_no, created_date)`；`PARTITION BY RANGE (created_date)`。
-- 表名按连接的 search_path 找，也可以写成 `schema.table`。分区管理器会对每段标识符做正则白名单校验与 63 字节长度检查，再经 `pq.QuoteIdentifier` 安全引用，拦截恶意表名注入；同时仅应传入代码里受控的表名清单。
+- 表名按连接的 search_path 找，也可以写成 `schema.table`。分区管理器会对每段标识符做正则白名单校验与 63 字节长度检查，再经 `database.QuoteIdentifier`（`pgx.Identifier.Sanitize`）安全引用，拦截恶意表名注入；同时仅应传入代码里受控的表名清单。
 - 每个月份各自建：有一个建不出来，接着建后面的，最后把失败的一起返回，定时任务的那一轮记成失败。启动时那一次出错只记日志，服务照常启动；主表不存在时也是这样，每次检查记一条"基础表不存在"。
 - 分区的范围写的是不带时区的日期（`'2026-11-01'` 到 `'2026-12-01'`）。分区键是日期列（`date`，像演示表的 `created_date`）时，范围就是这两个日期本身，和时区没有关系。分区键是带时区的时间（`timestamptz`）时，数据库按会话的时区解释它：哪一刻换月跟着数据库的时区走，不跟程序所在机器的时区（数据库的时区是 UTC、业务在东八区时，`_202611` 这个分区是从北京时间 11 月 1 日 8 点开始的）。两种情况下，连同一个库的几个实例不管各自在什么系统、什么时区，建出来的分区都一样。
 - 建分区使用 `CREATE TABLE IF NOT EXISTS`（多实例并发检查安全）并带超时上下文执行，拿主表锁最多等 5 秒，等不到这一次就放弃，下一轮再建。

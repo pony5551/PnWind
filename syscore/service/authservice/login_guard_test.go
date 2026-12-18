@@ -306,27 +306,26 @@ func TestAdminPwdGuard(t *testing.T) {
 	}
 }
 
-// TestUserPayPwdGuard 验证普通用户支付密码限流守卫与登录密码守卫完全独立：
-// 连错 5 次锁定、UserPayPwdReset 清零复位，且与 UserPwdTake 使用相同 userID 互不干扰。
-func TestUserPayPwdGuard(t *testing.T) {
-	const uid = "test-user-paypwd-guard-uid"
-	t.Cleanup(func() {
-		UserPayPwdReset(uid)
-		UserPwdReset(uid)
-	})
-	for i := 1; i <= userAcctFailMax; i++ {
-		if !UserPayPwdTake(uid) {
-			t.Fatalf("支付密码第 %d 次尝试不应提前被锁", i)
+// TestNewAccountGuard 验证对外通用的独立防爆破限流器 AccountGuard：
+// 连错达到上限锁定、Blocked 只读查询准确、Reset 清零复位，且与内置登录密码守卫完全独立互不干扰。
+func TestNewAccountGuard(t *testing.T) {
+	const uid = "test-custom-account-guard-uid"
+	t.Cleanup(func() { UserPwdReset(uid) })
+
+	guard := NewAccountGuard(3, time.Minute, 10*time.Minute, 100)
+	for i := 1; i <= 3; i++ {
+		if !guard.Take(uid) {
+			t.Fatalf("自定义限流器第 %d 次尝试不应提前被锁", i)
 		}
 	}
-	if UserPayPwdTake(uid) {
-		t.Fatal("支付密码连错 5 次后第 6 次应返回 false 锁定")
+	if !guard.Blocked(uid) || guard.Take(uid) {
+		t.Fatal("自定义限流器连错 3 次后应处于锁定态并拒绝第 4 次")
 	}
 	if !UserPwdTake(uid) {
-		t.Fatal("支付密码锁定不应影响登录密码同 userID 的 UserPwdTake")
+		t.Fatal("自定义限流器锁定不应影响内置 UserPwdTake")
 	}
-	UserPayPwdReset(uid)
-	if !UserPayPwdTake(uid) {
-		t.Fatal("UserPayPwdReset 清零后应重新放行")
+	guard.Reset(uid)
+	if guard.Blocked(uid) || !guard.Take(uid) {
+		t.Fatal("Reset 清零后应重新放行")
 	}
 }

@@ -18,7 +18,7 @@ func (c *MyProfileService) Get(pnctx *pncontext.PnContext, userId string) (p mod
 	ctx, cancel := pnctx.DBContext()
 	defer cancel()
 	err = pnctx.DB.GetContext(ctx, &p, `select user_id, name, avatar, type, email, phone, remark,
-		last_login_ip, last_login_at, created_at, (pay_password <> '') as has_pay_pwd
+		last_login_ip, last_login_at, created_at
 		from db_sys_users where user_id=$1 and deleted_at is null`, userId)
 	return
 }
@@ -109,37 +109,6 @@ func (c *MyProfileService) SetPassword(pnctx *pncontext.PnContext, userId, old, 
 	defer cancel()
 	res, err := pnctx.DB.ExecContext(ctx, `update db_sys_users set password=$1, updated_at=CURRENT_TIMESTAMP
 		where user_id=$2 and password=$3 and deleted_at is null`, password, userId, old)
-	if err != nil {
-		return false, err
-	}
-	n, err := res.RowsAffected()
-	return n > 0, err
-}
-
-// myPayPwdAccount 修改/首次设置支付密码前需读取的最小口令字段集（登录密码 + 当前支付密码）。
-type myPayPwdAccount struct {
-	Password    string `db:"password"`
-	PayPassword string `db:"pay_password"`
-}
-
-// PayPasswordAccount 读取当前普通用户的登录密码与支付密码摘要；账号不存在或已删除返回 sql.ErrNoRows。
-func (c *MyProfileService) PayPasswordAccount(pnctx *pncontext.PnContext, userId string) (a myPayPwdAccount, err error) {
-	ctx, cancel := pnctx.DBContext()
-	defer cancel()
-	err = pnctx.DB.GetContext(ctx, &a,
-		"SELECT password, pay_password FROM db_sys_users WHERE user_id=$1 AND deleted_at IS NULL",
-		userId)
-	return
-}
-
-// SetPayPassword 按 CAS 条件将当前普通用户的支付密码由 oldPayPwd 更新为 newPayPwdHash，防止并发修改或管理员重置覆盖。
-func (c *MyProfileService) SetPayPassword(pnctx *pncontext.PnContext, userId, oldPayPwd, newPayPwdHash string) (bool, error) {
-	ctx, cancel := pnctx.DBContext()
-	defer cancel()
-	res, err := pnctx.DB.ExecContext(ctx,
-		`UPDATE db_sys_users SET pay_password=$1, updated_at=CURRENT_TIMESTAMP
-		 WHERE user_id=$2 AND pay_password=$3 AND deleted_at IS NULL`,
-		newPayPwdHash, userId, oldPayPwd)
 	if err != nil {
 		return false, err
 	}

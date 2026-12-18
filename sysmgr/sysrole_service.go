@@ -4,14 +4,15 @@ import (
 	"database/sql"
 	"errors"
 
+	"github.com/pony5551/PnWind/core/database"
 	"github.com/pony5551/PnWind/core/pageservice"
 	"github.com/pony5551/PnWind/core/pncontext"
 	"github.com/pony5551/PnWind/core/util"
+	"github.com/pony5551/PnWind/syscore/hooks"
 	"github.com/pony5551/PnWind/syscore/utils"
 	"github.com/pony5551/PnWind/sysmgr/models"
 
 	"github.com/jmoiron/sqlx"
-	pg "github.com/lib/pq"
 )
 
 type SysRoleService struct {
@@ -20,7 +21,7 @@ type SysRoleService struct {
 
 // SysRoleMenuSet 角色菜单集合（用于 menusetget / menusetsave）
 type SysRoleMenuSet struct {
-	MenuSet pg.StringArray `db:"menuset" json:"menuset"`
+	MenuSet database.StringArray `db:"menuset" json:"menuset"`
 }
 
 // MenuSetGet 获取角色已配置的菜单集合（强类型参数消除裸类型断言）。
@@ -60,6 +61,7 @@ func (c *SysRoleService) MenuSetSave(pnctx *pncontext.PnContext, dataForm *model
 		return err
 	}
 	utils.NotifyKickUsers(kicked)
+	hooks.Default.EmitRoleChanged(hooks.RoleEvent{RoleIDs: []int64{dataForm.Id}, Action: "menuset"})
 	return nil
 }
 
@@ -176,6 +178,7 @@ func (c *SysRoleService) Update(pnctx *pncontext.PnContext, dataForm *models.Sys
 		return err
 	}
 	utils.NotifyKickUsers(kicked)
+	hooks.Default.EmitRoleChanged(hooks.RoleEvent{RoleIDs: []int64{dataForm.Id}, RoleCode: dataForm.Code, Action: "updated"})
 	return nil
 }
 
@@ -189,12 +192,26 @@ func (c *SysRoleService) Delete(pnctx *pncontext.PnContext, ids []int64) error {
 		ctx, cancel := pnctx.DBContext()
 		defer cancel()
 
+		var hasRootRole bool
+		if err := tx.GetContext(ctx, &hasRootRole, "SELECT EXISTS(SELECT 1 FROM db_sys_role WHERE id = ANY($1) AND parent_id = 0)", database.Array(ids)); err != nil {
+			return err
+		}
+		if hasRootRole {
+			return pncontext.NewError(utils.Resp_code_authFail30002, "系统内置角色分组受保护，不能删除")
+		}
 		var hasSuperRole bool
-		if err := tx.GetContext(ctx, &hasSuperRole, "SELECT EXISTS(SELECT 1 FROM db_sys_role WHERE id = ANY($1) AND code = $2)", pg.Array(ids), utils.SuperAdminRoleCode); err != nil {
+		if err := tx.GetContext(ctx, &hasSuperRole, "SELECT EXISTS(SELECT 1 FROM db_sys_role WHERE id = ANY($1) AND code = $2)", database.Array(ids), utils.SuperAdminRoleCode); err != nil {
 			return err
 		}
 		if hasSuperRole {
 			return pncontext.NewError(utils.Resp_code_authFail30002, "超级管理员角色受保护，不能删除")
+		}
+		var hasChild bool
+		if err := tx.GetContext(ctx, &hasChild, "SELECT EXISTS(SELECT 1 FROM db_sys_role WHERE parent_id = ANY($1))", database.Array(ids)); err != nil {
+			return err
+		}
+		if hasChild {
+			return pncontext.NewError(utils.Resp_code_OptFail90002, "请先删除该角色下的子角色")
 		}
 		if err := utils.EnsureRoleEditable(ctx, tx, pnctx, ids...); err != nil {
 			return err
@@ -204,12 +221,13 @@ func (c *SysRoleService) Delete(pnctx *pncontext.PnContext, ids []int64) error {
 		if err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, "delete from db_sys_role where id = any($1)", pg.Array(ids))
+		_, err = tx.ExecContext(ctx, "delete from db_sys_role where id = any($1)", database.Array(ids))
 		return err
 	})
 	if err != nil {
 		return err
 	}
 	utils.NotifyKickUsers(kicked)
+	hooks.Default.EmitRoleChanged(hooks.RoleEvent{RoleIDs: ids, Action: "deleted"})
 	return nil
 }

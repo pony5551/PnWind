@@ -21,9 +21,9 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/jmoiron/sqlx"
-	pg "github.com/lib/pq"
 
 	"github.com/pony5551/PnWind/core"
+	"github.com/pony5551/PnWind/core/database"
 	log "github.com/pony5551/PnWind/core/pnlogrus"
 	"github.com/pony5551/PnWind/core/pntask"
 	"github.com/pony5551/PnWind/syscore/logutils"
@@ -143,7 +143,7 @@ func checkRoles(db *sqlx.DB, section string, adminRoles, userRoles []string) err
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	var found []string
-	if err := db.SelectContext(ctx, &found, "select code from db_sys_role where code = any($1)", pg.Array(all)); err != nil {
+	if err := db.SelectContext(ctx, &found, "select code from db_sys_role where code = any($1)", database.Array(all)); err != nil {
 		return fmt.Errorf("查 %s 配置里的角色: %w", section, err)
 	}
 	for _, code := range all {

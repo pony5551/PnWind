@@ -1,11 +1,13 @@
 package core
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
 
+	"github.com/pony5551/PnWind/core/cache"
 	"github.com/pony5551/PnWind/core/database"
 	"github.com/pony5551/PnWind/core/pnlibs"
 	log "github.com/pony5551/PnWind/core/pnlogrus"
@@ -61,7 +63,9 @@ func NewSysConfig() *SysConfig {
 		PagePool:       pnlibs.NewPnObjects[string, *pnlibs.PnObjects[string, any]](pnlibs.NewStringHash()),
 		Routers:        []router.Router{},
 		Services:       []service.Service{},
+		Modules:        []Module{},
 		SysConfigCache: pnlibs.NewPnObjects[string, string](pnlibs.NewStringHash()),
+		Cache:          cache.Default(),
 		SysExtension:   pnlibs.NewPnObjects[string, any](pnlibs.NewStringHash()),
 	}
 	// 雪花 ID 生成器不在这里建，也不用在这里读配置：这个函数在包初始化时就执行，比 main 早。
@@ -117,6 +121,16 @@ func Boot(c *SysConfig, exitFn func() error) error {
 		return err
 	}
 
+	// 按注册顺序初始化业务模块（可在 Init 中注册页面、扩展、事件钩子与定时任务）
+	for _, m := range c.Modules {
+		if initer, ok := m.(Initializer); ok {
+			if err = initer.Init(c); err != nil {
+				log.Errorf("Boot Error: 模块 [%s] Init 失败: %v", m.Name(), err)
+				return err
+			}
+		}
+	}
+
 	if c.Fiber.Views == nil {
 		log.Println("Setting up default view engine")
 		engine := html.New("./views", ".tpl")
@@ -152,6 +166,15 @@ func Boot(c *SysConfig, exitFn func() error) error {
 		pool := c.GetPagePool(iRouter.GetItem().Name)
 		iRouter.Setup(app, pool)
 	}
+	// 模块自定义路由挂载（位于业务路由之后、静态文件兜底之前）
+	for _, m := range c.Modules {
+		if rr, ok := m.(RouteRegistrar); ok {
+			if err = rr.RegisterRoutes(c, app); err != nil {
+				log.Errorf("Boot Error: 模块 [%s] RegisterRoutes 失败: %v", m.Name(), err)
+				return err
+			}
+		}
+	}
 	if c.Setup != nil {
 		app.Use(noAccessLog) // 走到这一步的请求没有被任何一组路由接走，是冲着静态文件来的，不记访问日志
 		c.Setup(app)
@@ -165,6 +188,37 @@ func Boot(c *SysConfig, exitFn func() error) error {
 			log.Errorln("Boot Error:", err)
 			return err
 		}
+	}
+	// 按注册顺序启动实现了 Starter 的业务模块；任一模块失败或后续监听失败时均按逆序无超时收尾
+	startedModules := make([]Module, 0, len(c.Modules))
+	modulesStopped := false
+	stopModulesReverse := func() error {
+		if modulesStopped {
+			return nil
+		}
+		modulesStopped = true
+		var stopErrs []error
+		for i := len(startedModules) - 1; i >= 0; i-- {
+			if stopper, ok := startedModules[i].(Stopper); ok {
+				if serr := stopper.Stop(context.Background()); serr != nil {
+					log.Errorf("模块 [%s] Stop 出错: %v", startedModules[i].Name(), serr)
+					stopErrs = append(stopErrs, serr)
+				}
+			}
+		}
+		return errors.Join(stopErrs...)
+	}
+	defer func() {
+		_ = stopModulesReverse()
+	}()
+	for _, m := range c.Modules {
+		if starter, ok := m.(Starter); ok {
+			if err = starter.Start(context.Background(), c); err != nil {
+				log.Errorf("Boot Error: 模块 [%s] Start 失败: %v", m.Name(), err)
+				return err
+			}
+		}
+		startedModules = append(startedModules, m)
 	}
 	// 监听：配置里开了 ProxyProtocol 才解析 PROXY 协议头，而且只采用 ProxyTrusted 里的可信代理发来的（见 listen.go）。
 	// 先监听再起协程：端口被占用、ProxyTrusted 写错时直接返回，不让进程带着一个没有 HTTP 的服务空等
@@ -215,7 +269,8 @@ func Boot(c *SysConfig, exitFn func() error) error {
 			c.Tasks.Stop()
 			return nil
 		},
-		// 任务都结束了，再做业务自己的清理：它释放的东西不会还有任务在用
+		// 任务都结束了，先按逆序无超时停止各业务模块，再执行业务清理 exitFn
+		stopModulesReverse,
 		exitFn,
 		func() error {
 			// 先停 HTTP：不再接收新连接，一直等进行中的请求全部完成（无超时）

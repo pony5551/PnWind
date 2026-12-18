@@ -7,14 +7,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/pony5551/PnWind/core"
 	"github.com/pony5551/PnWind/core/controller"
 	"github.com/pony5551/PnWind/core/pncontext"
 	log "github.com/pony5551/PnWind/core/pnlogrus"
 	"github.com/pony5551/PnWind/core/util"
 	"github.com/pony5551/PnWind/sysauth/models"
+	"github.com/pony5551/PnWind/syscore/hooks"
 	"github.com/pony5551/PnWind/syscore/middleware"
-	"github.com/pony5551/PnWind/syscore/routers"
 	"github.com/pony5551/PnWind/syscore/service/authservice"
 	"github.com/pony5551/PnWind/syscore/utils"
 	sysmodels "github.com/pony5551/PnWind/sysmgr/models"
@@ -48,7 +47,17 @@ func (c *LoginCont) Page_Login(pnctx *pncontext.PnContext) error {
 	if err := pnctx.Bind(&form); err != nil {
 		return err
 	}
-	user, menuSet, code, err := authservice.CheckLogin(pnctx.DB, form.Account, form.Password, pnctx.IP())
+	ip := strings.Clone(pnctx.IP())
+	if err := hooks.Default.EmitBeforeUserLogin(pnctx.Ctx.Context(), hooks.AuthEvent{
+		UserType: sysmodels.UserTypeUser,
+		UserID:   form.Account,
+		IP:       ip,
+		Source:   "local",
+	}); err != nil {
+		return err
+	}
+	pwdMode := utils.PasswordModeFromCtx(pnctx.Ctx, form.PwdMode)
+	user, menuSet, code, err := authservice.CheckLoginWithMode(pnctx.DB, form.Account, form.Password, ip, pwdMode)
 	if err != nil {
 		return err
 	}
@@ -60,6 +69,12 @@ func (c *LoginCont) Page_Login(pnctx *pncontext.PnContext) error {
 	if code != 0 {
 		return respCode(pnctx, code)
 	}
+	hooks.Default.EmitAfterUserLogin(pnctx.Ctx.Context(), hooks.AuthEvent{
+		UserType: sysmodels.UserTypeUser,
+		UserID:   user.UserId,
+		IP:       ip,
+		Source:   "local",
+	})
 	return pnctx.RespOK(data, "登录成功")
 }
 
@@ -113,13 +128,4 @@ func (c *LoginCont) signIn(pnctx *pncontext.PnContext, user *models.SysUser, men
 // respCode 按错误码回它对应的提示
 func respCode(pnctx *pncontext.PnContext, code int) error {
 	return pnctx.RespErr(code, utils.RespCodeEnum(code).CodeParse())
-}
-
-func init() {
-	// 用户登录：不用登录就能访问。地址为 /sysuser/auth（与管理员登录 /sysauth/auth 分开）。
-	pagePath := "/sysuser/auth"
-	LController := &LoginCont{}
-	LController.CntlrParentName = "用户端"
-	LController.CntlrName = "用户登录"
-	routers.RegisterPublicController(core.GConfig, "web", pagePath, LController)
 }

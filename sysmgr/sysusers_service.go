@@ -2,17 +2,17 @@ package sysmgr
 
 import (
 	"fmt"
-	"strings"
 
 	"github.com/pony5551/PnWind/core"
+	"github.com/pony5551/PnWind/core/database"
 	"github.com/pony5551/PnWind/core/pageservice"
 	"github.com/pony5551/PnWind/core/pncontext"
 	"github.com/pony5551/PnWind/core/util"
+	"github.com/pony5551/PnWind/syscore/hooks"
 	"github.com/pony5551/PnWind/syscore/utils"
 	"github.com/pony5551/PnWind/sysmgr/models"
 
 	"github.com/jmoiron/sqlx"
-	pg "github.com/lib/pq"
 )
 
 // SysUsersService 用户管理页的服务（用户表 db_sys_users）
@@ -83,7 +83,7 @@ func (c *SysUsersService) ReadList(pnctx *pncontext.PnContext, dataRoot *SysUser
 
 	// 查询列表（显式排除密码字段）
 	strSQL := `SELECT id, user_id, name, type, status, email, phone, roles,
-cash_balance, funds_balance, frozen_balance, config, verified_id, remark,
+config, verified_id, remark,
 last_login_ip, last_login_at, created_ip, created_at, updated_at FROM db_sys_users` + strWhere +
 		" ORDER BY id DESC LIMIT :pageSize OFFSET :offset"
 	rows, err := pnctx.DB.NamedQueryContext(ctx, strSQL, dbParams)
@@ -115,11 +115,17 @@ func (c *SysUsersService) Insert(pnctx *pncontext.PnContext, dataForm *models.Sy
 		dataForm.Config = "{}"
 	}
 	if dataForm.Roles == nil {
-		dataForm.Roles = pg.StringArray{}
+		dataForm.Roles = database.StringArray{}
 	}
 	dbParams := util.StructToMap(*dataForm, "db")
 	if dataForm.Password != "" {
-		hashedPwd, herr := utils.HashPassword(dataForm.Password)
+		pwdMode := utils.PasswordModeFromCtx(pnctx.Ctx, "")
+		if pwdMode == utils.PwdModePlain {
+			if verr := utils.ValidatePasswordInput(dataForm.Password, pwdMode); verr != nil {
+				return pncontext.NewError(utils.Resp_code_paramParsel20002, verr.Error())
+			}
+		}
+		hashedPwd, herr := utils.HashPasswordForMode(dataForm.Password, pwdMode)
 		if herr != nil {
 			return pncontext.NewError(utils.Resp_code_paramParsel20002, herr.Error())
 		}
@@ -133,13 +139,13 @@ func (c *SysUsersService) Insert(pnctx *pncontext.PnContext, dataForm *models.Sy
 	sqlStr := `INSERT INTO db_sys_users
 (name, type, status, email, phone, roles, password, config, remark, created_ip)
 VALUES (:name, :type, :status, :email, :phone, :roles, :password, :config, :remark, :created_ip)`
-	dbParams["roles"] = pg.Array([]string(dataForm.Roles))
+	dbParams["roles"] = database.Array([]string(dataForm.Roles))
 	dbParams["created_ip"] = pnctx.IP()
 	_, err = pnctx.DB.NamedExecContext(ctx, sqlStr, dbParams)
 	return c.dupErr(err)
 }
 
-// Update 修改用户基本信息（不修改密码、余额和实名信息）。
+// Update 修改用户基本信息（不修改密码和实名信息）。
 // 若状态改为非正常（status != 1）或角色变更，在同一事务内吊销该用户的在线令牌并在提交后踢断 WS 会话；
 // 状态改为非正常时，提交后额外经 SysExtension 通知实现了 UsersBlocked 的扩展模块（即使用户当前未登录网页也照常通知）。
 func (c *SysUsersService) Update(pnctx *pncontext.PnContext, dataForm *models.SysUsersEditForm) error {
@@ -147,7 +153,7 @@ func (c *SysUsersService) Update(pnctx *pncontext.PnContext, dataForm *models.Sy
 		dataForm.Config = "{}"
 	}
 	if dataForm.Roles == nil {
-		dataForm.Roles = pg.StringArray{}
+		dataForm.Roles = database.StringArray{}
 	}
 	var kicked []string
 	var blocked []string
@@ -156,8 +162,8 @@ func (c *SysUsersService) Update(pnctx *pncontext.PnContext, dataForm *models.Sy
 		defer cancel()
 
 		var cur struct {
-			UserId string         `db:"user_id"`
-			Roles  pg.StringArray `db:"roles"`
+			UserId string               `db:"user_id"`
+			Roles  database.StringArray `db:"roles"`
 		}
 		if err := tx.GetContext(ctx, &cur, "SELECT user_id, roles FROM db_sys_users WHERE id=$1 FOR UPDATE", dataForm.Id); err != nil {
 			return err
@@ -174,7 +180,7 @@ config=:config, remark=:remark,
 updated_at=CURRENT_TIMESTAMP
 WHERE id=:id`
 		dbParams := util.StructToMap(*dataForm, "db")
-		dbParams["roles"] = pg.Array([]string(dataForm.Roles))
+		dbParams["roles"] = database.Array([]string(dataForm.Roles))
 		if _, err := tx.NamedExecContext(ctx, sqlStr, dbParams); err != nil {
 			return c.dupErr(err)
 		}
@@ -207,21 +213,20 @@ type usersBlockedHandler interface {
 	UsersBlocked(userIDs []string)
 }
 
-// usersBlocked 在事务提交后通知所有实现 usersBlockedHandler 的系统扩展模块；空切片直接短路返回。
+// usersBlocked 在事务提交后通知所有实现 usersBlockedHandler 的系统扩展模块及多播事件总线；空切片直接短路返回。
 func usersBlocked(userIDs []string) {
-	if len(userIDs) == 0 || core.GConfig == nil || core.GConfig.SysExtension == nil {
+	if len(userIDs) == 0 {
 		return
 	}
 	var handlers []usersBlockedHandler
-	core.GConfig.SysExtension.Range(func(_ string, ext any) bool {
-		if h, ok := ext.(usersBlockedHandler); ok {
-			handlers = append(handlers, h)
-		}
+	core.RangeExt[usersBlockedHandler](core.GConfig, func(_ string, h usersBlockedHandler) bool {
+		handlers = append(handlers, h)
 		return true
 	})
 	for _, h := range handlers {
-		h.UsersBlocked(userIDs)
+		h.UsersBlocked(append([]string(nil), userIDs...))
 	}
+	hooks.Default.EmitUserChanged(hooks.UserEvent{UserIDs: userIDs, Action: "disabled"})
 }
 
 // dupErr 邮箱、手机号和别的用户重复时，把数据库的唯一冲突换成说得出原因的提示（-20002，不记日志）；别的错误原样返回
@@ -248,45 +253,35 @@ func (c *SysUsersService) RoleList(pnctx *pncontext.PnContext, parentId int64) (
 	return
 }
 
-// ResetPassword 重置登录密码或资金密码：服务端统一经 bcrypt 加盐慢哈希入库；
-// 仅在重置登录密码时于同一事务内立即吊销该用户在线令牌并踢断 WS 会话（仅重置资金密码不影响网页登录；换密不触发 usersBlocked）。
+// ResetPassword 重置用户登录密码：服务端统一经 bcrypt 加盐慢哈希入库，
+// 在同一事务内立即吊销该用户在线令牌并在提交后踢断 WS 会话（换密不触发 usersBlocked）。
 func (c *SysUsersService) ResetPassword(pnctx *pncontext.PnContext, dataForm *models.SysUsersResetPwdForm) error {
-	sets := []string{"updated_at=CURRENT_TIMESTAMP"}
-	dbParams := map[string]any{"id": dataForm.Id}
-	if dataForm.Password != "" {
-		hashed, err := utils.HashPassword(dataForm.Password)
-		if err != nil {
+	if dataForm.Password == "" {
+		return nil
+	}
+	pwdMode := utils.PasswordModeFromCtx(pnctx.Ctx, "")
+	if pwdMode == utils.PwdModePlain {
+		if err := utils.ValidatePasswordInput(dataForm.Password, pwdMode); err != nil {
 			return pncontext.NewError(utils.Resp_code_paramParsel20002, err.Error())
 		}
-		sets = append(sets, "password=:password")
-		dbParams["password"] = hashed
 	}
-	if dataForm.PayPassword != "" {
-		hashedPay, err := utils.HashPassword(dataForm.PayPassword)
-		if err != nil {
-			return pncontext.NewError(utils.Resp_code_paramParsel20002, err.Error())
-		}
-		sets = append(sets, "pay_password=:pay_password")
-		dbParams["pay_password"] = hashedPay
-	}
-	if len(sets) == 1 {
-		return nil // 无需更新
+	hashed, err := utils.HashPasswordForMode(dataForm.Password, pwdMode)
+	if err != nil {
+		return pncontext.NewError(utils.Resp_code_paramParsel20002, err.Error())
 	}
 
 	var kicked []string
-	err := pnctx.Tx(func(tx *sqlx.Tx) error {
+	err = pnctx.Tx(func(tx *sqlx.Tx) error {
 		ctx, cancel := pnctx.DBContext()
 		defer cancel()
 
-		sqlStr := fmt.Sprintf("UPDATE db_sys_users SET %s WHERE id=:id", strings.Join(sets, ", "))
-		if _, err := tx.NamedExecContext(ctx, sqlStr, dbParams); err != nil {
+		if _, err := tx.ExecContext(ctx,
+			"UPDATE db_sys_users SET password=$1, updated_at=CURRENT_TIMESTAMP WHERE id=$2",
+			hashed, dataForm.Id); err != nil {
 			return err
 		}
-		if dataForm.Password == "" {
-			return nil
-		}
 		var err error
-		kicked, err = utils.DropUserTokensByIDs(ctx, tx, dataForm.Id) // 仅改登录密码时吊销令牌，不通知 usersBlocked
+		kicked, err = utils.DropUserTokensByIDs(ctx, tx, dataForm.Id) // 改登录密码时吊销在线令牌，不通知 usersBlocked
 		return err
 	})
 	if err != nil {
@@ -310,11 +305,11 @@ func (c *SysUsersService) Delete(pnctx *pncontext.PnContext, ids []int64) error 
 
 		if _, err := tx.ExecContext(ctx,
 			"UPDATE db_sys_users SET deleted_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP WHERE deleted_at IS NULL AND id = ANY($1)",
-			pg.Array(ids),
+			database.Array(ids),
 		); err != nil {
 			return err
 		}
-		if err := tx.SelectContext(ctx, &blocked, "SELECT user_id FROM db_sys_users WHERE id = ANY($1)", pg.Array(ids)); err != nil {
+		if err := tx.SelectContext(ctx, &blocked, "SELECT user_id FROM db_sys_users WHERE id = ANY($1)", database.Array(ids)); err != nil {
 			return err
 		}
 		var err error

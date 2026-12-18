@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/pony5551/PnWind/core/database"
 	"github.com/pony5551/PnWind/core/pageservice"
 	"github.com/pony5551/PnWind/core/pncontext"
 	"github.com/pony5551/PnWind/core/util"
@@ -14,7 +15,6 @@ import (
 	"github.com/pony5551/PnWind/sysmgr/models"
 
 	"github.com/jmoiron/sqlx"
-	pg "github.com/lib/pq"
 )
 
 // SysAdminService 管理员管理页的服务（管理员表 db_sys_admin）
@@ -130,16 +130,26 @@ func (c *SysAdminService) Insert(pnctx *pncontext.PnContext, form *models.SysAdm
 	}
 
 	pass := form.Password
+	pwdMode := utils.PasswordModeFromCtx(pnctx.Ctx, "")
 	if pass == "" {
 		generatedPwd, err = utils.RandomPassword(16)
 		if err != nil {
 			return "", err
 		}
 		pass = generatedPwd
+	} else if pwdMode == utils.PwdModePlain {
+		if err = utils.ValidatePasswordInput(pass, pwdMode); err != nil {
+			return "", pncontext.NewError(utils.Resp_code_paramParsel20002, err.Error())
+		}
 	}
-	// 与前端登录协议保持兼容：前端提交明文的三重 MD5，服务端对其再做随机盐 bcrypt 慢哈希入库
-	clientHash := util.Md5(util.Md5(util.Md5(pass)))
-	storedHash, err := utils.HashPassword(clientHash)
+	var storedHash string
+	if pwdMode == utils.PwdModePlain {
+		storedHash, err = utils.HashPasswordArgon2id(pass)
+	} else {
+		// 兼容未携带 plain 头的传统调用方：先算三重 MD5 再做 bcrypt
+		clientHash := util.Md5(util.Md5(util.Md5(pass)))
+		storedHash, err = utils.HashPassword(clientHash)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -171,7 +181,7 @@ func (c *SysAdminService) Insert(pnctx *pncontext.PnContext, form *models.SysAdm
 			(id, roles, user_id, username, real_name, gender, password,
 			 phone, email, status, avatar, dept_id, remark, created_ip)
 			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
-			nextId, pg.Array(roles), userId, form.Username, form.RealName, form.Gender, storedHash,
+			nextId, database.Array(roles), userId, form.Username, form.RealName, form.Gender, storedHash,
 			form.Phone, form.Email, form.Status, form.Avatar, form.DeptId, form.Remark, pnctx.IP(),
 		)
 		return c.dupErr(err)
@@ -213,10 +223,10 @@ func (c *SysAdminService) Update(pnctx *pncontext.PnContext, form *models.SysAdm
 		defer cancel()
 
 		type adminSnap struct {
-			UserId string         `db:"user_id"`
-			DeptId int64          `db:"dept_id"`
-			Status int            `db:"status"`
-			Roles  pg.StringArray `db:"roles"`
+			UserId string               `db:"user_id"`
+			DeptId int64                `db:"dept_id"`
+			Status int                  `db:"status"`
+			Roles  database.StringArray `db:"roles"`
 		}
 		var cur adminSnap
 		if err := tx.GetContext(ctx, &cur, "SELECT user_id, dept_id, status, roles FROM db_sys_admin WHERE id=$1 FOR UPDATE", form.Id); err != nil {
@@ -270,7 +280,7 @@ func (c *SysAdminService) Update(pnctx *pncontext.PnContext, form *models.SysAdm
 			 WHERE id=$11`,
 			form.Username, form.RealName, form.Gender,
 			form.Phone, form.Email, form.Status,
-			pg.Array(roles), form.Avatar, form.DeptId, form.Remark,
+			database.Array(roles), form.Avatar, form.DeptId, form.Remark,
 			form.Id,
 		)
 		if err = c.dupErr(err); err != nil {
@@ -314,7 +324,7 @@ func (c *SysAdminService) Delete(pnctx *pncontext.PnContext, ids []int64) error 
 		}
 		if !scope.Unrestricted {
 			var deptIDs []int64
-			if err := tx.SelectContext(ctx, &deptIDs, "SELECT dept_id FROM db_sys_admin WHERE id = ANY($1)", pg.Array(ids)); err != nil {
+			if err := tx.SelectContext(ctx, &deptIDs, "SELECT dept_id FROM db_sys_admin WHERE id = ANY($1)", database.Array(ids)); err != nil {
 				return err
 			}
 			for _, d := range deptIDs {
@@ -326,7 +336,7 @@ func (c *SysAdminService) Delete(pnctx *pncontext.PnContext, ids []int64) error 
 
 		if _, err := tx.ExecContext(ctx,
 			"UPDATE db_sys_admin SET deleted_at=CURRENT_TIMESTAMP WHERE deleted_at IS NULL AND id = ANY($1)",
-			pg.Array(ids),
+			database.Array(ids),
 		); err != nil {
 			return err
 		}
@@ -396,16 +406,27 @@ func (c *SysAdminService) ResetPwd(pnctx *pncontext.PnContext, id int64, newPwd,
 	if newPwd == "" && newPwd2 == "" {
 		return fmt.Errorf("密码不能为空")
 	}
+	pwdMode := utils.PasswordModeFromCtx(pnctx.Ctx, "")
 	var hashed1, hashed2 string
 	var err error
 	if newPwd != "" {
-		hashed1, err = utils.HashPassword(newPwd)
+		if pwdMode == utils.PwdModePlain {
+			if err = utils.ValidatePasswordInput(newPwd, pwdMode); err != nil {
+				return pncontext.NewError(utils.Resp_code_paramParsel20002, err.Error())
+			}
+		}
+		hashed1, err = utils.HashPasswordForMode(newPwd, pwdMode)
 		if err != nil {
 			return pncontext.NewError(utils.Resp_code_paramParsel20002, err.Error())
 		}
 	}
 	if newPwd2 != "" {
-		hashed2, err = utils.HashPassword(newPwd2)
+		if pwdMode == utils.PwdModePlain {
+			if err = utils.ValidatePasswordInput(newPwd2, pwdMode); err != nil {
+				return pncontext.NewError(utils.Resp_code_paramParsel20002, err.Error())
+			}
+		}
+		hashed2, err = utils.HashPasswordForMode(newPwd2, pwdMode)
 		if err != nil {
 			return pncontext.NewError(utils.Resp_code_paramParsel20002, err.Error())
 		}
@@ -618,7 +639,7 @@ func (c *SysAdminService) RoleSave(pnctx *pncontext.PnContext, id int64, roles [
 			return err
 		}
 
-		if _, err := tx.ExecContext(ctx, "UPDATE db_sys_admin SET roles=$1 WHERE id=$2", pg.Array(roles), id); err != nil {
+		if _, err := tx.ExecContext(ctx, "UPDATE db_sys_admin SET roles=$1 WHERE id=$2", database.Array(roles), id); err != nil {
 			return err
 		}
 		kicked, err = utils.DropAdminTokensByIDs(ctx, tx, id)

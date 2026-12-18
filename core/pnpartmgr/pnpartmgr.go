@@ -18,10 +18,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pony5551/PnWind/core/database"
 	log "github.com/pony5551/PnWind/core/pnlogrus"
 
 	"github.com/jmoiron/sqlx"
-	"github.com/lib/pq"
 )
 
 const (
@@ -84,12 +84,12 @@ func parseAndQuoteTable(tableName string, monthSuffix string) (quotedBase, quote
 		partLower = tableLower + "_" + monthSuffix
 	}
 	if schemaLower != "" {
-		quotedBase = pq.QuoteIdentifier(schemaLower) + "." + pq.QuoteIdentifier(tableLower)
-		quotedPart = pq.QuoteIdentifier(schemaLower) + "." + pq.QuoteIdentifier(partLower)
+		quotedBase = database.QuoteIdentifier(schemaLower) + "." + database.QuoteIdentifier(tableLower)
+		quotedPart = database.QuoteIdentifier(schemaLower) + "." + database.QuoteIdentifier(partLower)
 		rawPart = schemaLower + "." + partLower
 		return quotedBase, quotedPart, rawPart, nil
 	}
-	return pq.QuoteIdentifier(tableLower), pq.QuoteIdentifier(partLower), partLower, nil
+	return database.QuoteIdentifier(tableLower), database.QuoteIdentifier(partLower), partLower, nil
 }
 
 // clampKeepMonths 规范化保留月数：<= 0 返回 0（不自动清理），超过 maxKeepMonths 时钳制为上限。
@@ -574,7 +574,7 @@ func (pm *PnPartitionManager) execDropPartition(quotedBase, childSchema, childNa
 		return false, nil
 	}
 
-	quotedChild := pq.QuoteIdentifier(childSchema) + "." + pq.QuoteIdentifier(childName)
+	quotedChild := database.QuoteIdentifier(childSchema) + "." + database.QuoteIdentifier(childName)
 	if _, err = tx.ExecContext(ctx, "DROP TABLE IF EXISTS "+quotedChild); err != nil {
 		return false, err
 	}
@@ -627,9 +627,9 @@ func (pm *PnPartitionManager) cleanupExpiredPartitions(tableName, schemaLower, t
 		StartTime:   time.Now(),
 	}
 
-	quotedBase := pq.QuoteIdentifier(tableLower)
+	quotedBase := database.QuoteIdentifier(tableLower)
 	if schemaLower != "" {
-		quotedBase = pq.QuoteIdentifier(schemaLower) + "." + quotedBase
+		quotedBase = database.QuoteIdentifier(schemaLower) + "." + quotedBase
 	}
 	children, err := pm.listDirectLeafPartitions(quotedBase)
 	if err != nil {

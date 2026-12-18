@@ -5,14 +5,13 @@ import (
 	"errors"
 	"time"
 
+	"github.com/pony5551/PnWind/core/database"
 	"github.com/pony5551/PnWind/core/pageservice"
 	"github.com/pony5551/PnWind/core/pncontext"
 	log "github.com/pony5551/PnWind/core/pnlogrus"
 	"github.com/pony5551/PnWind/syscore/middleware"
 	"github.com/pony5551/PnWind/syscore/service/authservice"
 	"github.com/pony5551/PnWind/syscore/utils"
-
-	pg "github.com/lib/pq"
 )
 
 type UserAuthService struct {
@@ -28,7 +27,7 @@ type UserAuthService struct {
 // 有没有、过没过期、换不换都在这一条原子 UPSERT 语句里由数据库按唯一索引判断，无需在每次登录前全表 DELETE 过期行。
 func (c *UserAuthService) InsertTokenList(pnctx *pncontext.PnContext, params map[string]interface{}, takeover bool) (nRet int64, err error) {
 	//log.Println(params)
-	params["menusets"] = pg.Array(params["menuset"])
+	params["menusets"] = database.Array(params["menuset"])
 	onConflict := "DO UPDATE SET token_id=EXCLUDED.token_id, roles=EXCLUDED.roles, menuset=EXCLUDED.menuset, " +
 		"ip=EXCLUDED.ip, created_at=EXCLUDED.created_at, updated_at=EXCLUDED.updated_at"
 	if !takeover {
@@ -162,7 +161,7 @@ func (c *UserAuthService) ExtAccount(pnctx *pncontext.PnContext, u authservice.E
 	//两处同时第一次登录时,后到的撞上唯一约束、这次登录失败,再登录一次就是"找到了"
 	_, err = db.ExecContext(ctx, `insert into db_sys_admin (user_id, username, password, real_name, email, roles, status, created_ip, auth_src, ext_id)
 		values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-		user.UserId, user.Username, user.Password, u.RealName, u.Email, pg.Array(roles), user.Status, pnctx.IP(), u.Src, u.ExtId)
+		user.UserId, user.Username, user.Password, u.RealName, u.Email, database.Array(roles), user.Status, pnctx.IP(), u.Src, u.ExtId)
 	if err != nil {
 		return nil, err
 	}

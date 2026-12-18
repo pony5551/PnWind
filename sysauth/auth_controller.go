@@ -8,20 +8,19 @@ import (
 	"sync"
 	"time"
 
-	"github.com/pony5551/PnWind/core"
 	"github.com/pony5551/PnWind/core/controller"
+	"github.com/pony5551/PnWind/core/database"
 	"github.com/pony5551/PnWind/core/pncontext"
 	log "github.com/pony5551/PnWind/core/pnlogrus"
 	"github.com/pony5551/PnWind/core/util"
+	"github.com/pony5551/PnWind/syscore/hooks"
 	"github.com/pony5551/PnWind/syscore/logutils"
 	"github.com/pony5551/PnWind/syscore/middleware"
-	"github.com/pony5551/PnWind/syscore/routers"
 	"github.com/pony5551/PnWind/syscore/service/authservice"
 	"github.com/pony5551/PnWind/syscore/utils"
 	sysmodels "github.com/pony5551/PnWind/sysmgr/models"
 
 	"github.com/gofiber/fiber/v3"
-	pg "github.com/lib/pq"
 )
 
 // OidcLoginPath OIDC 回调跳回管理前端登录页的路径前缀，默认 "/mgr/#/login"（管理前端部署在 public/mgr/）；
@@ -72,12 +71,14 @@ func writeAuthAudit(pnctx *pncontext.PnContext, userType int16, userID, event, d
 	_ = insertAuthAudit(pnctx.DB, &item)
 }
 
-// Page_Config 登录页据此显示哪些登录入口
+// Page_Config 登录页据此显示哪些登录入口及口令传输协商协议
 func (c *UserAuthCont) Page_Config(pnctx *pncontext.PnContext) error {
 	return pnctx.RespOK(fiber.Map{
-		"ldap":        authservice.LdapConf.Enabled,
-		"oidc":        authservice.OidcConf.Enabled,
-		"oidcPrimary": authservice.OidcConf.Enabled && authservice.OidcConf.Primary,
+		"ldap":           authservice.LdapConf.Enabled,
+		"oidc":           authservice.OidcConf.Enabled,
+		"oidcPrimary":    authservice.OidcConf.Enabled && authservice.OidcConf.Primary,
+		"pwdProtocol":    utils.PwdModePlain,
+		"allowLegacyMD5": utils.IsLegacyMD5Allowed(),
 	}, "")
 }
 
@@ -89,12 +90,13 @@ func (c *UserAuthCont) Page_Login(pnctx *pncontext.PnContext) error {
 
 	type UserLogindata struct {
 		Username  string `json:"username"  xml:"username"  form:"username"  validate:"required,min=1,max=100" label:"用户名" trim:"true"`
-		Password  string `json:"password"  xml:"password"  form:"password"  validate:"required,min=1,max=128" label:"密码"` // 本地账号是三重MD5之后的值;auth为ldap时是明文(要拿它去LDAP绑定)
-		Password2 string `json:"password2" validate:"omitempty,max=128"     label:"二次密码"`                                 // 二次密码:这个账号已经在别处登录着才要带,和password一样是三重MD5之后的值
+		Password  string `json:"password"  xml:"password"  form:"password"  validate:"required,min=1,max=255" label:"密码"` // plain 模式为明文，兼容模式为三重 MD5；auth=ldap 时为明文
+		Password2 string `json:"password2" validate:"omitempty,max=255"     label:"二次密码"`                                 // 二次密码：账号已在别处登录时携带，与 password 遵循同一传输协议
+		PwdMode   string `json:"pwd_mode"  validate:"omitempty,oneof=plain md5x3" label:"口令协议"`
 		Code      string `json:"code"      xml:"code"      form:"code"      validate:"omitempty,max=32"`
-		Auth      string `json:"auth"      validate:"omitempty,oneof=ldap"  label:"登录方式"` // 登录方式:空串本地,ldap
-		Totp      string `json:"totp"      validate:"omitempty,max=16"`                   // 两步验证码:开了两步验证的本地账号才要带
-		Remember  bool   `json:"remember"`                                                // 两步验证码对了时,信任这个浏览器30天
+		Auth      string `json:"auth"      validate:"omitempty,oneof=ldap"  label:"登录方式"` // 登录方式：空串本地，ldap
+		Totp      string `json:"totp"      validate:"omitempty,max=16"`                   // 两步验证码：开了两步验证的本地账号才要带
+		Remember  bool   `json:"remember"`                                                // 两步验证码对了时，信任这个浏览器 30 天
 	}
 
 	uLogindata := new(UserLogindata)
@@ -103,6 +105,19 @@ func (c *UserAuthCont) Page_Login(pnctx *pncontext.PnContext) error {
 	}
 
 	ip := strings.Clone(pnctx.IP()) // 只记地址，不带端口；和鉴权中间件、created_ip 同源
+	pwdMode := utils.PasswordModeFromCtx(pnctx.Ctx, uLogindata.PwdMode)
+	authSource := "local"
+	if uLogindata.Auth == "ldap" {
+		authSource = "ldap"
+	}
+	if err := hooks.Default.EmitBeforeAdminLogin(pnctx.Ctx.Context(), hooks.AuthEvent{
+		UserType: sysmodels.UserTypeAdmin,
+		UserID:   uLogindata.Username,
+		IP:       ip,
+		Source:   authSource,
+	}); err != nil {
+		return err
+	}
 
 	// 1. 防爆破限流与并发额度原子预占（按 IP + 账号双维度，本地与 LDAP 共用，消除并发 TOCTOU 穿透）：
 	// 限流拦截仅在锁定周期首次触发时落库 1 条审计记录，并对文本日志做窗口限频，防止攻击者持续发包写爆 db_sys_logopt。
@@ -169,8 +184,12 @@ func (c *UserAuthCont) Page_Login(pnctx *pncontext.PnContext) error {
 		return pnctx.RespErr(utils.Resp_code_loginFail10030, "登录失败次数过多，请稍后再试")
 	}
 
-	// 3. 先校验口令（支持 bcrypt 慢哈希与升级前 32 位 MD5 常量时间比对自动原地升级），密码错统一提示防账号枚举
-	pwdOK, needUpgrade := utils.VerifyPassword(user.Password, uLogindata.Password)
+	// 3. 先校验口令（支持 Argon2id、bcrypt 与升级前 32 位 MD5 双轨核对与无感升级），密码错统一提示防账号枚举
+	pwdOK, needUpgrade, downgradeRejected := utils.VerifyPasswordForMode(user.Password, uLogindata.Password, pwdMode)
+	if downgradeRejected {
+		writeAuthAudit(pnctx, sysmodels.UserTypeAdmin, user.UserId, "login", "管理员登录[拒绝降级协议]", ip)
+		return pnctx.RespErr(utils.Resp_code_loginFail10030, "当前客户端协议过旧，请刷新页面后重试")
+	}
 	if !pwdOK {
 		ticket.ConfirmFailure()
 		writeAuthAudit(pnctx, sysmodels.UserTypeAdmin, user.UserId, "login", "管理员登录[密码错误]", ip)
@@ -184,11 +203,11 @@ func (c *UserAuthCont) Page_Login(pnctx *pncontext.PnContext) error {
 		return pnctx.RespErr(code, utils.RespCodeEnum(code).CodeParse())
 	}
 
-	// 升级前的历史 32 位哈希验证通过后，立即原地升级为带随机盐的 bcrypt
+	// 存量摘要在登录核对通过后立即原地升级（plain 模式升级为 Argon2id，兼容模式升级为 bcrypt）
 	if needUpgrade {
-		if upgraded, herr := utils.HashPassword(uLogindata.Password); herr == nil {
+		if upgraded, herr := utils.HashPasswordForMode(uLogindata.Password, pwdMode); herr == nil {
 			if _, uerr := db.ExecContext(ctx, "UPDATE db_sys_admin SET password=$1 WHERE user_id=$2", upgraded, user.UserId); uerr != nil {
-				log.Warnf("原地升级管理员登录密码为 bcrypt 失败 user_id=%s: %v", user.UserId, uerr)
+				log.Warnf("原地升级管理员登录密码摘要失败 user_id=%s: %v", user.UserId, uerr)
 			} else {
 				user.Password = upgraded
 			}
@@ -204,16 +223,20 @@ func (c *UserAuthCont) Page_Login(pnctx *pncontext.PnContext) error {
 		if !separatePwd2 {
 			stored2 = user.Password
 		}
-		ok2, needUpgrade2 := utils.VerifyPassword(stored2, uLogindata.Password2)
+		ok2, needUpgrade2, downgradeRejected2 := utils.VerifyPasswordForMode(stored2, uLogindata.Password2, pwdMode)
+		if downgradeRejected2 {
+			writeAuthAudit(pnctx, sysmodels.UserTypeAdmin, user.UserId, "login", "管理员登录[二次密码拒绝降级协议]", ip)
+			return pnctx.RespErr(utils.Resp_code_loginFail10035, "当前客户端协议过旧，请刷新页面后重试")
+		}
 		if !ok2 {
 			ticket.ConfirmFailure()
 			writeAuthAudit(pnctx, sysmodels.UserTypeAdmin, user.UserId, "login", "管理员登录[二次密码错误]", ip)
 			return pnctx.RespErr(utils.Resp_code_loginFail10035, utils.RespCodeEnum(utils.Resp_code_loginFail10035).CodeParse())
 		}
 		if needUpgrade2 && separatePwd2 {
-			if upgraded2, herr := utils.HashPassword(uLogindata.Password2); herr == nil {
+			if upgraded2, herr := utils.HashPasswordForMode(uLogindata.Password2, pwdMode); herr == nil {
 				if _, uerr := db.ExecContext(ctx, "UPDATE db_sys_admin SET password2=$1 WHERE user_id=$2", upgraded2, user.UserId); uerr != nil {
-					log.Warnf("原地升级管理员二次密码为 bcrypt 失败 user_id=%s: %v", user.UserId, uerr)
+					log.Warnf("原地升级管理员二次密码摘要失败 user_id=%s: %v", user.UserId, uerr)
 				}
 			}
 		}
@@ -281,7 +304,7 @@ func (c *UserAuthCont) signIn(pnctx *pncontext.PnContext, ip string, user *SysAd
 		writeAuthAudit(pnctx, sysmodels.UserTypeAdmin, user.UserId, "login", "管理员登录[无有效角色]", ip)
 		return nil, utils.Resp_code_loginFail10005
 	}
-	var roleMenuSets []pg.StringArray
+	var roleMenuSets []database.StringArray
 	// 停用的角色(status不是1)不给权限
 	err := db.SelectContext(ctx, &roleMenuSets, "select menuset from db_sys_role where code = any($1) and status = 1 order by id", user.Roles)
 	if err != nil {
@@ -342,6 +365,16 @@ func (c *UserAuthCont) signIn(pnctx *pncontext.PnContext, ip string, user *SysAd
 	} else {
 		writeAuthAudit(pnctx, sysmodels.UserTypeAdmin, user.UserId, "login", "管理员登录[成功]", ip)
 	}
+	src := user.AuthSrc
+	if src == "" {
+		src = "local"
+	}
+	hooks.Default.EmitAfterAdminLogin(pnctx.Ctx.Context(), hooks.AuthEvent{
+		UserType: sysmodels.UserTypeAdmin,
+		UserID:   user.UserId,
+		IP:       ip,
+		Source:   src,
+	})
 
 	rolesPlus := []string{"admin", "r_Admin"}
 	roles := c.setMerge2(user.Roles, rolesPlus)
@@ -504,14 +537,6 @@ func (c *UserAuthCont) Page_Logout(pnctx *pncontext.PnContext) error {
 
 	pnctx.ClearCookie()
 	return pnctx.RespOK(nil, "退出成功")
-}
-
-func init() {
-	pagePath := "/sysauth/auth"
-	LController := &UserAuthCont{}
-	// 登录、退出、OIDC 的几步不用登录就能调：注册成不用登录的页面；
-	// 仅对浏览器整页跳转的 OIDC 登录与回调（oidclogin / oidccallback）显式开放 GET，其余操作默认仅 POST。
-	routers.RegisterPublicController(core.GConfig, "web", pagePath, LController).AllowGet("oidclogin", "oidccallback")
 }
 
 // -------------------------------------------------------------------------

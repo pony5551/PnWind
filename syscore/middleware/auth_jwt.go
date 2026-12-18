@@ -15,6 +15,7 @@ import (
 	log "github.com/pony5551/PnWind/core/pnlogrus"
 	authmodels "github.com/pony5551/PnWind/sysauth/models"
 	"github.com/pony5551/PnWind/syscore/logutils"
+	"github.com/pony5551/PnWind/syscore/routers"
 	"github.com/pony5551/PnWind/syscore/utils"
 	"github.com/pony5551/PnWind/sysmgr/models"
 
@@ -134,7 +135,11 @@ func IsAuthenticated(ctx fiber.Ctx) (retErr error) {
 	// 去掉最后一段是页面地址，act 是请求地址里的最后一段
 	pagePath := strings.ToLower(path.Dir(ctx.Route().Path))
 	act := strings.Clone(ctx.Params("act"))
+	pageMeta := routers.PageFromCtx(ctx)
 	pageAct := "m_" + path.Base(pagePath) + ":" + act
+	if pageMeta != nil {
+		pageAct = pageMeta.PermKey(act)
+	}
 
 	// 1. 令牌
 	payload, err := ParseJWT(TokenFromRequest(ctx), false)
@@ -170,9 +175,10 @@ func IsAuthenticated(ctx fiber.Ctx) (retErr error) {
 	}
 	pncontext.SetToken(ctx, &tokenList) // 存入页面对象：页面里的 pnctx.TokenList
 
-	// 3. 按钮行：仅完整匹配官方主菜单与系统参数页面路径后缀才豁免按钮行检查；
+	// 3. 按钮行：优先检查页面注册时声明的 LoginOnly 白名单；未走 SysRouter 注入元数据时保留官方主菜单与系统参数后缀兜底；
 	// 其余操作优先命中进程内无锁只读缓存（TTL 30s + 菜单变更主动失效），消除每请求自连接查库。
-	if (strings.HasSuffix(pagePath, mainMenuPageSuffix) && act == mainMenuActName) ||
+	if (pageMeta != nil && pageMeta.IsLoginOnly(act)) ||
+		(strings.HasSuffix(pagePath, mainMenuPageSuffix) && act == mainMenuActName) ||
 		(strings.HasSuffix(pagePath, sysConfigPageSuffix) && act == sysConfigActName) {
 		return ctx.Next()
 	}

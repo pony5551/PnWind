@@ -9,11 +9,11 @@ import (
 	"testing"
 
 	"github.com/ClickHouse/clickhouse-go/v2"
-	"github.com/lib/pq"
+	"github.com/jackc/pgx/v5"
 )
 
 // clearPGEnv 测试期间把进程里以 PG 开头的环境变量去掉，结束时恢复。
-// lib/pq 解析连接串时会读它们（PGSERVICE、PGCLIENTENCODING 之类）：机器上碰巧设了的话，解析结果就不只取决于连接串了。
+// pgx 解析连接串时会读它们（PGSERVICE、PGCLIENTENCODING 之类）：机器上碰巧设了的话，解析结果就不只取决于连接串了。
 func clearPGEnv(t *testing.T) {
 	t.Helper()
 	for _, kv := range os.Environ() {
@@ -28,12 +28,12 @@ func clearPGEnv(t *testing.T) {
 // 口令的各种写法：空格、引号、反斜杠、URL 里有特殊含义的字符、空串。
 var passwords = []string{"abc123", "pa ss", `pa\ss`, "'abc", "abc'def", `p' w\d`, "p@ss:w/rd#1?x=%41", "a=b", ""}
 
-// PostgreSQL 的连接串交给 lib/pq 解析，每一项都要原样读得回来。
+// PostgreSQL 的连接串交给 pgx 解析，每一项都要原样读得回来。
 func TestPostgresDSNRoundTrip(t *testing.T) {
 	clearPGEnv(t)
 	for _, pass := range passwords {
 		c := DBConfig{DBHost: "10.0.0.8", DBPort: "5432", DBUser: "u ser", DBPass: pass, DBName: "my db"}
-		cfg, err := pq.NewConfig(c.postgresDSN())
+		cfg, err := pgx.ParseConfig(c.postgresDSN())
 		if err != nil {
 			t.Errorf("口令 %q：连接串解析出错: %v", pass, err)
 			continue
@@ -41,14 +41,14 @@ func TestPostgresDSNRoundTrip(t *testing.T) {
 		if cfg.Host != c.DBHost || cfg.Port != 5432 || cfg.User != c.DBUser || cfg.Database != c.DBName {
 			t.Errorf("口令 %q：解析出来 host=%q port=%d user=%q dbname=%q", pass, cfg.Host, cfg.Port, cfg.User, cfg.Database)
 		}
-		if pass != "" && cfg.Password != pass { // 空口令不写进连接串，lib/pq 会另外去找（口令文件），这里不比
+		if pass != "" && cfg.Password != pass { // 空口令不写进连接串，pgx 会另外去找（口令文件），这里不比
 			t.Errorf("口令 %q 被解析成了 %q", pass, cfg.Password)
 		}
-		if cfg.SSLMode != pq.SSLModeDisable || cfg.ApplicationName != "PnWind" || !cfg.BinaryParameters {
-			t.Errorf("固定的三项不对：sslmode=%q application_name=%q binary_parameters=%v", cfg.SSLMode, cfg.ApplicationName, cfg.BinaryParameters)
+		if cfg.TLSConfig != nil || cfg.RuntimeParams["application_name"] != "PnWind" {
+			t.Errorf("固定的项不对：tls=%v application_name=%q", cfg.TLSConfig != nil, cfg.RuntimeParams["application_name"])
 		}
-		if len(cfg.Runtime) != 0 {
-			t.Errorf("口令 %q：多出了连接参数 %v", pass, cfg.Runtime)
+		if len(cfg.RuntimeParams) != 1 {
+			t.Errorf("口令 %q：多出了连接参数 %v", pass, cfg.RuntimeParams)
 		}
 	}
 }
@@ -56,21 +56,21 @@ func TestPostgresDSNRoundTrip(t *testing.T) {
 // 空值不写进连接串：口令是空的时候，尤其不能把后面的项吃掉。
 func TestPostgresDSNSkipsEmpty(t *testing.T) {
 	got := DBConfig{DBHost: "h", DBName: "db"}.postgresDSN()
-	want := `host='h' dbname='db' sslmode='disable' application_name='PnWind' binary_parameters='yes'`
+	want := `host='h' dbname='db' sslmode='disable' application_name='PnWind'`
 	if got != want {
 		t.Errorf("连接串是 %s\n期望 %s", got, want)
 	}
 }
 
-// 配置了 StatementTimeoutMs 时写入 statement_timeout 运行时参数，能被 lib/pq 正确解析。
+// 配置了 StatementTimeoutMs 时写入 statement_timeout 运行时参数，能被 pgx 正确解析。
 func TestPostgresDSNStatementTimeout(t *testing.T) {
 	clearPGEnv(t)
 	c := DBConfig{DBHost: "127.0.0.1", DBPort: "5432", DBUser: "u", DBName: "db", StatementTimeoutMs: 30000}
-	cfg, err := pq.NewConfig(c.postgresDSN())
+	cfg, err := pgx.ParseConfig(c.postgresDSN())
 	if err != nil {
 		t.Fatalf("连接串解析失败: %v", err)
 	}
-	if got := cfg.Runtime["statement_timeout"]; got != "30000" {
+	if got := cfg.RuntimeParams["statement_timeout"]; got != "30000" {
 		t.Errorf("statement_timeout = %q，期望 30000", got)
 	}
 }
@@ -136,7 +136,7 @@ func TestClickhouseDSNRoundTrip(t *testing.T) {
 
 // 两种驱动都编进来了；别的驱动在连接之前就被拒绝，错误里指出是哪个库。
 func TestDrivers(t *testing.T) {
-	for _, name := range []string{"postgres", "clickhouse"} {
+	for _, name := range []string{"pgx", "clickhouse"} {
 		if !slices.Contains(sql.Drivers(), name) {
 			t.Errorf("驱动 %s 没有注册", name)
 		}

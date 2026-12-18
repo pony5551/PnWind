@@ -3,13 +3,13 @@ package sysauth
 import (
 	"time"
 
+	"github.com/pony5551/PnWind/core/database"
 	"github.com/pony5551/PnWind/core/pageservice"
 	"github.com/pony5551/PnWind/core/pncontext"
 	"github.com/pony5551/PnWind/sysauth/models"
 	sysmodels "github.com/pony5551/PnWind/sysmgr/models"
 
 	"github.com/jmoiron/sqlx"
-	pg "github.com/lib/pq"
 )
 
 // ProfileService 个人中心的服务：每个方法只碰当前登录的人（pnctx.UserId()）自己的数据
@@ -217,6 +217,6 @@ func (c *ProfileService) TrustedList(pnctx *pncontext.PnContext) ([]models.Trust
 func (c *ProfileService) TrustedDel(pnctx *pncontext.PnContext, ids []int64) error {
 	ctx, cancel := pnctx.DBContext()
 	defer cancel()
-	_, err := pnctx.DB.ExecContext(ctx, "delete from db_sys_trusted where user_id=$1 and id = any($2)", pnctx.UserId(), pg.Array(ids))
+	_, err := pnctx.DB.ExecContext(ctx, "delete from db_sys_trusted where user_id=$1 and id = any($2)", pnctx.UserId(), database.Array(ids))
 	return err
 }

@@ -5,16 +5,34 @@ import (
 	"database/sql"
 	"errors"
 	"slices"
+	"strconv"
+	"time"
 
+	"github.com/pony5551/PnWind/core/cache"
+	"github.com/pony5551/PnWind/core/database"
 	"github.com/pony5551/PnWind/core/pncontext"
 	"github.com/pony5551/PnWind/sysmgr/models"
 
 	"github.com/jmoiron/sqlx"
-	pg "github.com/lib/pq"
 )
 
 // SuperAdminUserID 系统超级管理员保留 user_id 常量。
 const SuperAdminUserID = "superadmin"
+
+const deptSubtreeCachePrefix = "pnwind:dept:subtree:"
+
+// DeptScopeCacheTTL 是部门子树 DataScope 缓存的默认有效期；部门发生增删改时会主动失效全部子树缓存。
+var DeptScopeCacheTTL = 5 * time.Minute
+
+// InvalidateDeptScopeCache 失效全部已缓存的部门子树范围。
+// 部门表（db_sys_dept）在事务提交后发生新增、修改或删除时必须调用，确保跨请求与多活（Redis Store）即时生效。
+func InvalidateDeptScopeCache(ctx ...context.Context) {
+	c := context.Background()
+	if len(ctx) > 0 && ctx[0] != nil {
+		c = ctx[0]
+	}
+	cache.Default().DeletePrefix(c, deptSubtreeCachePrefix)
+}
 
 // DataScope 描述当前已认证操作者在无 ORM 场景下的服务端可信数据可见范围。
 // 所有字段均源自服务端认证上下文与数据库实时查询，绝不信任客户端入参。
@@ -64,6 +82,17 @@ func ResolveAdminScope(ctx context.Context, q RbacQuerier, pnctx *pncontext.PnCo
 		return scope, nil
 	}
 
+	// 仅在普通连接池（*sqlx.DB）读取时使用部门子树缓存；
+	// 事务（*sqlx.Tx）内及单元测试 mock 查询器始终实时查库，确保事务快照一致性与测试隔离。
+	_, useCache := q.(*sqlx.DB)
+	cacheKey := deptSubtreeCachePrefix + strconv.FormatInt(deptID, 10)
+	if useCache {
+		if cached, ok := cache.GetJSON[[]int64](ctx, cache.Default(), cacheKey); ok && len(cached) > 0 {
+			scope.AllowedDeptIDs = cached
+			return scope, nil
+		}
+	}
+
 	var deptIDs []int64
 	err = q.SelectContext(ctx, &deptIDs, `
 		WITH RECURSIVE sub(id, depth) AS (
@@ -80,6 +109,9 @@ func ResolveAdminScope(ctx context.Context, q RbacQuerier, pnctx *pncontext.PnCo
 	if len(deptIDs) == 0 {
 		deptIDs = []int64{deptID}
 	}
+	if useCache {
+		_ = cache.SetJSON(ctx, cache.Default(), cacheKey, deptIDs, DeptScopeCacheTTL)
+	}
 	scope.AllowedDeptIDs = deptIDs
 	return scope, nil
 }
@@ -94,7 +126,7 @@ func ScopeDeptClause(scope *DataScope, column string, params map[string]any) (st
 	if err != nil {
 		return "", err
 	}
-	params["_scope_dept_ids"] = pg.Array(scope.AllowedDeptIDs)
+	params["_scope_dept_ids"] = database.Array(scope.AllowedDeptIDs)
 	return " AND (" + quotedCol + " = ANY(:_scope_dept_ids))", nil
 }
 

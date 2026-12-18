@@ -42,11 +42,9 @@ linters:
       - std-error-handling
       - common-false-positives
     # 下面几处不检查、也不格式化：
-    #   core/validation/govalidator/  第三方库 asaskevich/govalidator 的副本
     #   core/pnlibs/                  项目自带的通用库，保持它自己的写法
     #   core/util/、syscore/utils/    存量工具集，待后续按计划分批整理
     paths:
-      - core/validation/govalidator/
       - core/pnlibs/
       - core/util/
       - syscore/utils/
@@ -57,7 +55,6 @@ formatters:
     - gofmt
   exclusions:
     paths:
-      - core/validation/govalidator/
       - core/pnlibs/
       - core/util/
       - syscore/utils/

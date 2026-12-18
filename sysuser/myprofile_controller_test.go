@@ -38,7 +38,6 @@ type myProfileQueryRecord struct {
 type myProfileSQLState struct {
 	mu                 sync.Mutex
 	storedLoginPwd     string
-	storedPayPwd       string
 	updateRowsAffected int64
 	execs              []myProfileExecRecord
 	queries            []myProfileQueryRecord
@@ -69,13 +68,13 @@ func (c *myProfileConn) QueryContext(_ context.Context, query string, args []dri
 	})
 	c.state.mu.Unlock()
 
-	if strings.Contains(query, "SELECT password, pay_password FROM db_sys_users") {
+	if strings.Contains(query, "select password from db_sys_users") {
 		c.state.mu.Lock()
-		lp, pp := c.state.storedLoginPwd, c.state.storedPayPwd
+		lp := c.state.storedLoginPwd
 		c.state.mu.Unlock()
 		return &myProfileRows{
-			cols: []string{"password", "pay_password"},
-			data: [][]driver.Value{{lp, pp}},
+			cols: []string{"password"},
+			data: [][]driver.Value{{lp}},
 		}, nil
 	}
 	if strings.Contains(query, "FROM db_sys_logopt") {
@@ -209,37 +208,28 @@ func TestMyProfileEditAvatarAndLogs(t *testing.T) {
 	}
 }
 
-// TestMyProfilePayPassword 验证普通用户支付密码首次设置与修改全流程：
-// 非用户令牌拒绝、首次设置校验登录密码、已有支付密码校验原支付密码且拒绝与原密码相同、独立防爆破限流、CAS 冲突拒绝与 bcrypt 慢哈希落库。
-func TestMyProfilePayPassword(t *testing.T) {
+// TestMyProfilePassword 验证普通用户登录密码自助修改全流程：
+// 非用户令牌拒绝、原密码校验与防爆破限流、新密码 bcrypt 慢哈希落库及 CAS 并发冲突拒绝。
+func TestMyProfilePassword(t *testing.T) {
 	const (
-		loginMD5   = "11111111111111111111111111111111"
+		oldMD5     = "11111111111111111111111111111111"
 		wrongMD5   = "22222222222222222222222222222222"
-		oldPayMD5  = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-		newPayMD5  = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-		userID1    = "paypwd-user-first"
-		userID2    = "paypwd-user-change"
-		userIDLock = "paypwd-user-lock"
+		newMD5     = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		userIDOk   = "pwd-user-ok"
+		userIDLock = "pwd-user-lock"
 	)
 	t.Cleanup(func() {
-		for _, id := range []string{userID1, userID2, userIDLock} {
-			authservice.UserPwdReset(id)
-			authservice.UserPayPwdReset(id)
-		}
+		authservice.UserPwdReset(userIDOk)
+		authservice.UserPwdReset(userIDLock)
 	})
 
-	loginHash, err := utils.HashPassword(loginMD5)
+	oldHash, err := utils.HashPassword(oldMD5)
 	if err != nil {
 		t.Fatalf("生成测试登录密码哈希失败: %v", err)
 	}
-	oldPayHash, err := utils.HashPassword(oldPayMD5)
-	if err != nil {
-		t.Fatalf("生成测试支付密码哈希失败: %v", err)
-	}
 
 	st := &myProfileSQLState{
-		storedLoginPwd:     loginHash,
-		storedPayPwd:       "",
+		storedLoginPwd:     oldHash,
 		updateRowsAffected: 1,
 	}
 	rawDB := sql.OpenDB(&myProfileConnector{state: st})
@@ -247,81 +237,43 @@ func TestMyProfilePayPassword(t *testing.T) {
 	db := sqlx.NewDb(rawDB, "postgres")
 
 	adminTok := &sysmodels.SysTokenList{UserType: sysmodels.UserTypeAdmin, UserId: "superadmin"}
-	user1Tok := &sysmodels.SysTokenList{UserType: sysmodels.UserTypeUser, UserId: userID1}
-	user2Tok := &sysmodels.SysTokenList{UserType: sysmodels.UserTypeUser, UserId: userID2}
+	okTok := &sysmodels.SysTokenList{UserType: sysmodels.UserTypeUser, UserId: userIDOk}
 	lockTok := &sysmodels.SysTokenList{UserType: sysmodels.UserTypeUser, UserId: userIDLock}
 
-	// 1. 管理员令牌调用普通用户支付密码接口被拦截
-	if res := callMyProfileAct(t, db, adminTok, (*MyProfileCont).Page_paypassword, `{"login_password":"`+loginMD5+`","new_pay_password":"`+newPayMD5+`"}`); res.Code != utils.Resp_code_authFail30002 {
+	if res := callMyProfileAct(t, db, adminTok, (*MyProfileCont).Page_password, `{"old_password":"`+oldMD5+`","new_password":"`+newMD5+`"}`); res.Code != utils.Resp_code_authFail30002 {
 		t.Fatalf("管理员令牌应返回 -30002，实际 %d", res.Code)
 	}
-
-	// 2. 首次设置支付密码（pay_password 为空）：缺少登录密码拒收；错登录密码拒收；正确登录密码落 bcrypt
-	if res := callMyProfileAct(t, db, user1Tok, (*MyProfileCont).Page_paypassword, `{"new_pay_password":"`+newPayMD5+`"}`); res.Code != utils.Resp_code_paramParsel20002 {
-		t.Fatalf("首次设置缺少登录密码应返回 -20002，实际 %d", res.Code)
+	if res := callMyProfileAct(t, db, okTok, (*MyProfileCont).Page_password, `{"old_password":"`+wrongMD5+`","new_password":"`+newMD5+`"}`); res.Code != utils.Resp_code_OptFail90002 {
+		t.Fatalf("原密码错误应返回 -90002，实际 %d", res.Code)
 	}
-	if res := callMyProfileAct(t, db, user1Tok, (*MyProfileCont).Page_paypassword, `{"login_password":"`+wrongMD5+`","new_pay_password":"`+newPayMD5+`"}`); res.Code != utils.Resp_code_OptFail90002 {
-		t.Fatalf("首次设置错误登录密码应返回 -90002，实际 %d", res.Code)
+	okRes := callMyProfileAct(t, db, okTok, (*MyProfileCont).Page_password, `{"old_password":"`+oldMD5+`","new_password":"`+newMD5+`"}`)
+	if okRes.Code != 0 {
+		t.Fatalf("修改登录密码期望成功，实际 code=%d msg=%q", okRes.Code, okRes.Message)
 	}
-	okFirst := callMyProfileAct(t, db, user1Tok, (*MyProfileCont).Page_paypassword, `{"login_password":"`+loginMD5+`","new_pay_password":"`+newPayMD5+`"}`)
-	if okFirst.Code != 0 {
-		t.Fatalf("首次设置支付密码期望成功，实际 code=%d msg=%q", okFirst.Code, okFirst.Message)
-	}
-	if len(st.execs) != 1 || !strings.Contains(st.execs[0].query, "UPDATE db_sys_users SET pay_password=$1") {
-		t.Fatalf("首次设置 SQL 异常: %#v", st.execs)
+	if len(st.execs) != 1 || !strings.Contains(st.execs[0].query, "update db_sys_users set password=$1") {
+		t.Fatalf("修改登录密码 SQL 异常: %#v", st.execs)
 	}
 	savedHash, _ := st.execs[0].args[0].Value.(string)
-	if !strings.HasPrefix(savedHash, "$2a$") && !strings.HasPrefix(savedHash, "$2b$") {
-		t.Fatalf("入库支付密码应为 bcrypt 慢哈希，实际: %q", savedHash)
-	}
-	if ok, _ := utils.VerifyPassword(savedHash, newPayMD5); !ok {
-		t.Fatal("入库支付密码 bcrypt 与提交摘要不匹配")
-	}
-	if st.execs[0].args[2].Value != "" {
-		t.Fatalf("首次设置 CAS 原值应为空串，实际: %#v", st.execs[0].args[2].Value)
+	if ok, _ := utils.VerifyPassword(savedHash, newMD5); !ok {
+		t.Fatal("入库登录密码 bcrypt 与提交摘要不匹配")
 	}
 
-	// 3. 已有支付密码修改：拒绝空原密码、拒绝同密、拒绝错原密码、正确原密码 CAS 成功、CAS=0 返回冲突
-	st.mu.Lock()
-	st.storedPayPwd = oldPayHash
-	st.execs = nil
-	st.mu.Unlock()
-
-	if res := callMyProfileAct(t, db, user2Tok, (*MyProfileCont).Page_paypassword, `{"new_pay_password":"`+newPayMD5+`"}`); res.Code != utils.Resp_code_paramParsel20002 {
-		t.Fatalf("修改缺少原支付密码应返回 -20002，实际 %d", res.Code)
-	}
-	if res := callMyProfileAct(t, db, user2Tok, (*MyProfileCont).Page_paypassword, `{"old_pay_password":"`+oldPayMD5+`","new_pay_password":"`+oldPayMD5+`"}`); res.Code != utils.Resp_code_paramParsel20002 {
-		t.Fatalf("新旧支付密码相同应返回 -20002，实际 %d", res.Code)
-	}
-	if res := callMyProfileAct(t, db, user2Tok, (*MyProfileCont).Page_paypassword, `{"old_pay_password":"`+wrongMD5+`","new_pay_password":"`+newPayMD5+`"}`); res.Code != utils.Resp_code_OptFail90002 {
-		t.Fatalf("原支付密码错误应返回 -90002，实际 %d", res.Code)
-	}
-	okChange := callMyProfileAct(t, db, user2Tok, (*MyProfileCont).Page_paypassword, `{"old_pay_password":"`+oldPayMD5+`","new_pay_password":"`+newPayMD5+`"}`)
-	if okChange.Code != 0 {
-		t.Fatalf("修改支付密码期望成功，实际 code=%d msg=%q", okChange.Code, okChange.Message)
-	}
-	if len(st.execs) != 1 || st.execs[0].args[2].Value != oldPayHash {
-		t.Fatalf("修改支付密码 CAS 原值应为 oldPayHash，实际: %#v", st.execs)
-	}
-
-	// CAS 冲突（RowsAffected=0）
 	st.mu.Lock()
 	st.updateRowsAffected = 0
 	st.mu.Unlock()
-	if res := callMyProfileAct(t, db, user2Tok, (*MyProfileCont).Page_paypassword, `{"old_pay_password":"`+oldPayMD5+`","new_pay_password":"`+newPayMD5+`"}`); res.Code != utils.Resp_code_OptFail90002 {
+	if res := callMyProfileAct(t, db, okTok, (*MyProfileCont).Page_password, `{"old_password":"`+oldMD5+`","new_password":"`+newMD5+`"}`); res.Code != utils.Resp_code_OptFail90002 {
 		t.Fatalf("CAS 冲突应返回 -90002，实际 %d", res.Code)
 	}
 
-	// 4. 支付密码原密码连错 5 次后第 6 次锁定返回 -10041
 	st.mu.Lock()
 	st.updateRowsAffected = 1
 	st.mu.Unlock()
 	for i := 1; i <= 5; i++ {
-		if res := callMyProfileAct(t, db, lockTok, (*MyProfileCont).Page_paypassword, `{"old_pay_password":"`+wrongMD5+`","new_pay_password":"`+newPayMD5+`"}`); res.Code != utils.Resp_code_OptFail90002 {
-			t.Fatalf("第 %d 次错原支付密码应返回 -90002，实际 %d", i, res.Code)
+		if res := callMyProfileAct(t, db, lockTok, (*MyProfileCont).Page_password, `{"old_password":"`+wrongMD5+`","new_password":"`+newMD5+`"}`); res.Code != utils.Resp_code_OptFail90002 {
+			t.Fatalf("第 %d 次错原密码应返回 -90002，实际 %d", i, res.Code)
 		}
 	}
-	if res := callMyProfileAct(t, db, lockTok, (*MyProfileCont).Page_paypassword, `{"old_pay_password":"`+oldPayMD5+`","new_pay_password":"`+newPayMD5+`"}`); res.Code != utils.Resp_code_loginFail10041 {
-		t.Fatalf("支付密码连错 5 次后应锁定返回 -10041，实际 %d", res.Code)
+	if res := callMyProfileAct(t, db, lockTok, (*MyProfileCont).Page_password, `{"old_password":"`+oldMD5+`","new_password":"`+newMD5+`"}`); res.Code != utils.Resp_code_loginFail10041 {
+		t.Fatalf("连错 5 次后应锁定返回 -10041，实际 %d", res.Code)
 	}
 }

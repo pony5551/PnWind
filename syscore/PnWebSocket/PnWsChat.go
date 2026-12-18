@@ -45,6 +45,10 @@ const (
 	wsSendBufferSize = 64               // 每连接有界发送缓冲，满则踢出慢消费者
 	wsHubBufferSize  = 256              // Hub 广播/发送命令缓冲容量
 	wsDBTimeout      = 15 * time.Second // 握手阶段查询与更新令牌表的数据库超时
+
+	// WsCloseSessionRevoked RFC 6455 应用私有关闭码（4000-4999）：表示服务端主动吊销该用户会话（顶号、改权、禁用或强制下线），
+	// 前端收到该关闭码可即时提示并跳转登录，不再盲目重连。
+	WsCloseSessionRevoked = 4001
 )
 
 // client 表示一条已通过鉴权的 WebSocket 连接。
@@ -63,6 +67,7 @@ type client struct {
 	closedOnce    sync.Once
 	sendClosed    atomic.Bool
 	connClosed    atomic.Bool
+	closeCode     atomic.Int32 // 0 使用 CloseGoingAway(1001)；WsCloseSessionRevoked(4001) 表示主动吊销会话
 	closed        chan struct{}
 }
 
@@ -86,6 +91,14 @@ func (cli *client) signalClosed() {
 	cli.closedOnce.Do(func() {
 		close(cli.closed)
 	})
+}
+
+// closeFrame 按客户端关闭原因构造标准 WebSocket Close 控制帧载荷。
+func (cli *client) closeFrame() []byte {
+	if cli.closeCode.Load() == WsCloseSessionRevoked {
+		return websocket.FormatCloseMessage(WsCloseSessionRevoked, "session_revoked")
+	}
+	return websocket.FormatCloseMessage(websocket.CloseGoingAway, "")
 }
 
 // closeSend 关闭客户端的发送队列与关闭信号，仅允许由 Hub 协程调用。
@@ -502,6 +515,7 @@ func (c *PnChatCenter) kickByUserID(userID string) {
 	}
 	c.clientsMu.Unlock()
 	for _, cli := range victims {
+		cli.closeCode.Store(WsCloseSessionRevoked)
 		cli.closeSend()
 		c.dispatchMsg("sysnotice", "logout", "system", "all", wsLogoutNotice{
 			UserSid: cli.Key,
@@ -762,7 +776,7 @@ func (c *PnChatCenter) writePump(cli *client) {
 				// 发送队列已关闭：使用短超时尝试通知对端优雅断开，随即关闭底层连接
 				closeWait := min(c.writeWait, time.Second)
 				_ = cli.Conn.SetWriteDeadline(time.Now().Add(closeWait))
-				_ = cli.Conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseGoingAway, ""))
+				_ = cli.Conn.WriteMessage(websocket.CloseMessage, cli.closeFrame())
 				cli.closeConn()
 				return
 			}
@@ -778,7 +792,7 @@ func (c *PnChatCenter) writePump(cli *client) {
 			if !cli.connClosed.Load() && cli.Conn != nil {
 				closeWait := min(c.writeWait, time.Second)
 				_ = cli.Conn.SetWriteDeadline(time.Now().Add(closeWait))
-				_ = cli.Conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseGoingAway, ""))
+				_ = cli.Conn.WriteMessage(websocket.CloseMessage, cli.closeFrame())
 			}
 			cli.closeConn()
 			return

@@ -54,14 +54,11 @@ func (c *SysUsersCont) Page_edit(pnctx *pncontext.PnContext) error {
 	return pnctx.RespOK(nil, "修改用户成功.")
 }
 
-// Page_resetpwd 重置用户密码
+// Page_resetpwd 重置用户登录密码
 func (c *SysUsersCont) Page_resetpwd(pnctx *pncontext.PnContext) error {
 	var dataForm models.SysUsersResetPwdForm
 	if err := pnctx.Bind(&dataForm); err != nil {
 		return err
-	}
-	if dataForm.Password == "" && dataForm.PayPassword == "" {
-		return pnctx.RespErr(utils.Resp_code_paramParsel20002, "请至少填写一个密码")
 	}
 	if err := c.SVC.ResetPassword(pnctx, &dataForm); err != nil {
 		return err

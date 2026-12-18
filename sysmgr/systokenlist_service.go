@@ -5,13 +5,13 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/pony5551/PnWind/core/database"
 	"github.com/pony5551/PnWind/core/pageservice"
 	"github.com/pony5551/PnWind/core/pncontext"
 	"github.com/pony5551/PnWind/syscore/utils"
 	"github.com/pony5551/PnWind/sysmgr/models"
 
 	"github.com/jmoiron/sqlx"
-	pg "github.com/lib/pq"
 )
 
 // SysTokenListService Token列表业务服务层
@@ -142,7 +142,7 @@ func validateTokenKickTargets(ctx context.Context, q utils.RbacQuerier, pnctx *p
 	var targets []tokenTargetRow
 	if err := q.SelectContext(ctx, &targets,
 		"SELECT user_type, user_id FROM db_sys_tokenlist WHERE id = ANY($1) FOR UPDATE",
-		pg.Array(ids)); err != nil {
+		database.Array(ids)); err != nil {
 		return err
 	}
 
@@ -175,7 +175,7 @@ func validateTokenKickTargets(ctx context.Context, q utils.RbacQuerier, pnctx *p
 	var admins []adminTarget
 	if err := q.SelectContext(ctx, &admins,
 		"SELECT id, user_id, dept_id FROM db_sys_admin WHERE user_id = ANY($1)",
-		pg.Array(adminUIDs)); err != nil {
+		database.Array(adminUIDs)); err != nil {
 		return err
 	}
 	adminIDs := make([]int64, 0, len(admins))

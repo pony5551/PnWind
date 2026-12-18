@@ -29,6 +29,7 @@ type TokenInfo interface {
 
 type PnContext struct {
 	fiber.Ctx // Fiber v3：Ctx 由结构体指针改为接口，嵌入不带 *
+	App       *core.App
 	DB        *sqlx.DB
 	DB2       *sqlx.DB
 	Message   string
@@ -132,7 +133,11 @@ func (c *PnContext) UserId() string {
 
 // DBByName 按库名取主库以外的数据库，例如 pnctx.DBByName("db2")。库名是配置文件里 dbs 下的键。
 func (c *PnContext) DBByName(name string) (*sqlx.DB, error) {
-	return core.GConfig.GetDBByName(name)
+	app := c.App
+	if app == nil {
+		app = core.GConfig
+	}
+	return app.GetDBByName(name)
 }
 
 // DBContext 基于当前请求的 Fiber Context 派生带超时的标准 context.Context，
@@ -218,15 +223,24 @@ func (e *Error) Error() string {
 }
 
 func WithPnContext(ctx fiber.Ctx) (*PnContext, error) {
+	return WithPnContextForApp(ctx, core.GConfig)
+}
+
+// WithPnContextForApp 基于指定应用容器构造请求上下文，支持多实例隔离与测试场景。
+func WithPnContextForApp(ctx fiber.Ctx, app *core.App) (*PnContext, error) {
+	if app == nil {
+		app = core.GConfig
+	}
 	// 直接从并发安全的分片连接池 DbPool 取主库与可选次库，避免每次请求调用 viper.GetStringMap 产生高分配与并发读写风险
-	LDB1, err := core.GConfig.GetMainDB()
+	LDB1, err := app.GetMainDB()
 	if err != nil {
 		return nil, err
 	}
-	LDB2, _ := core.GConfig.GetDBByName("db2") // db2 为可选库，未配置时保持 nil
+	LDB2, _ := app.GetDBByName("db2") // db2 为可选库，未配置时保持 nil
 
 	pnContext := PnContext{
 		Ctx:       ctx,
+		App:       app,
 		DB:        LDB1,
 		DB2:       LDB2,
 		Message:   "",

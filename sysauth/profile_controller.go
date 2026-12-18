@@ -8,11 +8,9 @@ import (
 	"database/sql"
 	"errors"
 
-	"github.com/pony5551/PnWind/core"
 	"github.com/pony5551/PnWind/core/controller"
 	"github.com/pony5551/PnWind/core/pncontext"
 	"github.com/pony5551/PnWind/sysauth/models"
-	"github.com/pony5551/PnWind/syscore/routers"
 	"github.com/pony5551/PnWind/syscore/service/authservice"
 	"github.com/pony5551/PnWind/syscore/utils"
 	sysmodels "github.com/pony5551/PnWind/sysmgr/models"
@@ -132,6 +130,17 @@ func (c *ProfileCont) Page_password(pnctx *pncontext.PnContext) error {
 	if form.NewPassword != "" && form.NewPassword == form.OldPassword {
 		return pnctx.RespErr(utils.Resp_code_paramParsel20002, "新登录密码不能与原登录密码相同")
 	}
+	pwdMode := utils.PasswordModeFromCtx(pnctx.Ctx, form.PwdMode)
+	if form.NewPassword != "" {
+		if err := utils.ValidatePasswordInput(form.NewPassword, pwdMode); err != nil {
+			return pnctx.RespErr(utils.Resp_code_paramParsel20002, err.Error())
+		}
+	}
+	if form.NewPassword2 != "" {
+		if err := utils.ValidatePasswordInput(form.NewPassword2, pwdMode); err != nil {
+			return pnctx.RespErr(utils.Resp_code_paramParsel20002, err.Error())
+		}
+	}
 
 	// 3. 读取本人账号并拦截外部身份源账号（外部账号直接拒收，不计入本地改密限流表）
 	a, err := c.SVC.PasswordAccount(pnctx)
@@ -145,28 +154,31 @@ func (c *ProfileCont) Page_password(pnctx *pncontext.PnContext) error {
 		return pnctx.RespErr(utils.Resp_code_OptFail90002, extPwdMsg)
 	}
 
-	// 4. 原密码防爆破预占（必须在 bcrypt 慢哈希校验之前，消除并发 TOCTOU 穿透）
+	// 4. 原密码防爆破预占（必须在慢哈希校验之前，消除并发 TOCTOU 穿透）
 	if !authservice.AdminPwdTake(userId) {
 		return pnctx.RespErr(utils.Resp_code_loginFail10041, utils.RespCodeEnum(utils.Resp_code_loginFail10041).CodeParse())
 	}
 
-	// 5. 核对原登录密码（兼容服务端 bcrypt 慢哈希及升级前存量 32 位 MD5 常量时间比对）
-	pwdOK, _ := utils.VerifyPassword(a.Password, form.OldPassword)
+	// 5. 核对原登录密码（支持 Argon2id / bcrypt / 升级前 32 位 MD5 双轨协议）
+	pwdOK, _, downgradeRejected := utils.VerifyPasswordForMode(a.Password, form.OldPassword, pwdMode)
+	if downgradeRejected {
+		return pnctx.RespErr(utils.Resp_code_OptFail90002, "请刷新页面后重新操作")
+	}
 	if !pwdOK {
 		return pnctx.RespErr(utils.Resp_code_OptFail90002, "原登录密码不正确")
 	}
 	authservice.AdminPwdReset(userId)
 
-	// 6. 新密码服务端 bcrypt 慢哈希
+	// 6. 新密码按协议执行慢哈希（plain 模式采用 Argon2id，兼容模式采用 bcrypt）
 	var hashed1, hashed2 string
 	if form.NewPassword != "" {
-		hashed1, err = utils.HashPassword(form.NewPassword)
+		hashed1, err = utils.HashPasswordForMode(form.NewPassword, pwdMode)
 		if err != nil {
 			return pnctx.RespErr(utils.Resp_code_paramParsel20002, err.Error())
 		}
 	}
 	if form.NewPassword2 != "" {
-		hashed2, err = utils.HashPassword(form.NewPassword2)
+		hashed2, err = utils.HashPasswordForMode(form.NewPassword2, pwdMode)
 		if err != nil {
 			return pnctx.RespErr(utils.Resp_code_paramParsel20002, err.Error())
 		}
@@ -280,10 +292,4 @@ func (c *ProfileCont) account(pnctx *pncontext.PnContext) (*profileAccount, erro
 		return nil, pnctx.RespErr(utils.Resp_code_OptFail90002, extTotpMsg)
 	}
 	return &a, nil
-}
-
-// init 注册管理员个人中心控制器到 web 路由池（权限键 m_profile:<act>）。
-func init() {
-	// 要登录的普通页面：权限键 m_profile:<act>
-	routers.RegisterController(core.GConfig, "web", "/sysauth/profile", &ProfileCont{})
 }

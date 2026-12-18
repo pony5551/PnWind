@@ -12,13 +12,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pony5551/PnWind/core/database"
 	"github.com/pony5551/PnWind/core/pncontext"
 	"github.com/pony5551/PnWind/core/validation"
 	"github.com/pony5551/PnWind/syscore/utils"
 	"github.com/pony5551/PnWind/sysmgr/models"
 
 	"github.com/jmoiron/sqlx"
-	pg "github.com/lib/pq"
 )
 
 // TestValidateAvatar 验证头像安全白名单拦截 SVG、JavaScript、路径穿越与超长数据，放行合法位图与站内图片。
@@ -180,8 +180,8 @@ type mockTokenKickQuerier struct {
 		UserId string `db:"user_id"`
 		DeptId int64  `db:"dept_id"`
 	}
-	adminRoles map[int64]pg.StringArray
-	roleMenus  map[string]pg.StringArray
+	adminRoles map[int64]database.StringArray
+	roleMenus  map[string]database.StringArray
 }
 
 func (m *mockTokenKickQuerier) GetContext(_ context.Context, dest any, query string, _ ...any) error {
@@ -226,7 +226,7 @@ func (m *mockTokenKickQuerier) SelectContext(_ context.Context, dest any, query 
 		}
 		return nil
 	case strings.Contains(query, "SELECT menuset FROM db_sys_role"):
-		out := dest.(*[]pg.StringArray)
+		out := dest.(*[]database.StringArray)
 		for _, ms := range m.roleMenus {
 			*out = append(*out, ms)
 		}
@@ -243,15 +243,15 @@ func TestTokenKickProtectionAndDataScope(t *testing.T) {
 		TokenList: &models.SysTokenList{
 			UserType:    models.UserTypeAdmin,
 			UserId:      "u_mgr",
-			Roles:       pg.StringArray{"r_SubMgr"},
-			UserMenuSet: pg.StringArray{"m_systokenlist:del", "m_sysdept:list"},
+			Roles:       database.StringArray{"r_SubMgr"},
+			UserMenuSet: database.StringArray{"m_systokenlist:del", "m_sysdept:list"},
 		},
 	}
 	superCtx := &pncontext.PnContext{
 		TokenList: &models.SysTokenList{
 			UserType: models.UserTypeAdmin,
 			UserId:   utils.SuperAdminUserID,
-			Roles:    pg.StringArray{utils.SuperAdminRoleCode},
+			Roles:    database.StringArray{utils.SuperAdminRoleCode},
 		},
 	}
 
@@ -287,8 +287,8 @@ func TestTokenKickProtectionAndDataScope(t *testing.T) {
 			UserId string `db:"user_id"`
 			DeptId int64  `db:"dept_id"`
 		}{{Id: 22, UserId: "u_other_dept", DeptId: 99}},
-		adminRoles: map[int64]pg.StringArray{22: {"r_Op"}},
-		roleMenus:  map[string]pg.StringArray{"r_Op": {"m_sysdept:list"}},
+		adminRoles: map[int64]database.StringArray{22: {"r_Op"}},
+		roleMenus:  map[string]database.StringArray{"r_Op": {"m_sysdept:list"}},
 	}
 	err = validateTokenKickTargets(context.Background(), qCrossDept, subAdminCtx, []int64{2})
 	if !errors.As(err, &bizErr) || bizErr.Code != utils.Resp_code_authFail30002 {
@@ -308,8 +308,8 @@ func TestTokenKickProtectionAndDataScope(t *testing.T) {
 			UserId string `db:"user_id"`
 			DeptId int64  `db:"dept_id"`
 		}{{Id: 33, UserId: "u_boss", DeptId: 10}},
-		adminRoles: map[int64]pg.StringArray{33: {"r_Boss"}},
-		roleMenus:  map[string]pg.StringArray{"r_Boss": {"m_sysrole:del"}},
+		adminRoles: map[int64]database.StringArray{33: {"r_Boss"}},
+		roleMenus:  map[string]database.StringArray{"r_Boss": {"m_sysrole:del"}},
 	}
 	err = validateTokenKickTargets(context.Background(), qHigherPerm, subAdminCtx, []int64{3})
 	if !errors.As(err, &bizErr) || bizErr.Code != utils.Resp_code_authFail30002 {
@@ -332,8 +332,8 @@ func TestTokenKickProtectionAndDataScope(t *testing.T) {
 			UserId string `db:"user_id"`
 			DeptId int64  `db:"dept_id"`
 		}{{Id: 44, UserId: "u_sub", DeptId: 11}},
-		adminRoles: map[int64]pg.StringArray{44: {"r_Op"}},
-		roleMenus:  map[string]pg.StringArray{"r_Op": {"m_sysdept:list"}},
+		adminRoles: map[int64]database.StringArray{44: {"r_Op"}},
+		roleMenus:  map[string]database.StringArray{"r_Op": {"m_sysdept:list"}},
 	}
 	if err := validateTokenKickTargets(context.Background(), qAllowed, subAdminCtx, []int64{4, 5}); err != nil {
 		t.Fatalf("同范围内低权管理员与普通用户应允许强踢，实际 err=%v", err)
@@ -534,7 +534,7 @@ func TestSysAdminRevokesTrustedOnDeleteSwitchResetPwd(t *testing.T) {
 		TokenList: &models.SysTokenList{
 			UserType: models.UserTypeAdmin,
 			UserId:   utils.SuperAdminUserID,
-			Roles:    pg.StringArray{utils.SuperAdminRoleCode},
+			Roles:    database.StringArray{utils.SuperAdminRoleCode},
 		},
 	}
 	svc := &SysAdminService{}
@@ -581,7 +581,7 @@ func TestSysDeptDeleteBlocksOrphans(t *testing.T) {
 		TokenList: &models.SysTokenList{
 			UserType: models.UserTypeAdmin,
 			UserId:   utils.SuperAdminUserID,
-			Roles:    pg.StringArray{utils.SuperAdminRoleCode},
+			Roles:    database.StringArray{utils.SuperAdminRoleCode},
 		},
 	}
 	svc := &SysDeptService{}
@@ -621,7 +621,7 @@ func TestSysAdminResetPwdMustChangePwd(t *testing.T) {
 		TokenList: &models.SysTokenList{
 			UserType: models.UserTypeAdmin,
 			UserId:   utils.SuperAdminUserID,
-			Roles:    pg.StringArray{utils.SuperAdminRoleCode},
+			Roles:    database.StringArray{utils.SuperAdminRoleCode},
 		},
 	}
 	svc := &SysAdminService{}

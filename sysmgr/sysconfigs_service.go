@@ -4,12 +4,11 @@ import (
 	"strings"
 
 	"github.com/pony5551/PnWind/core"
+	"github.com/pony5551/PnWind/core/database"
 	"github.com/pony5551/PnWind/core/pageservice"
 	"github.com/pony5551/PnWind/core/pncontext"
 	"github.com/pony5551/PnWind/syscore/utils"
 	"github.com/pony5551/PnWind/sysmgr/models"
-
-	pg "github.com/lib/pq"
 )
 
 type SysConfigsService struct {
@@ -127,7 +126,7 @@ func (c *SysConfigsService) Delete(pnctx *pncontext.PnContext, ids []int64) (err
 	defer cancel()
 	_, err = pnctx.DB.ExecContext(ctx,
 		"DELETE FROM db_sys_config WHERE config_id = ANY($1) AND sort <> 'sys'",
-		pg.Array(ids),
+		database.Array(ids),
 	)
 	if err == nil {
 		c.refreshCache(pnctx)

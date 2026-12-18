@@ -115,3 +115,28 @@ func TestSysRouterPostOnlyAndAllowGetAndDebugIndex(t *testing.T) {
 		t.Fatalf("Debug=true 时 GET /web/ 应返回 200，got status=%v err=%v", respIdxDev.StatusCode, err)
 	}
 }
+
+// TestWithPermPrefixResolvesCollisionAndMetadata 验证自定义 PermPrefix 解决同末段碰撞，以及 LoginOnly / AuditActs / RegisteredPages 能力。
+func TestWithPermPrefixResolvesCollisionAndMetadata(t *testing.T) {
+	cfg := core.NewSysConfig()
+	p1 := RegisterController(cfg, "web", "/modA/item", &testSampleCont{}).
+		LoginOnly("getinfo").
+		AuditActs("del")
+	p2 := RegisterController(cfg, "web", "/modB/item", &testSampleCont{},
+		WithPermPrefix("m_modb_item"),
+		WithMenuClass(1),
+		WithMeta("业务模块", "明细页"),
+	)
+
+	if p1.PermKey("del") != "m_item:del" || !p1.IsLoginOnly("getinfo") || p1.IsLoginOnly("del") || !p1.IsAuditAct("del") {
+		t.Fatalf("p1 元数据不符合预期: prefix=%s", p1.EffectivePermPrefix())
+	}
+	if p2.PermKey("del") != "m_modb_item:del" || p2.MenuClass != 1 || p2.Title != "明细页" {
+		t.Fatalf("p2 元数据不符合预期: prefix=%s class=%d title=%s", p2.EffectivePermPrefix(), p2.MenuClass, p2.Title)
+	}
+
+	pages := RegisteredPages(cfg, "web")
+	if len(pages) != 2 || pages[0].Path != "/moda/item" || pages[1].Path != "/modb/item" {
+		t.Fatalf("RegisteredPages 排序结果不符合预期: %+v", pages)
+	}
+}

@@ -3,21 +3,21 @@ package models
 import (
 	"time"
 
-	pg "github.com/lib/pq"
+	"github.com/pony5551/PnWind/core/database"
 )
 
 // SysTokenList 系统Token完整结构（认证中间件使用，对应 db_sys_tokenlist 全部字段）
 // user_type: 1=管理员, 2=用户
 type SysTokenList struct {
-	Id          uint64         `db:"id"`
-	TokenId     string         `db:"token_id"`
-	UserType    int16          `db:"user_type"`
-	UserId      string         `db:"user_id"`
-	Roles       pg.StringArray `db:"roles"`
-	UserMenuSet pg.StringArray `db:"menuset"`
-	Ip          string         `db:"ip"`
-	CreatedAt   time.Time      `db:"created_at"`
-	UpdatedAt   time.Time      `db:"updated_at"`
+	Id          uint64               `db:"id"`
+	TokenId     string               `db:"token_id"`
+	UserType    int16                `db:"user_type"`
+	UserId      string               `db:"user_id"`
+	Roles       database.StringArray `db:"roles"`
+	UserMenuSet database.StringArray `db:"menuset"`
+	Ip          string               `db:"ip"`
+	CreatedAt   time.Time            `db:"created_at"`
+	UpdatedAt   time.Time            `db:"updated_at"`
 }
 
 // GetUserId / GetUserType / GetRoles 实现 pncontext.TokenInfo 接口

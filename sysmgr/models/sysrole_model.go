@@ -3,20 +3,20 @@ package models
 import (
 	"time"
 
-	pg "github.com/lib/pq"
+	"github.com/pony5551/PnWind/core/database"
 )
 
 // SysRole 角色（对应 db_sys_role 表）。接口里的字段名和列名一样
 type SysRole struct {
-	Id        int64          `db:"id"         json:"id"`
-	ParentId  int64          `db:"parent_id"  json:"parent_id"` // 上级角色的 id，0 表示顶级
-	Name      string         `db:"name"       json:"name"`
-	Code      string         `db:"code"       json:"code"`
-	Sort      int            `db:"sort"       json:"sort"`
-	Status    int16          `db:"status"     json:"status"`
-	Remark    string         `db:"remark"     json:"remark"`
-	MenuSet   pg.StringArray `db:"menuset"    json:"menuset"` // 权限键：菜单表里页面行、按钮行的 name
-	CreatedAt time.Time      `db:"created_at" json:"created_at"`
+	Id        int64                `db:"id"         json:"id"`
+	ParentId  int64                `db:"parent_id"  json:"parent_id"` // 上级角色的 id，0 表示顶级
+	Name      string               `db:"name"       json:"name"`
+	Code      string               `db:"code"       json:"code"`
+	Sort      int                  `db:"sort"       json:"sort"`
+	Status    int16                `db:"status"     json:"status"`
+	Remark    string               `db:"remark"     json:"remark"`
+	MenuSet   database.StringArray `db:"menuset"    json:"menuset"` // 权限键：菜单表里页面行、按钮行的 name
+	CreatedAt time.Time            `db:"created_at" json:"created_at"`
 }
 
 // SysRoleForm 角色新增/修改表单。修改时 id 必填，由控制器检查；创建时间由表上的默认值填
@@ -41,8 +41,8 @@ type SysRoleSearchParams struct {
 // SysRole_MenuSetSaveForm 角色菜单权限保存表单。
 // menuset 必须带：空数组表示清空全部权限；不带（或者是 null）算参数错误
 type SysRole_MenuSetSaveForm struct {
-	Id      int64          `db:"id"      json:"id"      validate:"required"               label:"角色ID"`
-	MenuSet pg.StringArray `db:"menuset" json:"menuset" validate:"required,dive,required" label:"角色菜单权限"`
+	Id      int64                `db:"id"      json:"id"      validate:"required"               label:"角色ID"`
+	MenuSet database.StringArray `db:"menuset" json:"menuset" validate:"required,dive,required" label:"角色菜单权限"`
 }
 
 // SysRoleSimple 角色简要信息（管理员管理页、用户管理页的角色下拉用）

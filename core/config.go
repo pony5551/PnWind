@@ -5,11 +5,14 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
+	"os"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/jmoiron/sqlx"
+	"github.com/pony5551/PnWind/core/cache"
 	"github.com/pony5551/PnWind/core/database"
 	"github.com/pony5551/PnWind/core/pnlibs"
 	log "github.com/pony5551/PnWind/core/pnlogrus"
@@ -43,6 +46,10 @@ type SysConfig struct {
 	SysApiEnabled    bool
 	OpenDataDelete   bool
 	Debug            bool
+	AutoMigrate      bool // 是否在启动期自动执行已注册的 SQL 迁移（默认 false，生产建议显式执行迁移）
+	LogDir           string
+	LogFileOnly      bool
+	LogKeepDays      int
 	Fiber            fiber.Config
 	IdGen            *pnlibs.PnIDGenerator                                     // 雪花 ID 生成器，Boot 第 1 步按 DeviceId 创建，在这之前是 nil
 	Tasks            *pntask.Manager                                           // 任务管理：定时任务和常驻的后台协程（见 pntask）；退出时 Boot 一直等它们结束
@@ -50,7 +57,9 @@ type SysConfig struct {
 	PagePool         *pnlibs.PnObjects[string, *pnlibs.PnObjects[string, any]] // 页面对象池，每组路由一个，key 为路由的名字
 	Routers          []router.Router
 	Services         []service.Service                 // 服务插件：随进程启动和退出的独立功能（见 core/service）；开始接收连接之前，Boot 按顺序调它们的 Setup
+	Modules          []Module                          // 业务模块列表：经 App.Use(...) 注册，由 Boot 统一驱动 Init/RegisterRoutes/Start/Stop 生命周期
 	SysConfigCache   *pnlibs.PnObjects[string, string] // 系统参数缓存：参数表读进内存的一份，key 为 "分组.参数名"，例如 web.pageSize
+	Cache            cache.Store                       // 平台通用键值缓存（默认进程内有界内存实现，可经 SetCache 替换为 Redis 等分布式存储）
 	PreSetup         func(app *fiber.App)              // 中间件注册钩子，在业务路由之前执行
 	Setup            func(app *fiber.App)              // 兜底路由钩子，在业务路由之后执行
 	SetupViewEngine  func(e any)
@@ -62,6 +71,9 @@ type SysConfig struct {
 func (c *SysConfig) LoadConfig(path string) error {
 	conf := viper.New()
 	conf.SetConfigFile(path)
+	conf.SetEnvPrefix("PNWIND")
+	conf.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
+	conf.AutomaticEnv()
 	if err := conf.ReadInConfig(); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return fmt.Errorf("找不到配置文件 %s", path)
@@ -107,28 +119,58 @@ func (c *SysConfig) dbsParser(dbsMap map[string]any) error {
 		if _, isOk := v2["dbdriver"]; !isOk { // 没有 DBDriver 的条目不当成库，跳过
 			continue
 		}
-		// 各项按路径从 viper 取，不从 v2 里取：v2 的键全是小写，值的类型跟着配置文件走（JSON 的数字是 float64）；
-		// viper 取出来统一成字符串、整数，没写的是空串、0，不会因为少写一项、把端口写成数字就 panic
-		get := func(name string) string { return c.Conf.GetString("dbs." + k + "." + name) }
+		// 各项按路径从 viper 取，并允许通过 PNWIND_DB_<TAG>_<FIELD> 环境变量覆盖（如 PNWIND_DB_DB1_PASS）
+		envPrefix := "PNWIND_DB_" + strings.ToUpper(k) + "_"
+		get := func(name, envField string) string {
+			if v, ok := os.LookupEnv(envPrefix + envField); ok {
+				return v
+			}
+			if c.Conf != nil {
+				return c.Conf.GetString("dbs." + k + "." + name)
+			}
+			return ""
+		}
+		getInt := func(name, envField string) int {
+			if raw, ok := os.LookupEnv(envPrefix + envField); ok && strings.TrimSpace(raw) != "" {
+				if n, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil {
+					return n
+				}
+			}
+			if c.Conf != nil {
+				return c.Conf.GetInt("dbs." + k + "." + name)
+			}
+			return 0
+		}
+		getBool := func(name, envField string) bool {
+			if raw, ok := os.LookupEnv(envPrefix + envField); ok && strings.TrimSpace(raw) != "" {
+				if b, err := strconv.ParseBool(strings.TrimSpace(raw)); err == nil {
+					return b
+				}
+			}
+			if c.Conf != nil {
+				return c.Conf.GetBool("dbs." + k + "." + name)
+			}
+			return false
+		}
 		// 可选的 PostgreSQL 单句超时（毫秒）：不配置或 <= 0 时不限制（与 PG 原生 statement_timeout=0 语义一致）；配置为正整数时写入连接串
-		stmtTimeoutMs := c.Conf.GetInt("dbs." + k + ".statementTimeoutMs")
+		stmtTimeoutMs := getInt("statementTimeoutMs", "STATEMENT_TIMEOUT_MS")
 		if stmtTimeoutMs < 0 {
 			stmtTimeoutMs = 0
 		}
 		dbc := database.DBConn{DBConf: database.DBConfig{
 			DBTag:              k,
-			DBDriver:           get("DBDriver"),
-			DBHost:             get("DBHost"),
-			DBPort:             get("DBPort"),
-			DBUser:             get("DBUser"),
-			DBPass:             get("DBPass"),
-			DBName:             get("DBName"),
-			MaxConnNum:         c.Conf.GetInt("dbs." + k + ".maxConnNum"), // 这两项可以不写：0 表示用默认值
-			MaxIdleNum:         c.Conf.GetInt("dbs." + k + ".maxIdleNum"), // 同上
+			DBDriver:           get("DBDriver", "DRIVER"),
+			DBHost:             get("DBHost", "HOST"),
+			DBPort:             get("DBPort", "PORT"),
+			DBUser:             get("DBUser", "USER"),
+			DBPass:             get("DBPass", "PASS"),
+			DBName:             get("DBName", "NAME"),
+			MaxConnNum:         getInt("maxConnNum", "MAX_CONN_NUM"), // 这两项可以不写：0 表示用默认值
+			MaxIdleNum:         getInt("maxIdleNum", "MAX_IDLE_NUM"), // 同上
 			StatementTimeoutMs: stmtTimeoutMs,
-			DBSSLMode:          get("DBSSLMode"),
-			DBSSLRootCert:      get("DBSSLRootCert"),
-			DBTLS:              c.Conf.GetBool("dbs." + k + ".DBTLS"),
+			DBSSLMode:          get("DBSSLMode", "SSLMODE"),
+			DBSSLRootCert:      get("DBSSLRootCert", "SSLROOTCERT"),
+			DBTLS:              getBool("DBTLS", "TLS"),
 		}}
 		var missing []string
 		for _, item := range [][2]string{{"DBHost", dbc.DBConf.DBHost}, {"DBPort", dbc.DBConf.DBPort}, {"DBUser", dbc.DBConf.DBUser}, {"DBName", dbc.DBConf.DBName}} {
@@ -173,7 +215,20 @@ func (c *SysConfig) dbsParser(dbsMap map[string]any) error {
 // InitDbPool 按配置文件里的 dbs 连接各个数据库。有一个写错了或者连不上就返回错误（里面列出全部有问题的库），
 // 由调用方决定不启动。
 func (c *SysConfig) InitDbPool() error {
-	return c.dbsParser(c.Conf.GetStringMap("dbs"))
+	var dbsMap map[string]any
+	if c.Conf != nil {
+		dbsMap = c.Conf.GetStringMap("dbs")
+	}
+	if dbsMap == nil {
+		dbsMap = map[string]any{}
+	}
+	// 纯环境变量部署模式：若配置里未声明 db1 但设置了 PNWIND_DB_DB1_DRIVER，自动注入 db1 条目
+	if _, exists := dbsMap["db1"]; !exists {
+		if drv := strings.TrimSpace(os.Getenv("PNWIND_DB_DB1_DRIVER")); drv != "" {
+			dbsMap["db1"] = map[string]any{"dbdriver": drv}
+		}
+	}
+	return c.dbsParser(dbsMap)
 }
 
 func (c *SysConfig) GetMainDB() (*sqlx.DB, error) {

@@ -8,9 +8,10 @@ PnWind 是一个 Go 后端框架，用来快速搭建企业中后台的用户管
 
 - **轻量。** 内核只做基础设施：配置、数据库连接池、启动和优雅退出、基础中间件、日志、任务管理。代码平铺直叙，没有多余的抽象。
 - **上手快。** 一个页面三个文件（控制器、服务、结构体），照着现成的页面写。接口地址、参数校验、权限、操作日志都按约定自动对上。
-- **性能好。** HTTP 层是 Fiber v3（fasthttp），数据库用 sqlx 手写 SQL、参数化查询。
-- **登录与鉴权。** JWT 登录，支持管理员（`user_type=1`）与普通用户（`user_type=2`）双通道隔离及双菜单分组（管理菜单 `menu_class=0`、用户菜单 `menu_class=1`），一个账号只能有一处登录，权限细到按钮，操作日志入库；可选配置 LDAP、OIDC 外部认证，支持本地管理员两步验证（TOTP）与 30 天受信浏览器。
-- **八个系统页面与双个人中心。** 基础设置、管理员、角色、菜单、部门、在线用户、操作日志、用户，以及彻底隔离的管理员个人中心（个人资料与头像、登录密码与二次密码自助修改、两步验证、受信浏览器、绑定邮箱前端流程）与普通用户个人中心（个人资料与头像、登录密码与支付密码自助设置/修改、绑定邮箱前端流程），带一套管理前端。
+- **性能好。** HTTP 层是 Fiber v3（fasthttp），数据库用 `pgx/v5/stdlib` + `sqlx` 手写 SQL 参数化查询，并内置 `core/cache` 最小键值缓存（默认有界内存，支持 `DataScope` 部门子树缓存及多活替换 Redis）。
+- **模块化底座与迁移引擎。** 支持以标准 Go Module 引入（`core.App` + `app.Use(Module)` + 泛型 `core.GetExt[T]` + `syscore/hooks` 多播事件），内置 `core/pnmigrate` 命名空间 SQL 迁移器（支持 `PnWind migrate status / up / baseline`）与 `PNWIND_*` 环境变量覆盖。
+- **双轨安全认证与鉴权。** JWT 登录，支持 `X-Pwd-Mode: plain` 明文传输（HTTPS）+ 服务端 Argon2id 慢哈希落库并兼容存量 3×MD5 静默原地升级与防降级；管理员（`user_type=1`）与普通用户（`user_type=2`）双通道隔离及双菜单分组（管理菜单 `menu_class=0`、用户菜单 `menu_class=1`），一个账号只能有一处登录，权限细到按钮，操作日志入库；可选配置 LDAP、OIDC 外部认证，支持本地管理员两步验证（TOTP）与 30 天受信浏览器。
+- **八个系统页面、真实工作台与前端可插拔底座。** 内置基础设置（Schema 分组表单 + 原始键值双视图）、管理员、角色（含权限统计角标与一键只读勾选）、菜单（渐进折叠表单 + 后端路由权限一键同步）、部门、在线用户、操作日志、用户，以及彻底隔离的管理员/用户双个人中心（附动态账户安全评分）；首页提供通道隔离的真实聚合工作台与 `Ctrl+K` 全局命令面板，并提供 `src/core/registry.ts`（工作台卡片 / 命令 / 设置标签页注册中心）及 `PnAuthBtn` / `PnFilterBar` / `PnCrudPage` 底座原语。
 - **优雅退出。** 退出时等定时任务、后台协程和进行中的请求全部做完，不设超时。
 - **任务管理。** 按 cron 表达式定时执行的任务，和常驻的后台协程，都由内核管着。
 - **分区表管理。** 给按月分区的表提前建好后面几个月的分区，并自动清理过期按月分区（默认保留 6 个月，可按表调整或关闭），带一张演示表。
@@ -22,7 +23,7 @@ PnWind 是一个 Go 后端框架，用来快速搭建企业中后台的用户管
 
 | 部分 | 用到的 |
 |---|---|
-| 后端 | Go 1.26、Fiber v3、sqlx、lib/pq、clickhouse-go、zap、viper、golang-jwt、go-playground/validator |
+| 后端 | Go 1.26、Fiber v3、sqlx、pgx/v5、clickhouse-go、zap、viper、golang-jwt、go-playground/validator |
 | 前端 | Vue 3、Vite、TypeScript、Element Plus、Pinia（vue-pure-admin 7.0.0） |
 | 数据库 | PostgreSQL；ClickHouse 可选 |
 
@@ -32,14 +33,15 @@ PnWind 是一个 Go 后端框架，用来快速搭建企业中后台的用户管
 |---|---|
 | `main.go` | 装配清单：读配置、连数据库、挂中间件和路由、登记定时任务、启动 |
 | `core/` | 内核，只做基础设施，不知道业务的约定。说明见 [core/CORE.md](core/CORE.md) |
-| `syscore/` | 业务层的公共部分：页面注册和分发（`routers`）、登录校验和权限（`middleware`）、操作日志（`logutils`）、响应码和助手函数（`utils`）、WebSocket（`PnWebSocket`）、登录增强服务插件（`service/authservice`） |
-| `sysauth/` | 管理员登录与退出（本地/LDAP/OIDC/两步验证/受信浏览器）、管理员个人中心（`/sysauth/profile`：资料/头像/登录与二次密码/两步验证/受信浏览器）、普通用户登录（`/sysuser/auth`） |
-| `sysuser/` | 普通用户端受鉴权页面（目前含用户个人中心 `/sysuser/myprofile`：资料/头像/登录与支付密码，`menu_class = 1`） |
-| `sysmgr/` | 八个系统页面；页面集中在 `sysmgr/00_registercontroller.go` 里注册 |
-| `sql/` | 建表（`0001_create_tables.sql`）、初始数据（`0002_seed_data.sql`） |
+| `syscore/` | 业务层的公共部分：页面注册和分发（`routers`）、多播事件总线（`hooks`）、Schema 分组配置注册中心（`settings`）、登录校验和权限（`middleware`）、操作日志（`logutils`）、响应码/双轨口令/泛型分页和助手函数（`utils`）、WebSocket（`PnWebSocket`）、登录增强服务插件（`service/authservice`） |
+| `sysauth/` | 管理员登录与退出（本地/LDAP/OIDC/两步验证/受信浏览器）、管理员个人中心（`/sysauth/profile`）、普通用户登录（`/sysuser/auth`），导出 `Module()` |
+| `sysuser/` | 普通用户端受鉴权页面（用户个人中心 `/sysuser/myprofile`，`menu_class = 1`），导出 `Module()` |
+| `sysmgr/` | 八个系统页面（含菜单权限自动扫描同步、基础设置 Schema 分组接口）与真实工作台聚合接口（`/sysmgr/dashboard/overview`），导出 `Module()` |
+| `sql/` | 建表（`0001_create_tables.sql`）、初始数据（`0002_seed_data.sql`）与 `embed.go` 迁移源 |
+| `examples/ext-demo/` | 外部业务项目直接导入 PnWind 并扩展自定义模块的参考工程 |
 | `conf/` | 配置文件 `dbconfig.json` |
 | `views/` | 模板目录：服务启动时加载当前目录下 `views/` 里的 `.tpl` 模板（现在的页面都不渲染模板） |
-| `web/mgr/` | 管理前端 |
+| `frontend/mgr-vue/` | 管理前端（含 `PnWind Vue Core` 原语、`src/core/registry.ts` 扩展注册中心与 `Ctrl+K` 命令面板） |
 | `docs/` | 文档里用的图片 |
 | `build_win.cmd`、`build_linux.cmd` | 编译脚本，产物放进 `_bin/` |
 | `project-memory/` | 开发规范和 agent 工作规范 |
@@ -65,7 +67,7 @@ _bin/
 └── uploads/          上传的文件（用到时才有）
 ```
 
-1. **建库。** 建一个空的数据库，依次执行 `sql/0001_create_tables.sql`（建表）和 `sql/0002_seed_data.sql`（初始数据）。以后表结构或初始数据有变化时，`sql/` 里会多出 `upgrade_<日期>_<表名>.sql`：已经建过表的库，按脚本开头写的先后和注意事项执行。
+1. **建库与迁移。** 建一个空的 PostgreSQL 数据库，可直接用内置迁移命令行初始化（`./PnWind migrate up`；存量已建表库先执行 `./PnWind migrate baseline` 登记基线；查看状态用 `./PnWind migrate status`），也可依次手工执行 `sql/0001_create_tables.sql`（建表）和 `sql/0002_seed_data.sql`（初始数据）。以后表结构或初始数据有变化时，`sql/` 里会多出 `upgrade_<日期>_<表名>.sql`：已经建过表的库，按脚本开头写的先后和注意事项执行。
 
 2. **配置。** 新建 `_bin/conf/`，把 `conf/dbconfig.json` 复制进去，填上数据库的地址、账号、口令、库名，把 `JwtSecret` 换成自己随机生成的一串。常用的几项：
 
@@ -73,8 +75,8 @@ _bin/
    |---|---|
    | `ServerAddr` | 监听地址，例如 `:9001`。一定要写 |
    | `dbs` | 数据库，一个标签一组：`DBDriver`（`postgres` 或 `clickhouse`）、`DBHost`、`DBPort`、`DBUser`、`DBPass`、`DBName`。主库的标签是 `db1`，必须有 |
-   | `JwtSecret` | 登录令牌的签名密钥，至少 32 个字符，自己随机生成一串，不要外传。不够长服务不启动 |
-   | `LoadRuters` | 装哪几组路由，每一项是组名和地址前缀，例如 `{"name": "web", "prefix": "/web"}` |
+   | `JwtSecret` | 登录令牌的签名密钥，至少 32 个字符（支持 `PNWIND_JWT_SECRET` 环境变量覆盖，生产建议走环境变量不落盘）。不够长服务不启动 |
+   | `LoadRouters` | 装哪几组路由（平滑兼容 `LoadRuters`），每一项是组名和地址前缀，例如 `{"name": "web", "prefix": "/web"}` |
    | `DeviceId` | 节点号（0 到 1023），用来生成雪花 ID，几个实例不能相同 |
    | `OpenDataDelete` | 是否对非超级管理员开放删除数据（超级管理员 `superadmin` 不受此开关限制，生产环境推荐 `false`） |
    | `Ldap`、`Oidc` | 可选，外部认证配置节，默认都不启用；启用后启动期自动校验必填项与默认角色 |
@@ -83,10 +85,10 @@ _bin/
 
 3. **编译后端。** Windows 上在仓库根目录执行 `build_win.cmd`，产物是 `_bin\PnWind.exe`；`build_linux.cmd` 在 Windows 上交叉编译出 Linux 用的 `_bin\PnWind`。在 Linux、macOS 上直接执行 `go build -o _bin/PnWind .`。重新编译之前要先停掉正在跑的服务。第一次把仓库里的 `views/` 也复制成 `_bin/views/`（没有它服务照样启动，只是多一条加载模板失败的警告）。
 
-4. **构建前端。** 产物在 `web/mgr/dist/mgr`，复制成 `_bin/public/mgr`：
+4. **构建前端。** 产物在 `frontend/mgr-vue/dist/mgr`，复制成 `_bin/public/mgr`：
 
    ```sh
-   cd web/mgr
+   cd frontend/mgr-vue
    pnpm install
    pnpm build
    ```
@@ -106,14 +108,14 @@ _bin/
 
 6. **登录。** 默认管理员的登录名是 `admin`，密码是 `admin123`（写在 `sql/0002_seed_data.sql` 开头的说明里）。上线前必须改。
 
-开发前端时不用每次构建：后端照上面启动，在 `web/mgr/` 里执行 `pnpm dev`，开发服务器监听 8848 端口，把 `/web` 开头的请求转给 `http://127.0.0.1:9001`。
+开发前端时不用每次构建：后端照上面启动，在 `frontend/mgr-vue/` 里执行 `pnpm dev`，开发服务器监听 8848 端口，把 `/web` 开头的请求转给 `http://127.0.0.1:9001`。
 
 ## 接口
 
-路由按组装，一组一个地址前缀，由配置项 `LoadRuters` 决定。现在的页面都注册在 `web` 这一组，前缀是 `/web`。
+路由按组装，一组一个地址前缀，由配置项 `LoadRouters`（平滑兼容 `LoadRuters`）决定。现在的页面都注册在 `web` 这一组，前缀是 `/web`。
 
 - **登录：**
-  - 管理员登录：`POST /web/sysauth/auth/login`，请求体 `{"username": "...", "password": "..."}`（可选 `password2`、`auth:"ldap"`、`totp`、`remember`）。`password`（本地登录时和 `password2`）是明文连做三次 MD5 之后的 32 位小写十六进制串（默认管理员的 `admin123` 算出来是 `105dad91250a07b716d6a714a3e676b8`）。响应的 `data.accessToken` 放进之后每个请求的 `Authorization: Bearer <令牌>` 头里。一个账号只能有一处登录：已经在别处登录着时回 `-10034`，带上二次密码 `password2` 再登录，会把那一处踢下线。登录入口配置查询为 `POST /web/sysauth/auth/config`；启用 OIDC 时支持 `GET /web/sysauth/auth/oidclogin`、`GET /web/sysauth/auth/oidccallback` 与 `POST /web/sysauth/auth/oidcticket`。
+  - 管理员登录：`POST /web/sysauth/auth/login`，请求体 `{"username": "...", "password": "..."}`（可选 `password2`、`auth:"ldap"`、`totp`、`remember`）。新客户端统一携带请求头 `X-Pwd-Mode: plain`（经 HTTPS 直传明文，服务端 Argon2id 核验并对存量 bcrypt/MD5 摘要自动原地升级）；未升级账号默认兼容传统 3×MD5 提交（可经 `PwdAllowLegacyMD5=false` 关闭）。响应的 `data.accessToken` 放进之后每个请求的 `Authorization: Bearer <令牌>` 头里。一个账号只能有一处登录：已经在别处登录着时回 `-10034`，带上二次密码 `password2` 再登录，会把那一处踢下线。登录入口与协议配置查询为 `POST /web/sysauth/auth/config`；启用 OIDC 时支持 `GET /web/sysauth/auth/oidclogin`、`GET /web/sysauth/auth/oidccallback` 与 `POST /web/sysauth/auth/oidcticket`。
   - 普通用户登录：`POST /web/sysuser/auth/login`，请求体 `{"account": "...", "password": "..."}`（支持手机号、邮箱或唯一用户名称，登录后签发 `user_type=2` 令牌，仅可访问用户菜单 `menu_class=1` 的接口，后登录自动顶替在线会话）。
   - 退出登录（管理员与普通用户共用）：`POST /web/sysauth/auth/logout`。
 - **页面：** `/web/<页面地址>/<act>`，例如部门列表是 `POST /web/sysmgr/sysset/sysdept/list`。默认仅允许 `POST`，仅显式声明 `AllowGet` 的只读接口（如 `getmainmenu`、`getsysconfig`、`oidclogin`、`oidccallback`）允许 `GET`。除了登录页，都要先登录，而且这个操作要在菜单表里配了权限且菜单分组与登录身份匹配（取主菜单 `getmainmenu`、取公开系统参数 `getsysconfig` 登录了就能调）。有哪些页面、每个页面有哪些 act，启动时会打印出来；当配置 `"Debug": true` 时，`GET /web/` 也返回这一份。
@@ -131,15 +133,13 @@ _bin/
 
 ## 测试
 
-项目带 19 个单元测试包，运行全量测试：
+项目带 23 个单元测试包，运行全量测试：
 
 ```sh
-go test ./core ./core/database ./core/pnlibs ./core/pnlogrus ./core/pnamqp ./core/pnpartmgr ./core/pntask ./core/util ./core/validation ./syscore/... ./sysauth/... ./sysmgr/... ./sysuser/...
+go test ./...
 ```
 
 其中连数据库的测试要设环境变量 `PNWIND_TEST_DSN`（形如 `postgres://账号:口令@地址:端口/库名`），没有设置时自动跳过。
-
-不要写成 `go test ./core/...`：它会连第三方库的副本 `core/validation/govalidator` 一起跑，那个包自己的测试代码过不了 `go test` 自带的 `go vet` 检查，会显示失败，和本项目的代码无关。
 
 ## 参与
 
@@ -147,8 +147,8 @@ go test ./core ./core/database ./core/pnlibs ./core/pnlogrus ./core/pnamqp ./cor
 
 ## 致谢
 
-- 后端：[Fiber](https://github.com/gofiber/fiber)、[sqlx](https://github.com/jmoiron/sqlx)、[lib/pq](https://github.com/lib/pq)、[zap](https://github.com/uber-go/zap)、[viper](https://github.com/spf13/viper) 等，完整的依赖见 `go.mod`。
-- 前端：[vue-pure-admin](https://github.com/pure-admin/vue-pure-admin)（MIT），`web/mgr/` 是在它的 7.0.0 上改的，它的许可证在 `web/mgr/LICENSE`。
+- 后端：[Fiber](https://github.com/gofiber/fiber)、[sqlx](https://github.com/jmoiron/sqlx)、[pgx](https://github.com/jackc/pgx)、[zap](https://github.com/uber-go/zap)、[viper](https://github.com/spf13/viper) 等，完整的依赖见 `go.mod`。
+- 前端：[vue-pure-admin](https://github.com/pure-admin/vue-pure-admin)（MIT），`frontend/mgr-vue/` 是在它的 7.0.0 上改的，它的许可证在 `frontend/mgr-vue/LICENSE`。
 
 ## 许可证
 

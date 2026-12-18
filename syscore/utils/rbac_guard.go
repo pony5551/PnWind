@@ -10,11 +10,11 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/pony5551/PnWind/core/database"
 	"github.com/pony5551/PnWind/core/pncontext"
 	"github.com/pony5551/PnWind/sysmgr/models"
 
 	"github.com/jmoiron/sqlx"
-	pg "github.com/lib/pq"
 )
 
 const (
@@ -103,11 +103,11 @@ func EnsureNotProtectedAdmin(ctx context.Context, q RbacQuerier, pnctx *pncontex
 		return nil
 	}
 	type adminPermSnap struct {
-		UserId string         `db:"user_id"`
-		Roles  pg.StringArray `db:"roles"`
+		UserId string               `db:"user_id"`
+		Roles  database.StringArray `db:"roles"`
 	}
 	var targets []adminPermSnap
-	if err := q.SelectContext(ctx, &targets, "SELECT user_id, roles FROM db_sys_admin WHERE id = ANY($1)", pg.Array(targetIDs)); err != nil {
+	if err := q.SelectContext(ctx, &targets, "SELECT user_id, roles FROM db_sys_admin WHERE id = ANY($1)", database.Array(targetIDs)); err != nil {
 		return err
 	}
 	callerUID := CallerUserID(pnctx)
@@ -143,8 +143,8 @@ func EnsureNotProtectedAdmin(ctx context.Context, q RbacQuerier, pnctx *pncontex
 	for rc := range checkRoleSet {
 		codes = append(codes, rc)
 	}
-	var menuSets []pg.StringArray
-	if err := q.SelectContext(ctx, &menuSets, "SELECT menuset FROM db_sys_role WHERE code = ANY($1)", pg.Array(codes)); err != nil {
+	var menuSets []database.StringArray
+	if err := q.SelectContext(ctx, &menuSets, "SELECT menuset FROM db_sys_role WHERE code = ANY($1)", database.Array(codes)); err != nil {
 		return err
 	}
 	myMenus := CallerMenuSet(pnctx)
@@ -196,11 +196,11 @@ func EnsureRolesAssignable(ctx context.Context, q RbacQuerier, pnctx *pncontext.
 	}
 
 	type roleRow struct {
-		Code    string         `db:"code"`
-		MenuSet pg.StringArray `db:"menuset"`
+		Code    string               `db:"code"`
+		MenuSet database.StringArray `db:"menuset"`
 	}
 	var rows []roleRow
-	if err := q.SelectContext(ctx, &rows, "SELECT code, menuset FROM db_sys_role WHERE code = ANY($1) AND status = 1", pg.Array(uniq)); err != nil {
+	if err := q.SelectContext(ctx, &rows, "SELECT code, menuset FROM db_sys_role WHERE code = ANY($1) AND status = 1", database.Array(uniq)); err != nil {
 		return err
 	}
 	if len(rows) != len(uniq) {
@@ -225,11 +225,11 @@ func EnsureRoleEditable(ctx context.Context, q RbacQuerier, pnctx *pncontext.PnC
 		return nil
 	}
 	type rolePermSnap struct {
-		Code    string         `db:"code"`
-		MenuSet pg.StringArray `db:"menuset"`
+		Code    string               `db:"code"`
+		MenuSet database.StringArray `db:"menuset"`
 	}
 	var rows []rolePermSnap
-	if err := q.SelectContext(ctx, &rows, "SELECT code, menuset FROM db_sys_role WHERE id = ANY($1)", pg.Array(roleIDs)); err != nil {
+	if err := q.SelectContext(ctx, &rows, "SELECT code, menuset FROM db_sys_role WHERE id = ANY($1)", database.Array(roleIDs)); err != nil {
 		return err
 	}
 	var myRoles []string
@@ -271,7 +271,7 @@ func EnsureUserRolesValid(ctx context.Context, q RbacQuerier, roleCodes []string
 		}
 	}
 	var validCodes []string
-	if err := q.SelectContext(ctx, &validCodes, "SELECT code FROM db_sys_role WHERE code = ANY($1) AND status = 1", pg.Array(uniq)); err != nil {
+	if err := q.SelectContext(ctx, &validCodes, "SELECT code FROM db_sys_role WHERE code = ANY($1) AND status = 1", database.Array(uniq)); err != nil {
 		return err
 	}
 	if len(validCodes) != len(uniq) {
@@ -311,7 +311,7 @@ func EnsureRoleMenuAssignable(ctx context.Context, q RbacQuerier, pnctx *pnconte
 	}
 
 	var validNames []string
-	if err := q.SelectContext(ctx, &validNames, "SELECT name FROM db_sys_menus WHERE name = ANY($1)", pg.Array(uniq)); err != nil {
+	if err := q.SelectContext(ctx, &validNames, "SELECT name FROM db_sys_menus WHERE name = ANY($1)", database.Array(uniq)); err != nil {
 		return err
 	}
 	if len(validNames) != len(uniq) {

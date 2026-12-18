@@ -11,8 +11,8 @@ import (
 	"time"
 
 	_ "github.com/ClickHouse/clickhouse-go/v2" // ClickHouse 驱动
+	_ "github.com/jackc/pgx/v5/stdlib"         // PostgreSQL 驱动（pgx/v5 stdlib，保留 sqlx 写法并消除 binary_parameters 陷阱）
 	"github.com/jmoiron/sqlx"
-	_ "github.com/lib/pq" // PostgreSQL 驱动
 )
 
 // -------------------------------------------------------------------------
@@ -79,19 +79,25 @@ type DBConn struct {
 // 连不上（例如口令不对）返回带库标签的错误，由调用方记日志、决定是否终止启动。
 func (con *DBConn) DBOpen() (*sqlx.DB, error) {
 	conf := con.DBConf
-	var dsn string
+	var (
+		driverName string
+		dsn        string
+	)
 	switch conf.DBDriver {
 	case "postgres":
 		if !ValidPGSSLMode(conf.DBSSLMode) {
 			return nil, fmt.Errorf("数据库 [%s] 的 DBSSLMode=%q 不合法：仅支持 disable、require、verify-ca、verify-full", conf.DBTag, conf.DBSSLMode)
 		}
+		// 配置文件沿用 "postgres"，底层使用 pgx/v5/stdlib 注册的 "pgx" 驱动（sqlx 原生支持 pgx 的 $1 占位符）
+		driverName = "pgx"
 		dsn = conf.postgresDSN()
 	case "clickhouse":
+		driverName = "clickhouse"
 		dsn = conf.clickhouseDSN()
 	default:
 		return nil, fmt.Errorf("数据库 [%s] 的 DBDriver 是 %q：只支持 postgres、clickhouse", conf.DBTag, conf.DBDriver)
 	}
-	db, err := sqlx.Connect(conf.DBDriver, dsn)
+	db, err := sqlx.Connect(driverName, dsn)
 	if err != nil {
 		return nil, fmt.Errorf("连接数据库 [%s] 失败: %w", conf.DBTag, err)
 	}
@@ -171,10 +177,6 @@ func (c DBConfig) postgresDSN() string {
 		{"sslrootcert", c.DBSSLRootCert},
 		// 在数据库那边（pg_stat_activity）认得出是谁的连接
 		{"application_name", "PnWind"},
-		// 带参数的语句一次网络往返发完。不开的话 lib/pq 先发 Parse、等回包，再发 Bind 和 Execute，是两次。
-		// 开了之后 []byte 类型的参数按二进制格式发：传给 jsonb 列的值要先转成 string，
-		// 不能直接传 []byte、json.RawMessage、json.Marshal 的结果
-		{"binary_parameters", "yes"},
 	}
 	if c.StatementTimeoutMs > 0 {
 		items = append(items, [2]string{"statement_timeout", strconv.Itoa(c.StatementTimeoutMs)})

@@ -54,13 +54,14 @@ type ProfileLogPage struct {
 }
 
 // ProfilePasswordForm 管理员个人中心自助修改密码请求表单。
-// 所有口令字段均由前端按统一登录协议提交三重 MD5 后的 32 位十六进制串，服务端对非空新密码经 bcrypt 加盐慢哈希入库；
+// 支持双轨口令协议（plain 明文经 Argon2id 落库 / 兼容 3×MD5 经 bcrypt 落库），具体格式与复杂度由控制器按 X-Pwd-Mode 校验；
 // new_password 与 new_password2 至少填写一项（留空表示不修改对应项）；
 // 全部字段名均包含 password，自动命中 syscore/logutils 脱敏规则记为 ***。
 type ProfilePasswordForm struct {
-	OldPassword  string `json:"old_password"  validate:"required,max=128"             label:"原登录密码"`
-	NewPassword  string `json:"new_password"  validate:"omitempty,len=32,hexadecimal" label:"新登录密码"`
-	NewPassword2 string `json:"new_password2" validate:"omitempty,len=32,hexadecimal" label:"新二次密码"`
+	OldPassword  string `json:"old_password"  validate:"required,max=255"             label:"原登录密码"`
+	NewPassword  string `json:"new_password"  validate:"omitempty,min=6,max=255"      label:"新登录密码"`
+	NewPassword2 string `json:"new_password2" validate:"omitempty,min=6,max=255"      label:"新二次密码"`
+	PwdMode      string `json:"pwd_mode"      validate:"omitempty,oneof=plain md5x3"  label:"口令协议"`
 }
 
 // TotpEnableForm 开两步验证：totpsetup 给的密钥，和验证器按它算出来的验证码

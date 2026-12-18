@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/pony5551/PnWind/core/database"
 	"github.com/pony5551/PnWind/core/pageservice"
 	"github.com/pony5551/PnWind/core/pncontext"
 	log "github.com/pony5551/PnWind/core/pnlogrus"
@@ -16,7 +17,6 @@ import (
 	"github.com/pony5551/PnWind/sysmgr/models"
 
 	"github.com/jmoiron/sqlx"
-	pg "github.com/lib/pq"
 )
 
 const superAdminDefaultPwdNotice = "安全警告：超级管理员仍在使用初始默认密码，请尽快修改密码！"
@@ -63,7 +63,7 @@ type SysMenusListItemMate map[string]interface{}
 func (c *SysMenusService) IntoTempMenu(pnctx *pncontext.PnContext, menusData *[]models.SysMenus, menuClass int16) (err error) {
 	ctx, cancel := pnctx.DBContext()
 	defer cancel()
-	strSQL := "select * from db_sys_menus where id<>4 and ($1 < 0 or menu_class = $1) order by parent_id asc, rank asc limit 10000"
+	strSQL := "select * from db_sys_menus where ($1 < 0 or menu_class = $1) order by parent_id asc, rank asc limit 10000"
 	return pnctx.DB.SelectContext(ctx, menusData, strSQL, menuClass)
 }
 
@@ -465,7 +465,7 @@ func (c *SysMenusService) Delete(pnctx *pncontext.PnContext, ids []int64) (err e
 	}
 	ctx, cancel := pnctx.DBContext()
 	defer cancel()
-	_, err = pnctx.DB.ExecContext(ctx, "delete from db_sys_menus where id = any($1)", pg.Array(ids))
+	_, err = pnctx.DB.ExecContext(ctx, "delete from db_sys_menus where id = any($1)", database.Array(ids))
 	if err == nil {
 		middleware.InvalidateMenuAuthCache()
 	}

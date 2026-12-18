@@ -3,12 +3,11 @@ package sysmgr
 import (
 	"fmt"
 
+	"github.com/pony5551/PnWind/core/database"
 	"github.com/pony5551/PnWind/core/pageservice"
 	"github.com/pony5551/PnWind/core/pncontext"
 	"github.com/pony5551/PnWind/syscore/utils"
 	"github.com/pony5551/PnWind/sysmgr/models"
-
-	pg "github.com/lib/pq"
 )
 
 // SysLogOptService 操作日志业务服务层
@@ -112,7 +111,7 @@ func (c *SysLogOptService) Delete(pnctx *pncontext.PnContext, ids []int64) (err 
 	}
 	ctx, cancel := pnctx.DBContext()
 	defer cancel()
-	_, err = pnctx.DB.ExecContext(ctx, "DELETE FROM db_sys_logopt WHERE id = ANY($1)", pg.Array(ids))
+	_, err = pnctx.DB.ExecContext(ctx, "DELETE FROM db_sys_logopt WHERE id = ANY($1)", database.Array(ids))
 	return err
 }
 

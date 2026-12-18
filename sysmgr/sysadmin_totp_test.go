@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pony5551/PnWind/core/database"
 	"github.com/pony5551/PnWind/core/pncontext"
 	"github.com/pony5551/PnWind/syscore/service/authservice"
 	"github.com/pony5551/PnWind/syscore/utils"
@@ -28,7 +29,6 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/jmoiron/sqlx"
-	pg "github.com/lib/pq"
 )
 
 // -------------------------------------------------------------------------
@@ -336,7 +336,7 @@ func superAdminToken() *models.SysTokenList {
 	return &models.SysTokenList{
 		UserType: models.UserTypeAdmin,
 		UserId:   utils.SuperAdminUserID,
-		Roles:    pg.StringArray{utils.SuperAdminRoleCode},
+		Roles:    database.StringArray{utils.SuperAdminRoleCode},
 	}
 }
 
@@ -344,8 +344,8 @@ func subAdminToken(userId string, menus ...string) *models.SysTokenList {
 	return &models.SysTokenList{
 		UserType:    models.UserTypeAdmin,
 		UserId:      userId,
-		Roles:       pg.StringArray{"r_SubMgr"},
-		UserMenuSet: pg.StringArray(menus),
+		Roles:       database.StringArray{"r_SubMgr"},
+		UserMenuSet: database.StringArray(menus),
 	}
 }
 
@@ -793,11 +793,10 @@ func TestSeedDataImportAndResetTotpPG(t *testing.T) {
 	if q.Get("sslmode") == "" {
 		q.Set("sslmode", "disable")
 	}
-	q.Set("binary_parameters", "yes")
 	q.Set("search_path", schema)
 	u.RawQuery = q.Encode()
 
-	db, err := sqlx.Open("postgres", u.String())
+	db, err := sqlx.Open("pgx", u.String())
 	if err != nil {
 		t.Fatal("打开数据库连接失败（连接串不输出）")
 	}
@@ -849,9 +848,9 @@ func TestSeedDataImportAndResetTotpPG(t *testing.T) {
 
 	// 3. 核验角色权限归属：仅 r_AdminSuper / r_AdminSystem 拥有，用户角色（parent_id = 2）绝不混入
 	var roleRows []struct {
-		Code     string         `db:"code"`
-		ParentId int64          `db:"parent_id"`
-		MenuSet  pg.StringArray `db:"menuset"`
+		Code     string               `db:"code"`
+		ParentId int64                `db:"parent_id"`
+		MenuSet  database.StringArray `db:"menuset"`
 	}
 	if err := db.Select(&roleRows, "SELECT code, parent_id, menuset FROM db_sys_role"); err != nil {
 		t.Fatalf("查询 db_sys_role 失败: %v", err)

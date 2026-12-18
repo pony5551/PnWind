@@ -114,6 +114,10 @@ func (c *MyProfileCont) Page_password(pnctx *pncontext.PnContext) error {
 	if err := pnctx.Bind(&form); err != nil {
 		return err
 	}
+	pwdMode := utils.PasswordModeFromCtx(pnctx.Ctx, form.PwdMode)
+	if err := utils.ValidatePasswordInput(form.NewPassword, pwdMode); err != nil {
+		return pnctx.RespErr(utils.Resp_code_paramParsel20002, err.Error())
+	}
 	// 先记成一次失败再往下验，原密码对了清掉（和登录时按账号的做法一样）
 	if !authservice.UserPwdTake(userId) {
 		return respCode(pnctx, utils.Resp_code_loginFail10041)
@@ -125,12 +129,15 @@ func (c *MyProfileCont) Page_password(pnctx *pncontext.PnContext) error {
 	if err != nil {
 		return err
 	}
-	pwdOK, _ := utils.VerifyPassword(cur, form.OldPassword)
+	pwdOK, _, downgradeRejected := utils.VerifyPasswordForMode(cur, form.OldPassword, pwdMode)
+	if downgradeRejected {
+		return pnctx.RespErr(utils.Resp_code_OptFail90002, "请刷新页面后重新操作")
+	}
 	if !pwdOK {
 		return pnctx.RespErr(utils.Resp_code_OptFail90002, "原密码不正确")
 	}
 	authservice.UserPwdReset(userId)
-	hashedNew, err := utils.HashPassword(form.NewPassword)
+	hashedNew, err := utils.HashPasswordForMode(form.NewPassword, pwdMode)
 	if err != nil {
 		return pnctx.RespErr(utils.Resp_code_paramParsel20002, err.Error())
 	}
@@ -142,81 +149,6 @@ func (c *MyProfileCont) Page_password(pnctx *pncontext.PnContext) error {
 		return pnctx.RespErr(utils.Resp_code_OptFail90002, "密码刚刚在别处被改过，请重新登录后再试")
 	}
 	return pnctx.RespOK(nil, "密码已修改")
-}
-
-// Page_paypassword 普通用户首次设置或修改本人支付（资金）密码（路由 /sysuser/myprofile/paypassword，权限键 m_myprofile:paypassword）：
-//   - 首次设置（库内 pay_password 为空）必须校验当前登录密码（前端三重 MD5），走 UserPwdTake/UserPwdReset 防爆破；
-//   - 已有支付密码时必须校验原支付密码（前端五重 MD5），走 UserPayPwdTake/UserPayPwdReset 独立防爆破，且新支付密码不可与原支付密码相同；
-//   - 新支付密码（前端五重 MD5）再经服务端 bcrypt 慢哈希后以 CAS 条件更新落库，避免并发覆盖，当前登录态保持有效。
-func (c *MyProfileCont) Page_paypassword(pnctx *pncontext.PnContext) error {
-	userId := sysmodels.UserIdOf(pnctx.TokenList)
-	if userId == "" {
-		return respCode(pnctx, utils.Resp_code_authFail30002)
-	}
-	var form models.MyPayPasswordForm
-	if err := pnctx.Bind(&form); err != nil {
-		return err
-	}
-	acc, err := c.SVC.PayPasswordAccount(pnctx, userId)
-	if errors.Is(err, sql.ErrNoRows) {
-		return respCode(pnctx, utils.Resp_code_loginFail10002)
-	}
-	if err != nil {
-		return err
-	}
-
-	isFirstSet := acc.PayPassword == ""
-	if isFirstSet {
-		if form.LoginPassword == "" {
-			return pnctx.RespErr(utils.Resp_code_paramParsel20002, "首次设置支付密码请先输入当前登录密码")
-		}
-		if acc.Password == "" {
-			return pnctx.RespErr(utils.Resp_code_OptFail90002, "账号尚未设置登录密码，请联系管理员处理")
-		}
-		if !authservice.UserPwdTake(userId) {
-			return respCode(pnctx, utils.Resp_code_loginFail10041)
-		}
-		pwdOK, _ := utils.VerifyPassword(acc.Password, form.LoginPassword)
-		if !pwdOK {
-			return pnctx.RespErr(utils.Resp_code_OptFail90002, "当前登录密码不正确")
-		}
-		authservice.UserPwdReset(userId)
-	} else {
-		if form.OldPayPassword == "" {
-			return pnctx.RespErr(utils.Resp_code_paramParsel20002, "请输入原支付密码")
-		}
-		if form.OldPayPassword == form.NewPayPassword {
-			return pnctx.RespErr(utils.Resp_code_paramParsel20002, "新支付密码不能与原支付密码相同")
-		}
-		if !authservice.UserPayPwdTake(userId) {
-			return respCode(pnctx, utils.Resp_code_loginFail10041)
-		}
-		pwdOK, _ := utils.VerifyPassword(acc.PayPassword, form.OldPayPassword)
-		if !pwdOK {
-			return pnctx.RespErr(utils.Resp_code_OptFail90002, "原支付密码不正确")
-		}
-		authservice.UserPayPwdReset(userId)
-		// 兜底核对库内慢哈希，防止同一原密码以不同大小写十六进制形式绕过字面相等检查
-		if sameAsOld, _ := utils.VerifyPassword(acc.PayPassword, form.NewPayPassword); sameAsOld {
-			return pnctx.RespErr(utils.Resp_code_paramParsel20002, "新支付密码不能与原支付密码相同")
-		}
-	}
-
-	hashedNew, err := utils.HashPassword(form.NewPayPassword)
-	if err != nil {
-		return pnctx.RespErr(utils.Resp_code_paramParsel20002, err.Error())
-	}
-	ok, err := c.SVC.SetPayPassword(pnctx, userId, acc.PayPassword, hashedNew)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return pnctx.RespErr(utils.Resp_code_OptFail90002, "支付密码刚刚在别处被修改，请刷新后重试")
-	}
-	if isFirstSet {
-		return pnctx.RespOK(nil, "支付密码已设置")
-	}
-	return pnctx.RespOK(nil, "支付密码已修改")
 }
 
 // respCode 按错误码回它对应的提示

@@ -189,3 +189,29 @@ func (c *SysMenusCont) Page_del(pnctx *pncontext.PnContext) error {
 	}
 	return pnctx.RespOK(nil, "删除菜单成功.")
 }
+
+// Page_syncpreview 扫描后端已注册路由与 db_sys_menus 的差异（仅限超级管理员）
+func (c *SysMenusCont) Page_syncpreview(pnctx *pncontext.PnContext) error {
+	if !utils.IsSuperAdmin(pnctx) {
+		return pnctx.RespErr(utils.Resp_code_authFail30002, "无权操作，仅限超级管理员")
+	}
+	poolName := strings.TrimSpace(pnctx.Query("pool", "web"))
+	res, err := c.SVC.SyncPreview(pnctx, poolName)
+	if err != nil {
+		return err
+	}
+	return pnctx.RespOK(res, "")
+}
+
+// Page_syncapply 按后端注册路由一键幂等补齐缺失的按钮权限行（仅限超级管理员，不覆盖人工修改项）
+func (c *SysMenusCont) Page_syncapply(pnctx *pncontext.PnContext) error {
+	if !utils.IsSuperAdmin(pnctx) {
+		return pnctx.RespErr(utils.Resp_code_authFail30002, "无权操作，仅限超级管理员")
+	}
+	poolName := strings.TrimSpace(pnctx.Query("pool", "web"))
+	res, err := c.SVC.SyncApply(pnctx, poolName)
+	if err != nil {
+		return err
+	}
+	return pnctx.RespOK(res, "菜单按钮权限同步完成")
+}

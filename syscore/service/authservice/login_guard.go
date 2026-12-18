@@ -36,12 +36,47 @@ const (
 )
 
 var (
-	userAcctGuard   = failGuard{max: userAcctFailMax, window: userAcctWindow, lock: userLockLife, limit: userGuardMax}
-	userIPGuard     = failGuard{max: userIPFailMax, window: userIPWindow, lock: userLockLife, limit: userGuardMax}
-	userPwdGuard    = failGuard{max: userAcctFailMax, window: userAcctWindow, lock: userLockLife, limit: userGuardMax}
-	userPayPwdGuard = failGuard{max: userAcctFailMax, window: userAcctWindow, lock: userLockLife, limit: userGuardMax}
-	adminPwdGuard   = failGuard{max: userAcctFailMax, window: userAcctWindow, lock: userLockLife, limit: userGuardMax}
+	userAcctGuard = failGuard{max: userAcctFailMax, window: userAcctWindow, lock: userLockLife, limit: userGuardMax}
+	userIPGuard   = failGuard{max: userIPFailMax, window: userIPWindow, lock: userLockLife, limit: userGuardMax}
+	userPwdGuard  = failGuard{max: userAcctFailMax, window: userAcctWindow, lock: userLockLife, limit: userGuardMax}
+	adminPwdGuard = failGuard{max: userAcctFailMax, window: userAcctWindow, lock: userLockLife, limit: userGuardMax}
 )
+
+// AccountGuard 面向通用底座与业务扩展模块的可复用有界防爆破限流器。
+// 内部复用 failGuard 的 O(1) 双链表淘汰机制（优先保护已锁定目标，防随机键洪泛 DoS），
+// 供上层业务为敏感校验（如二次口令、业务密码、验证码核验等）独立建表，不与内置通道互相干扰。
+type AccountGuard struct {
+	g failGuard
+}
+
+// NewAccountGuard 创建一个独立的账号/键级防爆破限流器。
+// 参数非正数时自动回落至安全默认值（5 次 / 15 分钟窗口 / 15 分钟锁定 / 100,000 上限）。
+func NewAccountGuard(maxFail int, window, lock time.Duration, limit int) *AccountGuard {
+	if maxFail <= 0 {
+		maxFail = userAcctFailMax
+	}
+	if window <= 0 {
+		window = userAcctWindow
+	}
+	if lock <= 0 {
+		lock = userLockLife
+	}
+	if limit <= 0 {
+		limit = userGuardMax
+	}
+	return &AccountGuard{
+		g: failGuard{max: maxFail, window: window, lock: lock, limit: limit},
+	}
+}
+
+// Take 预占一次试错额度；若该 key 正处于锁定态则返回 false（应在慢哈希校验前调用，杜绝并发 TOCTOU 穿透）。
+func (a *AccountGuard) Take(key string) bool { return a.g.take(key, time.Now()) }
+
+// Reset 校验通过后清零该 key 的失败计数。
+func (a *AccountGuard) Reset(key string) { a.g.reset(key) }
+
+// Blocked 只读查询该 key 当前是否正处于锁定态。
+func (a *AccountGuard) Blocked(key string) bool { return a.g.blocked(key, time.Now()) }
 
 // UserPwdTake 用户在个人中心改密码、核对原密码之前调：先记成一次失败（原密码对了再用 UserPwdReset 清掉）。
 // 返回 false 是这个用户错得太多、正锁着，不让再试。个人中心的页面在 sysuser/，失败次数的表（userPwdGuard）在这里
@@ -49,13 +84,6 @@ func UserPwdTake(userID string) bool { return userPwdGuard.take(userID, time.Now
 
 // UserPwdReset 原密码核对通过了：清掉这个用户的失败次数
 func UserPwdReset(userID string) { userPwdGuard.reset(userID) }
-
-// UserPayPwdTake 用户在个人中心修改支付密码、核对原支付密码之前调用：先预占一次失败（核对通过后由 UserPayPwdReset 清零）。
-// 与登录密码的 userPwdGuard 独立分表，同一用户 15 分钟内连错 5 次锁定 15 分钟，防止已登录会话暴力试探原支付密码。
-func UserPayPwdTake(userID string) bool { return userPayPwdGuard.take(userID, time.Now()) }
-
-// UserPayPwdReset 原支付密码核对通过后清零该用户的支付密码试错计数。
-func UserPayPwdReset(userID string) { userPayPwdGuard.reset(userID) }
 
 // AdminPwdTake 管理员在个人中心修改密码、核对原密码前调用：先记一次失败（原密码核对通过后由 AdminPwdReset 清零）。
 // 同一管理员 15 分钟内连错 5 次锁定 15 分钟，返回 false 表示正处于锁定态；在 bcrypt 校验前预占失败次数，消除并发 TOCTOU 穿透。

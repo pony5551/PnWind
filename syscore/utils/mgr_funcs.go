@@ -15,16 +15,27 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/pony5551/PnWind/core/database"
 	"github.com/pony5551/PnWind/core/pnlibs"
 	log "github.com/pony5551/PnWind/core/pnlogrus"
-	"github.com/pony5551/PnWind/core/validation/govalidator"
+	"github.com/pony5551/PnWind/syscore/hooks"
 	"github.com/pony5551/PnWind/sysmgr/models"
 
+	"github.com/asaskevich/govalidator"
 	"github.com/go-playground/validator/v10"
 	"github.com/jmoiron/sqlx"
-	"github.com/lib/pq"
 	"github.com/pkg/errors"
 	"golang.org/x/exp/constraints"
+)
+
+// 预编译常用格式校验正则，避免高频调用场景重复解析编译正则表达式。
+var (
+	decPattern1   = regexp.MustCompile(`^[\+-]?\d*\.\d+$`)
+	decPattern2   = regexp.MustCompile(`^[\+-]?\d+\.\d*$`)
+	intPattern    = regexp.MustCompile(`^[\+-]?\d+$`)
+	emailPattern  = regexp.MustCompile(`^[0-9a-z][_.0-9a-z-]{0,31}@([0-9a-z][0-9a-z-]{0,30}[0-9a-z]\.){1,4}[a-z]{2,4}$`)
+	mobilePattern = regexp.MustCompile(`^1[3456789]\d{9}$`)
+	telPattern    = regexp.MustCompile(`^(0[0-9]{2,3}\-)?([2-9][0-9]{6,7})$`)
 )
 
 const (
@@ -77,15 +88,12 @@ func IsSciNum(num1, num2 string) bool {
 func IsDec(s string) bool {
 	// eg: 11.15, -0.15, +10.15, 3., .15,
 	// err: +. 0..
-	match1, _ := regexp.MatchString(`^[\+-]?\d*\.\d+$`, s)
-	match2, _ := regexp.MatchString(`^[\+-]?\d+\.\d*$`, s)
-	return match1 || match2
+	return decPattern1.MatchString(s) || decPattern2.MatchString(s)
 }
 
 // 判断是否为整数
 func IsInt(s string) bool {
-	match, _ := regexp.MatchString(`^[\+-]?\d+$`, s)
-	return match
+	return intPattern.MatchString(s)
 }
 
 func IsPositiveNumber(v any, _ any) bool {
@@ -241,25 +249,17 @@ func GMin[T constraints.Ordered](x, y T) T {
 
 // email verify
 func VerifyEmailFormat(email string) bool {
-	//pattern := `\w+([-+.]\w+)*@\w+([-.]\w+)*\.\w+([-.]\w+)*` //
-	pattern := `^[0-9a-z][_.0-9a-z-]{0,31}@([0-9a-z][0-9a-z-]{0,30}[0-9a-z]\.){1,4}[a-z]{2,4}$`
-	reg := regexp.MustCompile(pattern)
-	return reg.MatchString(email)
+	return emailPattern.MatchString(email)
 }
 
 // mobile verify
 func VerifyMobileFormat(mobileNum string) bool {
-	//regular := "^((13[0-9])|(14[5,7])|(15[0-3,5-9])|(17[0,3,5-8])|(18[0-9])|166|196|198|199|(147))\\d{8}$"
-	regular := "^1[3456789]\\d{9}$"
-	reg := regexp.MustCompile(regular)
-	return reg.MatchString(mobileNum)
+	return mobilePattern.MatchString(mobileNum)
 }
 
 // telcom verify
 func VerifyTelFormat(telNum string) bool {
-	regular := "^(0[0-9]{2,3}\\-)?([2-9][0-9]{6,7})$"
-	reg := regexp.MustCompile(regular)
-	return reg.MatchString(telNum)
+	return telPattern.MatchString(telNum)
 }
 
 func IArrToString(arr any, tag string) string {
@@ -365,15 +365,15 @@ func IdsSliceToStr(ids any) string {
 }
 
 // IdsSliceToStrV2 将切片拼成逗号分隔的单引号字符串列表。
-// Deprecated: 请改用参数化数组 WHERE col = ANY($1) 配合 pq.Array(ids)，避免手拼 IN 子句。
-// 为防误用引发注入，所有元素均已使用 PostgreSQL pq.QuoteLiteral 转义。
+// Deprecated: 请改用参数化数组 WHERE col = ANY($1) 配合 database.Array(ids)，避免手拼 IN 子句。
+// 为防误用引发注入，所有元素均已使用 PostgreSQL database.QuoteLiteral 转义。
 func IdsSliceToStrV2[T int64 | string](ids []T) string {
 	if len(ids) == 0 {
 		return ""
 	}
 	parts := make([]string, 0, len(ids))
 	for _, v := range ids {
-		parts = append(parts, pq.QuoteLiteral(fmt.Sprintf("%v", v)))
+		parts = append(parts, database.QuoteLiteral(fmt.Sprintf("%v", v)))
 	}
 	return strings.Join(parts, ",")
 }
@@ -393,7 +393,7 @@ func IdsSliceToStrV3(ids any) []string {
 }
 
 // CodesSliceToStr 将字符串切片拼成逗号分隔的 PostgreSQL 安全字面量列表。
-// Deprecated: 请改用参数化数组 WHERE code = ANY($1) 配合 pq.Array(codes)。
+// Deprecated: 请改用参数化数组 WHERE code = ANY($1) 配合 database.Array(codes)。
 func CodesSliceToStr(ids any) string {
 	LIds, ok := ids.([]any)
 	if !ok || len(LIds) == 0 {
@@ -402,7 +402,7 @@ func CodesSliceToStr(ids any) string {
 	idArr := make([]string, 0, len(LIds))
 	for _, v := range LIds {
 		if s, ok := v.(string); ok {
-			idArr = append(idArr, pq.QuoteLiteral(s))
+			idArr = append(idArr, database.QuoteLiteral(s))
 		}
 	}
 	if len(idArr) < 1 {
@@ -433,9 +433,9 @@ func LoadSysConfig(db *sqlx.DB, objs *pnlibs.PnObjects[string, string]) error {
 	}
 
 	sysConfigLoad.Lock()
-	defer sysConfigLoad.Unlock()
 	// 已有更新的加载快照落盘，丢弃本次较旧的结果
 	if seq < sysConfigAppliedSeq {
+		sysConfigLoad.Unlock()
 		return nil
 	}
 	for k, v := range confs {
@@ -453,6 +453,8 @@ func LoadSysConfig(db *sqlx.DB, objs *pnlibs.PnObjects[string, string]) error {
 		objs.Delete(k)
 	}
 	sysConfigAppliedSeq = seq
+	sysConfigLoad.Unlock()
+	hooks.Default.EmitConfigReloaded(hooks.ConfigReloadEvent{Count: len(confs)})
 	return nil
 }
 
@@ -503,9 +505,7 @@ func NamedCount(ctx context.Context, db *sqlx.DB, query string, params any) (int
 }
 
 // JsonbParam 把一段 JSON 变成可以传给 jsonb 列的 SQL 参数：空的发 NULL，其余转成 string。
-// []byte 类的值（[]byte、json.RawMessage、json.Marshal 的结果）传给 jsonb 列之前都要过它，本来就是 string 的不用：
-// PostgreSQL 的连接串开着 binary_parameters（见 core/database），[]byte 会按二进制格式发给数据库，
-// jsonb 列不认，报 unsupported jsonb version number。
+// pgx/v5 已原生支持 []byte/json.RawMessage 写入 jsonb，保留本助手用于统一将空切片归一化为 SQL NULL 并保持与各类 sql 驱动一致。
 func JsonbParam(raw []byte) any {
 	if len(raw) == 0 {
 		return nil
@@ -645,6 +645,7 @@ func ValidatorConvertErr(err error, msgMapping map[string]string) error {
 
 func init() {
 	govalidator.SetNilPtrAllowedByRequired(true)
+	govalidator.TagMap["cnmobile"] = VerifyMobileFormat
 	govalidator.CustomTypeTagMap.Set("numeric64", func(i any, _ any) bool {
 		if i == nil {
 			return false

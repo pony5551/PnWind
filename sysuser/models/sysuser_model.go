@@ -14,7 +14,6 @@ type MyProfile struct {
 	LastLoginIp string     `db:"last_login_ip" json:"last_login_ip"`
 	LastLoginAt *time.Time `db:"last_login_at" json:"last_login_at"`
 	CreatedAt   time.Time  `db:"created_at"    json:"created_at"`
-	HasPayPwd   bool       `db:"has_pay_pwd"   json:"has_pay_pwd"` // 是否已设置支付（资金）密码
 }
 
 // MyProfileEditForm 普通用户修改本人资料表单（仅更新名称/昵称与简介，不含邮箱与手机号）。
@@ -52,20 +51,10 @@ type MyProfileLogPage struct {
 	CurrentPage int64              `json:"currentPage"`
 }
 
-// MyPasswordForm 用户改自己的登录密码：原密码和新密码，都是前端三重 MD5 之后的值（32 位十六进制），服务端将新密码经 bcrypt 加盐慢哈希入库。
+// MyPasswordForm 用户改自己的登录密码：支持双轨口令协议（plain 明文 / 兼容 3×MD5），具体格式与复杂度由控制器按 X-Pwd-Mode 校验。
 // 字段名带 password：操作日志里记成 ***（见 syscore/logutils）
 type MyPasswordForm struct {
-	OldPassword string `json:"old_password" validate:"required,max=255"                                label:"原密码"`
-	NewPassword string `json:"new_password" validate:"required,len=32,hexadecimal,nefield=OldPassword" label:"新密码" msg:"新密码的格式不对，或者和原密码一样"`
-}
-
-// MyPayPasswordForm 用户首次设置或修改支付（资金）密码表单：
-//   - 首次设置（库内 pay_password 为空）时校验当前登录密码（login_password，前端三重 MD5）；
-//   - 已有支付密码时校验原支付密码（old_pay_password，前端五重 MD5）；
-//   - new_pay_password 为前端五重 MD5 后的 32 位十六进制摘要，服务端再经 bcrypt 加盐慢哈希入库；
-//   - 全部字段名含 password，操作日志自动脱敏为 ***。
-type MyPayPasswordForm struct {
-	LoginPassword  string `json:"login_password"   validate:"omitempty,max=255"           label:"登录密码"`
-	OldPayPassword string `json:"old_pay_password" validate:"omitempty,max=255"           label:"原支付密码"`
-	NewPayPassword string `json:"new_pay_password" validate:"required,len=32,hexadecimal" label:"新支付密码" msg:"新支付密码格式不正确"`
+	OldPassword string `json:"old_password" validate:"required,max=255"                         label:"原密码"`
+	NewPassword string `json:"new_password" validate:"required,min=6,max=255,nefield=OldPassword" label:"新密码" msg:"新密码的格式不对，或者和原密码一样"`
+	PwdMode     string `json:"pwd_mode"     validate:"omitempty,oneof=plain md5x3"              label:"口令协议"`
 }

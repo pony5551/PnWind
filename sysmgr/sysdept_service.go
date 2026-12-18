@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 
+	"github.com/pony5551/PnWind/core/database"
 	"github.com/pony5551/PnWind/core/pageservice"
 	"github.com/pony5551/PnWind/core/pncontext"
 	"github.com/pony5551/PnWind/core/util"
@@ -11,7 +12,6 @@ import (
 	"github.com/pony5551/PnWind/sysmgr/models"
 
 	"github.com/jmoiron/sqlx"
-	pg "github.com/lib/pq"
 )
 
 // SysDeptService 部门业务服务层
@@ -84,6 +84,9 @@ func (c *SysDeptService) Insert(pnctx *pncontext.PnContext, dataForm *models.Sys
 		VALUES (:parent_id, :name, :principal, :phone, :email, :sort, :status, :remark, :created_at)`
 	dbParams := util.StructToMap(*dataForm, "db")
 	_, err = pnctx.DB.NamedExecContext(ctx, sqlStr, dbParams)
+	if err == nil {
+		utils.InvalidateDeptScopeCache(ctx)
+	}
 	return c.dupErr(err)
 }
 
@@ -110,7 +113,7 @@ func validateDeptUpdateScope(scope *utils.DataScope, targetID, curParentID, newP
 
 // Update 修改部门；在事务内行锁目标记录、校验 DataScope 边界与树环路，避免越权或破坏部门树结构。
 func (c *SysDeptService) Update(pnctx *pncontext.PnContext, dataForm *models.SysDeptForm) error {
-	return pnctx.Tx(func(tx *sqlx.Tx) error {
+	err := pnctx.Tx(func(tx *sqlx.Tx) error {
 		ctx, cancel := pnctx.DBContext()
 		defer cancel()
 
@@ -139,6 +142,10 @@ func (c *SysDeptService) Update(pnctx *pncontext.PnContext, dataForm *models.Sys
 		_, err = tx.NamedExecContext(ctx, sqlStr, dbParams)
 		return c.dupErr(err)
 	})
+	if err == nil {
+		utils.InvalidateDeptScopeCache()
+	}
+	return err
 }
 
 // Delete 批量删除部门：在事务内校验 DataScope 范围、禁止删除仍挂有未同步删除下级部门或活跃管理员的部门（防孤儿数据），使用 ANY($1) 参数化数组。
@@ -146,7 +153,7 @@ func (c *SysDeptService) Delete(pnctx *pncontext.PnContext, ids []int64) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	return pnctx.Tx(func(tx *sqlx.Tx) error {
+	err := pnctx.Tx(func(tx *sqlx.Tx) error {
 		ctx, cancel := pnctx.DBContext()
 		defer cancel()
 
@@ -167,14 +174,14 @@ func (c *SysDeptService) Delete(pnctx *pncontext.PnContext, ids []int64) error {
 
 		// 先对目标部门加行锁，防止并发挂载子部门或管理员产生竞态孤儿
 		var lockedIDs []int64
-		if err := tx.SelectContext(ctx, &lockedIDs, "SELECT id FROM db_sys_dept WHERE id = ANY($1) FOR UPDATE", pg.Array(ids)); err != nil {
+		if err := tx.SelectContext(ctx, &lockedIDs, "SELECT id FROM db_sys_dept WHERE id = ANY($1) FOR UPDATE", database.Array(ids)); err != nil {
 			return err
 		}
 
 		var hasChildren bool
 		if err := tx.GetContext(ctx, &hasChildren,
 			"SELECT EXISTS(SELECT 1 FROM db_sys_dept WHERE parent_id = ANY($1) AND NOT (id = ANY($1)))",
-			pg.Array(ids)); err != nil {
+			database.Array(ids)); err != nil {
 			return err
 		}
 		if hasChildren {
@@ -184,14 +191,18 @@ func (c *SysDeptService) Delete(pnctx *pncontext.PnContext, ids []int64) error {
 		var hasAdmins bool
 		if err := tx.GetContext(ctx, &hasAdmins,
 			"SELECT EXISTS(SELECT 1 FROM db_sys_admin WHERE deleted_at IS NULL AND dept_id = ANY($1))",
-			pg.Array(ids)); err != nil {
+			database.Array(ids)); err != nil {
 			return err
 		}
 		if hasAdmins {
 			return pncontext.NewError(utils.Resp_code_OptFail90002, "所选部门下仍存在管理员账号，请先调整其归属部门")
 		}
 
-		_, err = tx.ExecContext(ctx, "DELETE FROM db_sys_dept WHERE id = ANY($1)", pg.Array(ids))
+		_, err = tx.ExecContext(ctx, "DELETE FROM db_sys_dept WHERE id = ANY($1)", database.Array(ids))
 		return err
 	})
+	if err == nil {
+		utils.InvalidateDeptScopeCache()
+	}
+	return err
 }

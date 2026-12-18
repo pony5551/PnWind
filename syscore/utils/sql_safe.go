@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"regexp"
 
-	"github.com/lib/pq"
+	"github.com/pony5551/PnWind/core/database"
 )
 
 // sqlIdentPattern 限制动态 SQL 标识符（表名/列名）仅允许标准下划线命名，最长 63 字节（PostgreSQL 标识符上限）。
@@ -15,5 +15,5 @@ func QuoteIdent(ident string) (string, error) {
 	if !sqlIdentPattern.MatchString(ident) {
 		return "", fmt.Errorf("非法 SQL 标识符: %q", ident)
 	}
-	return pq.QuoteIdentifier(ident), nil
+	return database.QuoteIdentifier(ident), nil
 }

@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
+	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/jmoiron/sqlx"
-	_ "github.com/lib/pq"
 )
 
 // TestParseAndQuoteTable 验证分区管理器表名白名单解析、大小写折叠、长度上限与 SQL 注入拦截。
@@ -306,11 +306,10 @@ func TestCleanupExpiredPartitionsDB(t *testing.T) {
 	if q.Get("sslmode") == "" {
 		q.Set("sslmode", "disable")
 	}
-	q.Set("binary_parameters", "yes")
 	q.Set("search_path", schema)
 	u.RawQuery = q.Encode()
 
-	db, err := sqlx.Open("postgres", u.String())
+	db, err := sqlx.Open("pgx", u.String())
 	if err != nil {
 		t.Fatal("打开数据库连接失败（连接串不输出）")
 	}

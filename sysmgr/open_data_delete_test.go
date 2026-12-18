@@ -239,9 +239,9 @@ func TestOpenDataDeleteSuperAdminExemption(t *testing.T) {
 		},
 		{
 			name:      "sysrole_del",
-			handler:   roleCont.pageDel,
+			handler:   roleCont.Page_del,
 			hasBind:   true,
-			superOnly: false,
+			superOnly: true,
 			validBody: `{"ids":[101]}`,
 			expectSQL: "delete from db_sys_role",
 		},

@@ -289,13 +289,9 @@ CREATE TABLE db_sys_users (
     email          varchar(128)  NOT NULL,
     phone          varchar(20)   NOT NULL,
     password       varchar(255)  NOT NULL DEFAULT '',
-    pay_password   varchar(255)  NOT NULL DEFAULT '',     -- 资金密码
     roles          text[]        NOT NULL DEFAULT '{}',   -- 角色编码
     status         smallint      NOT NULL DEFAULT 0,      -- 0 待审核，1 正常，2 冻结，3 注销
     verified_id    bigint        NOT NULL DEFAULT 0,      -- 实名信息的 id，0 表示还没有实名（实名信息表以后设计，实名后绑定）
-    cash_balance   numeric(20,6) NOT NULL DEFAULT 0,      -- 现金余额
-    funds_balance  numeric(20,6) NOT NULL DEFAULT 0,      -- 资金余额（可提现）
-    frozen_balance numeric(20,6) NOT NULL DEFAULT 0,      -- 冻结金额
     config         jsonb         NOT NULL DEFAULT '{}',   -- 扩展配置
     remark         text          NOT NULL DEFAULT '',
     last_login_ip  varchar(100)  NOT NULL DEFAULT '',
@@ -319,13 +315,9 @@ COMMENT ON COLUMN db_sys_users.type IS '用户类型：1 个人，2 个体户，
 COMMENT ON COLUMN db_sys_users.email IS '邮箱';
 COMMENT ON COLUMN db_sys_users.phone IS '手机号';
 COMMENT ON COLUMN db_sys_users.password IS '登录密码';
-COMMENT ON COLUMN db_sys_users.pay_password IS '资金密码';
 COMMENT ON COLUMN db_sys_users.roles IS '角色编码';
 COMMENT ON COLUMN db_sys_users.status IS '状态：0 待审核，1 正常，2 冻结，3 注销';
 COMMENT ON COLUMN db_sys_users.verified_id IS '实名信息id，0 表示还没有实名';
-COMMENT ON COLUMN db_sys_users.cash_balance IS '现金余额';
-COMMENT ON COLUMN db_sys_users.funds_balance IS '资金余额（可提现）';
-COMMENT ON COLUMN db_sys_users.frozen_balance IS '冻结金额';
 COMMENT ON COLUMN db_sys_users.config IS '扩展配置';
 COMMENT ON COLUMN db_sys_users.remark IS '备注';
 COMMENT ON COLUMN db_sys_users.last_login_ip IS '最近一次登录的ip';
