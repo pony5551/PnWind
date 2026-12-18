@@ -4,6 +4,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 import { match } from "pinyin-pro";
 import { transformI18n } from "@/plugins/i18n";
+import { hasOwnContainerTab } from "@/router/utils";
 import { usePermissionStoreHook } from "@/store/modules/permission";
 import { useUserStoreHook } from "@/store/modules/user";
 import { isUserLogin } from "@/utils/auth";
@@ -36,7 +37,7 @@ const keyword = ref("");
 const activeIdx = ref(0);
 const inputRef = ref();
 
-/** 递归提取当前账号所有有权访问的叶子菜单路由 */
+/** 递归提取当前账号所有有权访问的叶子菜单路由（含 Tab 容器下的可见子 Tab 标准路径） */
 function collectMenuItems(nodes: any[], trail: string[] = []): PaletteItem[] {
   const out: PaletteItem[] = [];
   for (const node of nodes ?? []) {
@@ -45,6 +46,36 @@ function collectMenuItems(nodes: any[], trail: string[] = []): PaletteItem[] {
     const nextTrail = label ? [...trail, label] : trail;
     if (node.children?.length) {
       out.push(...collectMenuItems(node.children, nextTrail));
+    } else if (node.meta?.tabChildren?.length) {
+      // 混合 Tab 容器自身具备主页面权限时保留容器入口
+      if (hasOwnContainerTab(node.meta) && node.path) {
+        out.push({
+          id: `route:${node.path}`,
+          title: label || node.path,
+          subtitle: nextTrail.join(" / "),
+          group: "页面导航",
+          keywords: `${label} ${node.path} ${node.name || ""}`,
+          run: () => {
+            router.push(node.path).catch(() => {});
+          }
+        });
+      }
+      // 展开所有可见子 Tab（如「账号与权限」下的管理员管理/角色管理/部门管理/在线用户），支持 Ctrl+K 直接跳转对应 Tab
+      for (const tab of node.meta.tabChildren) {
+        const tabLabel = transformI18n(tab.meta?.title || tab.name || "");
+        const tabPath = tab.tabPath || tab.path;
+        if (!tabPath) continue;
+        out.push({
+          id: `route:${tabPath}`,
+          title: tabLabel || tabPath,
+          subtitle: [...nextTrail, tabLabel].filter(Boolean).join(" / "),
+          group: "页面导航",
+          keywords: `${tabLabel} ${label} ${tabPath} ${tab.name || ""}`,
+          run: () => {
+            router.push(tabPath).catch(() => {});
+          }
+        });
+      }
     } else if (node.path) {
       out.push({
         id: `route:${node.path}`,

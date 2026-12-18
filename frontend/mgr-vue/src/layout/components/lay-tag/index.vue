@@ -7,7 +7,11 @@ import { useTags } from "../../hooks/useTag";
 import { routerArrays } from "@/layout/types";
 import { onClickOutside } from "@vueuse/core";
 import TagChrome from "./components/TagChrome.vue";
-import { handleAliveRoute, getTopMenu } from "@/router/utils";
+import {
+  handleAliveRoute,
+  getTopMenu,
+  clearTabContainerActive
+} from "@/router/utils";
 import { useSettingStoreHook } from "@/store/modules/settings";
 import { useMultiTagsStoreHook } from "@/store/modules/multiTags";
 import { usePermissionStoreHook } from "@/store/modules/permission";
@@ -68,19 +72,34 @@ const fixedTags = [
   ...usePermissionStoreHook().flatteningRoutes.filter(v => v?.meta?.fixedTag)
 ];
 
+/** 获取当前路由在多标签栏中对应的规范路径（Tab 容器子路径归一化为容器根路径，确保单标签聚合与关闭/高亮一致） */
+const currentTagPath = (): string =>
+  (route.meta?.tabContainerPath as string) || route.path;
+
+/** 对比标签页关闭前后的路径集合，同步清理已被关闭的 Tab 容器的最后激活页签记忆 */
+function clearClosedTabContainerMemory(prevPaths: string[]) {
+  const alive = new Set(multiTags.value.map((item: any) => item.path));
+  for (const path of prevPaths) {
+    if (path && !alive.has(path)) {
+      clearTabContainerActive(path);
+    }
+  }
+}
+
 const dynamicTagView = async () => {
   await nextTick();
+  const curPath = currentTagPath();
   let index = multiTags.value.findIndex(item => {
     if (!isAllEmpty(route.query)) {
       return isEqual(route.query, item.query);
     } else if (!isAllEmpty(route.params)) {
       return isEqual(route.params, item.params);
     } else {
-      return route.path === item.path;
+      return curPath === item.path;
     }
   });
   if (index === -1) {
-    index = multiTags.value.findIndex(item => route.path === item.path);
+    index = multiTags.value.findIndex(item => curPath === item.path);
   }
   moveToView(index);
 };
@@ -208,12 +227,12 @@ function dynamicRouteTag(value: string): void {
   concatPath(router.options.routes as any, value);
 }
 
-/** 刷新路由 */
+/** 刷新路由（使用 route.path + query 组合，避免 fullPath 携带查询串时重复拼接并保持当前 Tab 子路径不变） */
 function onFresh() {
   NProgress.start();
-  const { fullPath, query } = unref(route);
+  const { path, query } = unref(route);
   router.replace({
-    path: "/redirect" + fullPath,
+    path: "/redirect" + path,
     query
   });
   handleAliveRoute(route as ToRouteType, "refresh");
@@ -221,6 +240,7 @@ function onFresh() {
 }
 
 function deleteDynamicTag(obj: any, current: any, tag?: string) {
+  const prevPaths = multiTags.value.map((item: any) => item.path);
   const valueIndex: number = multiTags.value.findIndex((item: any) => {
     if (item.query) {
       if (item.path === obj.path) {
@@ -254,6 +274,7 @@ function deleteDynamicTag(obj: any, current: any, tag?: string) {
         length
       }) as any;
     }
+    clearClosedTabContainerMemory(prevPaths);
     dynamicTagView();
   };
 
@@ -268,7 +289,8 @@ function deleteDynamicTag(obj: any, current: any, tag?: string) {
     spliceRoute(valueIndex, 1);
   }
   const newRoute = useMultiTagsStoreHook().handleTags("slice");
-  if (current === route.path) {
+  const curPath = currentTagPath();
+  if (current === curPath) {
     // 如果删除当前激活tag就自动切换到最后一个tag
     if (tag === "left") return;
     if (newRoute[0]?.query) {
@@ -280,7 +302,7 @@ function deleteDynamicTag(obj: any, current: any, tag?: string) {
     }
   } else {
     if (!multiTags.value.length) return;
-    if (multiTags.value.some(item => item.path === route.path)) return;
+    if (multiTags.value.some(item => item.path === curPath)) return;
     if (newRoute[0]?.query) {
       router.push({ name: newRoute[0].name, query: newRoute[0].query });
     } else if (newRoute[0]?.params) {
@@ -309,7 +331,7 @@ function onClickDrop(key, item, selectRoute?: RouteConfigs) {
       params: selectRoute?.params
     };
   } else {
-    selectTagRoute = { path: route.path, meta: route.meta };
+    selectTagRoute = { path: currentTagPath(), meta: route.meta };
   }
 
   // 当前路由信息
@@ -334,16 +356,19 @@ function onClickDrop(key, item, selectRoute?: RouteConfigs) {
       // 关闭其他标签页
       deleteMenu(selectTagRoute, "other");
       break;
-    case 5:
+    case 5: {
       // 关闭全部标签页
+      const prevPaths = multiTags.value.map((t: any) => t.path);
       useMultiTagsStoreHook().handleTags("splice", "", {
         startIndex: fixedTags.length,
         length: multiTags.value.length
       });
+      clearClosedTabContainerMemory(prevPaths);
       router.push(topPath);
       // router.push(fixedTags[fixedTags.length - 1]?.path);
       handleAliveRoute(route as ToRouteType);
       break;
+    }
     case 6:
       // 内容区全屏
       onContentFullScreen();
@@ -359,7 +384,7 @@ function onClickDrop(key, item, selectRoute?: RouteConfigs) {
       break;
   }
   setTimeout(() => {
-    showMenuModel(route.fullPath, route.query, route.params);
+    showMenuModel(currentTagPath(), route.query, route.params);
   });
 }
 
@@ -468,15 +493,17 @@ function showMenuModel(
 
 function openMenu(tag, e) {
   closeMenu();
+  const curPath = currentTagPath();
+  const curName = (route.meta?.tabContainerName as string) || route.name;
   if (tag.path === topPath || tag?.meta?.fixedTag) {
     // 右键菜单为顶级菜单或拥有 fixedTag 属性，只显示刷新
     showMenus(false);
     tagsViews[0].show = true;
-  } else if (route.path !== tag.path && route.name !== tag.name) {
+  } else if (curPath !== tag.path && curName !== tag.name) {
     // 右键菜单不匹配当前路由，隐藏刷新
     tagsViews[0].show = false;
     showMenuModel(tag.path, tag.query, tag.params);
-  } else if (multiTags.value.length === 2 && route.path !== tag.path) {
+  } else if (multiTags.value.length === 2 && curPath !== tag.path) {
     showMenus(true);
     // 只有两个标签时不显示关闭其他标签页
     tagsViews[4].show = false;
@@ -540,7 +567,7 @@ onMounted(() => {
   if (!instance) return;
 
   // 根据当前路由初始化操作标签页的禁用状态
-  showMenuModel(route.fullPath);
+  showMenuModel(currentTagPath());
 
   // 触发隐藏标签页
   emitter.on("tagViewsChange", (key: any) => {

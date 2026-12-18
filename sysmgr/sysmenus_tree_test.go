@@ -7,10 +7,13 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pony5551/PnWind/core/database"
 	"github.com/pony5551/PnWind/core/pncontext"
@@ -21,6 +24,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // TestReadLevelMenuMemCycleAndDepthSafety 验证构造自环、二元环与超深树（20 层）数据时，
@@ -571,5 +575,194 @@ func TestValidateTabMenuStructure(t *testing.T) {
 		MenuType: models.MenuTypeButton, ParentId: 14,
 	}, false); err != nil {
 		t.Fatalf("Tab菜单下挂按钮权限应当放行，实际 err=%v", err)
+	}
+}
+
+// TestSeedDataSysAccessPureTabContainer 验证 sql/0002_seed_data.sql 中「账号与权限」纯 Tab 容器契约：
+//   - 系统管理(1)下存在纯 Tab 容器 id=18（name=m_sysaccess, menu_type=0, path=/sysmgr/sysset/access, rank=2）；
+//   - 管理员管理(19)/角色管理(20)/部门管理(40)/在线用户(98)均为 menu_type=4 且 parent_id=18，rank 依次为 1..4；
+//   - 全量菜单种子严格遵守纯 Tab 容器树约束：不存在同一 parent_id 下混挂按钮(3)与 Tab(4) 的情况；
+//   - r_AdminSuper 与 r_AdminSystem 角色 menuset 均包含 m_sysaccess，用户角色（parent_id=2）严禁混入。
+func TestSeedDataSysAccessPureTabContainer(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "sql", "0002_seed_data.sql"))
+	if err != nil {
+		t.Fatalf("读取 sql/0002_seed_data.sql 失败: %v", err)
+	}
+
+	// 匹配单行菜单种子 INSERT：提取 id, menu_class, menu_type, parent_id, title, name, path, component, rank
+	menuRe := regexp.MustCompile(`^INSERT INTO db_sys_menus \([^)]+\) VALUES \('(\d+)', '(\d+)', '(\d+)', '(\d+)', '([^']*)', '([^']*)', '([^']*)', '([^']*)', '(\d+)'`)
+	type seedMenu struct {
+		id, menuClass, menuType, parentID, title, name, path, rank string
+	}
+	byName := make(map[string]seedMenu)
+	childTypesByParent := make(map[string]map[string]bool)
+
+	var foundSuper, foundSystem bool
+	for _, line := range strings.Split(string(raw), "\n") {
+		trim := strings.TrimSpace(line)
+		if m := menuRe.FindStringSubmatch(trim); len(m) == 10 {
+			row := seedMenu{
+				id:        m[1],
+				menuClass: m[2],
+				menuType:  m[3],
+				parentID:  m[4],
+				title:     m[5],
+				name:      m[6],
+				path:      m[7],
+				rank:      m[9],
+			}
+			byName[row.name] = row
+			if childTypesByParent[row.parentID] == nil {
+				childTypesByParent[row.parentID] = make(map[string]bool)
+			}
+			childTypesByParent[row.parentID][row.menuType] = true
+		} else if strings.HasPrefix(trim, "INSERT INTO db_sys_role ") {
+			if strings.Contains(trim, "'r_AdminSuper'") {
+				foundSuper = strings.Contains(trim, "m_sysaccess")
+			}
+			if strings.Contains(trim, "'r_AdminSystem'") {
+				foundSystem = strings.Contains(trim, "m_sysaccess")
+			}
+			if strings.Contains(trim, ", '2', ") && strings.Contains(trim, "m_sysaccess") {
+				t.Fatalf("用户角色（parent_id=2）禁止混入 m_sysaccess: %s", trim)
+			}
+		}
+	}
+
+	// 1. 核验纯 Tab 容器「账号与权限」(18) 及「菜单管理」(12) 排序
+	access, ok := byName["m_sysaccess"]
+	if !ok {
+		t.Fatal("sql/0002_seed_data.sql 缺少 m_sysaccess（账号与权限）纯 Tab 容器种子行")
+	}
+	if access.id != "18" || access.menuClass != "0" || access.menuType != "0" ||
+		access.parentID != "1" || access.title != "账号与权限" ||
+		access.path != "/sysmgr/sysset/access" || access.rank != "2" {
+		t.Fatalf("m_sysaccess 字段不符预期: %+v", access)
+	}
+	if menusRow, ok := byName["m_sysmenus"]; !ok || menusRow.parentID != "1" || menusRow.rank != "3" {
+		t.Fatalf("m_sysmenus 期望 parent_id=1 且 rank=3，实际 %+v", menusRow)
+	}
+
+	// 2. 核验四项 Tab 子菜单结构与顺序
+	wantTabs := []struct {
+		id, name, title, path, rank string
+	}{
+		{"19", "m_sysadmin", "管理员管理", "/sysmgr/sysset/sysadmin/index", "1"},
+		{"20", "m_sysrole", "角色管理", "/sysmgr/sysset/sysrole/index", "2"},
+		{"40", "m_sysdept", "部门管理", "/sysmgr/sysset/sysdept/index", "3"},
+		{"98", "m_systokenlist", "在线用户", "/sysmgr/sysset/systokenlist/index", "4"},
+	}
+	for _, want := range wantTabs {
+		got, exists := byName[want.name]
+		if !exists {
+			t.Fatalf("缺少子 Tab 菜单 %s", want.name)
+		}
+		if got.id != want.id || got.menuClass != "0" || got.menuType != "4" ||
+			got.parentID != "18" || got.title != want.title ||
+			got.path != want.path || got.rank != want.rank {
+			t.Fatalf("子 Tab %s 字段不符预期: got=%+v want=%+v", want.name, got, want)
+		}
+	}
+
+	// 3. 核验全量菜单树不存在同一父节点混挂按钮(3)与 Tab(4)
+	for pid, types := range childTypesByParent {
+		if types["3"] && types["4"] {
+			t.Fatalf("菜单树父节点 parent_id=%s 同时混挂按钮(3)与 Tab(4)，违反纯 Tab 容器规范", pid)
+		}
+	}
+
+	// 4. 核验角色权限包含 m_sysaccess
+	if !foundSuper || !foundSystem {
+		t.Fatalf("管理角色种子缺少 m_sysaccess: r_AdminSuper=%v r_AdminSystem=%v", foundSuper, foundSystem)
+	}
+}
+
+// TestUpgradeSysAccessTabPG 在临时隔离 schema 中模拟存量库（系统管理下平铺 4 页、无 m_sysaccess），
+// 连跑两次 sql/upgrade_20261219_sys_access_tab.sql 验证升级结果与幂等性。未设 PNWIND_TEST_DSN 时自动跳过。
+func TestUpgradeSysAccessTabPG(t *testing.T) {
+	rawDSN := os.Getenv("PNWIND_TEST_DSN")
+	if rawDSN == "" {
+		t.Skip("未设置 PNWIND_TEST_DSN，跳过账号与权限 Tab 升级脚本 PostgreSQL 实测")
+	}
+
+	schema := fmt.Sprintf("tmp_sysaccess_tab_%d", time.Now().UnixNano()%1_000_000_000)
+	u, err := url.Parse(rawDSN)
+	if err != nil {
+		t.Fatal("PNWIND_TEST_DSN 格式非法（内容不输出）")
+	}
+	q := u.Query()
+	if q.Get("sslmode") == "" {
+		q.Set("sslmode", "disable")
+	}
+	q.Set("search_path", schema)
+	u.RawQuery = q.Encode()
+
+	ctx := context.Background()
+	db, err := pgxpool.New(ctx, u.String())
+	if err != nil {
+		t.Fatal("打开数据库连接池失败（连接串不输出）")
+	}
+	t.Cleanup(func() { db.Close() })
+	if err := db.Ping(ctx); err != nil {
+		t.Fatal("连接测试数据库失败（连接串不输出）")
+	}
+	if _, err := db.Exec(ctx, "DROP SCHEMA IF EXISTS "+schema+" CASCADE"); err != nil {
+		t.Fatalf("清理临时 schema 失败: %v", err)
+	}
+	if _, err := db.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
+		t.Fatalf("创建临时 schema 失败: %v", err)
+	}
+	t.Cleanup(func() { _, _ = db.Exec(context.Background(), "DROP SCHEMA IF EXISTS "+schema+" CASCADE") })
+
+	for _, rel := range []string{"0001_create_tables.sql", "0002_seed_data.sql"} {
+		sqlBytes, err := os.ReadFile(filepath.Join("..", "sql", rel))
+		if err != nil {
+			t.Fatalf("读取 sql/%s 失败: %v", rel, err)
+		}
+		if _, err := db.Exec(ctx, string(sqlBytes)); err != nil {
+			t.Fatalf("导入 sql/%s 失败: %v", rel, err)
+		}
+	}
+
+	// 回退到升级前的平铺菜单状态
+	revertSQL := `
+		UPDATE db_sys_menus SET menu_type = 0, parent_id = 1, rank = 2 WHERE name = 'm_sysadmin';
+		UPDATE db_sys_menus SET menu_type = 0, parent_id = 1, rank = 3 WHERE name = 'm_sysrole';
+		UPDATE db_sys_menus SET menu_type = 0, parent_id = 1, rank = 5 WHERE name = 'm_sysdept';
+		UPDATE db_sys_menus SET menu_type = 0, parent_id = 1, rank = 8 WHERE name = 'm_systokenlist';
+		UPDATE db_sys_menus SET rank = 4 WHERE name = 'm_sysmenus';
+		DELETE FROM db_sys_menus WHERE name = 'm_sysaccess';
+		UPDATE db_sys_role SET menuset = array_remove(menuset, 'm_sysaccess');
+	`
+	if _, err := db.Exec(ctx, revertSQL); err != nil {
+		t.Fatalf("回退升级前状态失败: %v", err)
+	}
+
+	upBytes, err := os.ReadFile(filepath.Join("..", "sql", "upgrade_20261219_sys_access_tab.sql"))
+	if err != nil {
+		t.Fatalf("读取升级脚本失败: %v", err)
+	}
+	for round := 1; round <= 2; round++ {
+		if _, err := db.Exec(ctx, string(upBytes)); err != nil {
+			t.Fatalf("第 %d 次执行 upgrade_20261219_sys_access_tab.sql 失败: %v", round, err)
+		}
+	}
+
+	accessID, err := database.GetScalar[int64](ctx, db, "SELECT id FROM db_sys_menus WHERE name = 'm_sysaccess' AND menu_class = 0 AND menu_type = 0 AND parent_id = 1 AND rank = 2")
+	if err != nil || accessID != 18 {
+		t.Fatalf("升级后 m_sysaccess 异常: id=%d err=%v", accessID, err)
+	}
+	tabCnt, err := database.GetScalar[int](ctx, db, "SELECT COUNT(*) FROM db_sys_menus WHERE parent_id = $1 AND menu_type = 4 AND name = ANY($2)",
+		accessID, database.Array([]string{"m_sysadmin", "m_sysrole", "m_sysdept", "m_systokenlist"}))
+	if err != nil || tabCnt != 4 {
+		t.Fatalf("升级后 4 项 Tab 子菜单数量异常: count=%d err=%v", tabCnt, err)
+	}
+	roleCnt, err := database.GetScalar[int](ctx, db, "SELECT COUNT(*) FROM db_sys_role WHERE parent_id = 1 AND 'm_sysaccess' = ANY(menuset)")
+	if err != nil || roleCnt != 2 {
+		t.Fatalf("升级后管理角色 m_sysaccess 授权数量异常: count=%d err=%v", roleCnt, err)
+	}
+	badUserRoleCnt, err := database.GetScalar[int](ctx, db, "SELECT COUNT(*) FROM db_sys_role WHERE parent_id = 2 AND 'm_sysaccess' = ANY(menuset)")
+	if err != nil || badUserRoleCnt != 0 {
+		t.Fatalf("升级脚本误污染用户角色权限: count=%d err=%v", badUserRoleCnt, err)
 	}
 }

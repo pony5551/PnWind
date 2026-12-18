@@ -42,7 +42,9 @@ const {
 } = useNav();
 
 const defaultActive = computed(() =>
-  !isAllEmpty(route.meta?.activePath) ? route.meta.activePath : route.path
+  !isAllEmpty(route.meta?.activePath)
+    ? route.meta.activePath
+    : route.meta?.tabContainerPath || route.path
 );
 
 nextTick(() => {

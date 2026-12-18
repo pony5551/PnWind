@@ -54,7 +54,8 @@ export const usePermissionStore = defineStore("pure-permission", {
           this.clearCache();
           break;
         case "add":
-          this.cachePageList.push(name);
+          // 去重追加缓存名：防止 Tab 容器子路径多次切页导致同一容器名重复入列，影响刷新/关闭时的 KeepAlive 精确失效
+          if (delIndex === -1) this.cachePageList.push(name);
           break;
         case "delete":
           delIndex !== -1 && this.cachePageList.splice(delIndex, 1);

@@ -12,9 +12,13 @@ declare global {
    * @description Tab容器下挂载的可见 Tab 子页面路由信息
    */
   interface TabChildRoute {
-    /** 路由名称（用于 ?tab=<name> 定位与切换） */
+    /** 路由名称（对应 db_sys_menus.name，如 m_sysadmin） */
     name: string;
-    /** 路由路径 */
+    /** 路径子段（默认去除 name 前缀 m_，如 sysadmin，用于拼装 /<container>/<slug> 标准 URL） */
+    slug: string;
+    /** 挂载在容器下的标准子路径（如 /sysmgr/sysset/access/sysadmin） */
+    tabPath: string;
+    /** 后端菜单原始路由路径（用于组件解析与兼容重定向，如 /sysmgr/sysset/sysadmin/index） */
     path: string;
     /** 按需加载组件 */
     component?: RouteComponent;
@@ -80,6 +84,10 @@ declare global {
     loaded?: boolean;
     /** Tab容器下挂载的可见 Tab 子页面列表（按 rank 升序，已过滤 showLink === false） */
     tabChildren?: Array<TabChildRoute>;
+    /** Tab容器的规范根路径（与左侧菜单项及顶部多标签 path 一致，如 /sysmgr/sysset/access） */
+    tabContainerPath?: string;
+    /** Tab容器的规范路由名称（与左侧菜单项、顶部多标签及 KeepAlive 缓存组件 name 一致，如 m_sysaccess） */
+    tabContainerName?: string;
     /** 混合 Tab 容器自身的原始业务组件（未命中视图文件时为 undefined） */
     ownComponent?: RouteComponent;
     /** 混合 Tab 容器自身的直接按钮权限（合并子 Tab 权限前的快照） */

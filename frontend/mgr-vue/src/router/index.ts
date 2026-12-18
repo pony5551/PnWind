@@ -25,7 +25,9 @@ import {
   handleAliveRoute,
   closeMainMenuNotice,
   formatTwoStageRoutes,
-  formatFlatteningRoutes
+  formatFlatteningRoutes,
+  clearTabContainerActive,
+  resolveTabContainerRedirect
 } from "./utils";
 import {
   type Router,
@@ -119,6 +121,7 @@ export function resetRouter() {
     formatFlatteningRoutes(buildHierarchyTree(ascending(routes.flat(Infinity))))
   );
   usePermissionStoreHook().clearAllCachePage();
+  clearTabContainerActive();
   resetLoadedPaths();
 }
 
@@ -128,7 +131,7 @@ const whiteList = ["/login"];
 const { VITE_HIDE_HOME } = import.meta.env;
 
 router.beforeEach((to: ToRouteType, _from) => {
-  to.meta.loaded = loadedPaths.has(to.path);
+  to.meta.loaded = loadedPaths.has(to.meta?.tabContainerPath || to.path);
 
   if (!to.meta.loaded) {
     NProgress.start();
@@ -172,6 +175,15 @@ router.beforeEach((to: ToRouteType, _from) => {
         NProgress.done();
         return false;
       } else {
+        // Tab 容器根路径（如 /sysmgr/sysset/access）或历史 ?tab= 查询参数统一规范到 /<container>/<slug> 标准路径
+        const tabRedirect = resolveTabContainerRedirect(to, _from);
+        if (tabRedirect === false) {
+          NProgress.done();
+          return false;
+        }
+        if (tabRedirect) {
+          return tabRedirect;
+        }
         return toCorrectRoute();
       }
     } else {
@@ -183,10 +195,19 @@ router.beforeEach((to: ToRouteType, _from) => {
         initRouter().then((router: Router) => {
           if (!useMultiTagsStoreHook().getMultiTagsCache) {
             const { path } = to;
-            const route = findRouteByPath(
+            const matchedRoute = findRouteByPath(
               path,
               router.options.routes[0].children
             );
+            // 刷新落在 Tab 容器子路径（如 /sysmgr/sysset/access/sysadmin）时，回溯父容器路由压入顶部多标签
+            const route =
+              matchedRoute?.meta?.tabContainerPath &&
+              matchedRoute.path !== matchedRoute.meta.tabContainerPath
+                ? (findRouteByPath(
+                    matchedRoute.meta.tabContainerPath,
+                    router.options.routes[0].children
+                  ) ?? matchedRoute)
+                : matchedRoute;
             getTopMenu(true);
             // query、params模式路由传参数的标签页不在此处处理
             if (route && route.meta?.title) {
@@ -215,6 +236,16 @@ router.beforeEach((to: ToRouteType, _from) => {
           // 确保动态路由完全加入路由列表并且不影响静态路由（注意：动态路由刷新时router.beforeEach可能会触发两次，第一次触发动态路由还未完全添加，第二次动态路由才完全添加到路由列表，如果需要在router.beforeEach做一些判断可以在to.name存在的条件下去判断，这样就只会触发一次）
           if (isAllEmpty(to.name)) router.push(to.fullPath);
         });
+      } else {
+        // 动态路由加载完成后的直达/刷新二次进入：规范 Tab 容器根路径或历史书签 ?tab= 到标准子路径
+        const tabRedirect = resolveTabContainerRedirect(to, _from);
+        if (tabRedirect === false) {
+          NProgress.done();
+          return false;
+        }
+        if (tabRedirect) {
+          return tabRedirect;
+        }
       }
       return toCorrectRoute();
     }
@@ -232,8 +263,13 @@ router.beforeEach((to: ToRouteType, _from) => {
   }
 });
 
-router.afterEach(to => {
-  loadedPaths.add(to.path);
+router.afterEach((to, _from, failure) => {
+  if (!failure) {
+    loadedPaths.add(to.path);
+    if (to.meta?.tabContainerPath) {
+      loadedPaths.add(to.meta.tabContainerPath);
+    }
+  }
   NProgress.done();
 });
 

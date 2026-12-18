@@ -100,9 +100,11 @@ onMounted(() => {
   useResizeObserver(contentRef, async () => {
     await nextTick();
     delay(60).then(() => {
-      treeHeight.value = parseFloat(
-        subBefore(tableRef.value.getTableDoms().tableWrapper.style.height, "px")
-      );
+      // 防御组件在 60ms 延时回调前已被卸载（如顶栏右键「重新加载」或关闭 Tab 容器标签页），避免 tableRef 置空触发未捕获 TypeError
+      const height =
+        tableRef.value?.getTableDoms?.()?.tableWrapper?.style?.height;
+      if (!height) return;
+      treeHeight.value = parseFloat(subBefore(height, "px"));
     });
   });
 });

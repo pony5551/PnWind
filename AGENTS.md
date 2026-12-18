@@ -59,13 +59,13 @@ PnWind：Go 中后台用户管理框架（Fiber v3 · pgx/v5/pgxpool · PostgreS
 | `syscore/service/authservice/` | 登录增强核心与 `authservice.Module()`：LDAP/OIDC 外部认证、TOTP 两步验证（支持 `DataEncKey` AES-256-GCM 静态信封加密）、受信浏览器登记与过期清理、基于泛型 `dualLRU[V]` 的管理员与用户登录/改密独立限流、异步日志与会话活跃刷写托管及普通用户登录核对（`CheckLogin` / `CheckLoginWithMode`） |
 | `sysauth/` | 管理员登录/退出（本地/LDAP/OIDC/TOTP/受信浏览器）、管理员个人中心（`/sysauth/profile`）、普通用户登录（`/sysuser/auth`），导出 `Module()` |
 | `sysuser/` | 普通用户端页面（用户个人中心 `/sysuser/myprofile`，`menu_class = 1`），导出 `Module()` |
-| `sysmgr/` | 八个系统页面（含角色仅超管删除、菜单权限扫描同步 `syncpreview`/`syncapply`、基础设置 Schema 分组接口 `schemaget`/`schemasave`）与通道隔离工作台概览（`/sysmgr/dashboard/overview`），导出 `Module()`（附带底座 SQL 迁移源） |
+| `sysmgr/` | 八个系统页面（系统管理侧栏含基础设置、纯 Tab 容器「账号与权限」[管理员管理/角色管理/部门管理/在线用户]、菜单管理；角色仅超管删除、菜单权限扫描同步 `syncpreview`/`syncapply`、基础设置 Schema 分组接口 `schemaget`/`schemasave`）与通道隔离工作台概览（`/sysmgr/dashboard/overview`），导出 `Module()`（附带底座 SQL 迁移源） |
 | `sql/` | `0001_create_tables.sql` 建表，`0002_seed_data.sql` 初始数据，`embed.go` 嵌入迁移源，`upgrade_<日期>_<表名>.sql` 升级脚本 |
 | `docs/architecture/` | 系统整体架构实现文档与 Mermaid 链路/时序/ER 导图（`README.md` 及 `01`–`04` 分册）；**改结构与契约同提交同步更新** |
 | `examples/ext-demo/` | 外部业务项目直接 `go get` 引入 PnWind 挂载自定义 `Module()` 的完整示例 |
 | `conf/` | 配置文件 `dbconfig.json`。运行时用的那一份里有数据库口令和签名密钥：内容不要输出，不要复制到别处 |
 | `views/` | 模板目录 |
-| `frontend/mgr-vue/` | 管理前端（基于 vue-pure-admin，沉淀 `PnWind Vue Core` 原语：`src/core/registry.ts` 插槽注册中心、`PnAuthBtn`、`PnFilterBar`、`PnCrudPage`、`PnCommandPalette` `Ctrl+K`） |
+| `frontend/mgr-vue/` | 管理前端（基于 vue-pure-admin，沉淀 `PnWind Vue Core` 原语：`src/core/registry.ts` 插槽注册中心、`PnAuthBtn`、`PnFilterBar`、`PnCrudPage`、`PnCommandPalette` `Ctrl+K`，以及 `menu_type=4` Tab 菜单标准嵌套子路径路由 `/<container>/<slug>`） |
 | `project-memory/` | 开发规范和 agent 工作规范，入口 `project-memory/README.md` |
 | `_bin/` | 编译产物和运行目录，不进仓库。服务进到这里启动 |
 

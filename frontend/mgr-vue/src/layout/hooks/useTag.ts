@@ -114,10 +114,16 @@ export function useTags() {
   ]);
 
   function conditionHandle(item, previous, next) {
-    const currentName = route.name || "";
+    // Tab 容器子路径路由（showLink: false）通过 tabContainerName 统一映射到容器标签页，保持顶栏高亮与关闭按钮正常显示
+    const tabContainerName = route?.meta?.tabContainerName;
+    const currentName = tabContainerName || route.name || "";
     const itemName = item.name || "";
 
-    if (isBoolean(route?.meta?.showLink) && route?.meta?.showLink === false) {
+    if (
+      !tabContainerName &&
+      isBoolean(route?.meta?.showLink) &&
+      route?.meta?.showLink === false
+    ) {
       if (Object.keys(route.query).length > 0) {
         return currentName === itemName && isEqual(route.query, item.query)
           ? previous

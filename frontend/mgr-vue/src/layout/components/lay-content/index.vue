@@ -141,7 +141,12 @@ const transitionMain = defineComponent({
                   >
                     <component
                       :is="Comp"
-                      :key="route.meta?.tabChildren?.length ? route.path : fullPath"
+                      :key="
+                        route.meta?.tabContainerPath ||
+                        (route.meta?.tabChildren?.length
+                          ? route.path
+                          : fullPath)
+                      "
                       :frameInfo="frameInfo"
                       class="main-content"
                     />
@@ -149,7 +154,10 @@ const transitionMain = defineComponent({
                   <component
                     :is="Comp"
                     v-else
-                    :key="route.meta?.tabChildren?.length ? route.path : fullPath"
+                    :key="
+                      route.meta?.tabContainerPath ||
+                      (route.meta?.tabChildren?.length ? route.path : fullPath)
+                    "
                     :frameInfo="frameInfo"
                     class="main-content"
                   />
@@ -164,7 +172,10 @@ const transitionMain = defineComponent({
                 >
                   <component
                     :is="Comp"
-                    :key="route.meta?.tabChildren?.length ? route.path : fullPath"
+                    :key="
+                      route.meta?.tabContainerPath ||
+                      (route.meta?.tabChildren?.length ? route.path : fullPath)
+                    "
                     :frameInfo="frameInfo"
                     class="main-content"
                   />
@@ -172,7 +183,10 @@ const transitionMain = defineComponent({
                 <component
                   :is="Comp"
                   v-else
-                  :key="route.meta?.tabChildren?.length ? route.path : fullPath"
+                  :key="
+                    route.meta?.tabContainerPath ||
+                    (route.meta?.tabChildren?.length ? route.path : fullPath)
+                  "
                   :frameInfo="frameInfo"
                   class="main-content"
                 />

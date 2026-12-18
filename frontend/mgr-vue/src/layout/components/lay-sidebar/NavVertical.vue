@@ -42,7 +42,9 @@ const loading = computed(() =>
 );
 
 const defaultActive = computed(() =>
-  !isAllEmpty(route.meta?.activePath) ? route.meta.activePath : route.path
+  !isAllEmpty(route.meta?.activePath)
+    ? route.meta.activePath
+    : route.meta?.tabContainerPath || route.path
 );
 
 function getSubMenuData() {
@@ -68,7 +70,7 @@ watch(
   () => {
     if (route.path.includes("/redirect")) return;
     getSubMenuData();
-    menuSelect(route.path);
+    menuSelect(route.meta?.tabContainerPath || route.path);
   }
 );
 

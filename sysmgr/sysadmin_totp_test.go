@@ -869,9 +869,12 @@ func TestSeedDataImportAndResetTotpPG(t *testing.T) {
 		t.Fatalf("二次重置期望 -20002 未开启提示，实际 code=%d msg=%q", againRes.Code, againRes.Message)
 	}
 
-	// 5. 若仓库存在存量升级脚本，在临时 schema 模拟升级前状态并连跑两次验证幂等性
+	// 5. 若仓库存在存量升级脚本，在临时 schema 模拟 2026-12-14 升级前状态（m_sysadmin 尚为 menu_type=0）并连跑两次验证幂等性
 	upgradePath := filepath.Join("..", "sql", "upgrade_20261214_admin_reset_totp.sql")
 	if upBytes, err := os.ReadFile(upgradePath); err == nil {
+		if _, err := db.Exec(ctx, "UPDATE db_sys_menus SET menu_type = 0 WHERE name = 'm_sysadmin'"); err != nil {
+			t.Fatalf("模拟 2026-12-14 升级前菜单类型失败: %v", err)
+		}
 		if _, err := db.Exec(ctx, "DELETE FROM db_sys_menus WHERE name = 'm_sysadmin:resettotp'"); err != nil {
 			t.Fatalf("模拟升级前删除按钮失败: %v", err)
 		}

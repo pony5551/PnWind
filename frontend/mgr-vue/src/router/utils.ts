@@ -14,6 +14,7 @@ import {
   type NotificationHandle
 } from "element-plus";
 import {
+  isEqual,
   isString,
   cloneDeep,
   isAllEmpty,
@@ -23,7 +24,7 @@ import {
 } from "@pureadmin/utils";
 import { getConfig } from "@/config";
 import { buildHierarchyTree } from "@/utils/tree";
-import { userKey, removeToken, type DataInfo } from "@/utils/auth";
+import { userKey, isUserLogin, removeToken, type DataInfo } from "@/utils/auth";
 import { actGetSysConfig } from "@/api/sysmgr/sysset/sysconfigs";
 import { useSysconfigStoreHook } from "@/store/modules/sysconfig";
 import { type menuType, routerArrays } from "@/layout/types";
@@ -193,7 +194,7 @@ function handleAsyncRoutes(routeList) {
         }
       }
     );
-    usePermissionStoreHook().handleWholeMenus(routeList);
+    usePermissionStoreHook().handleWholeMenus(resolvedRoutes);
   }
   if (!useMultiTagsStoreHook().getMultiTagsCache) {
     useMultiTagsStoreHook().handleTags("equal", [
@@ -382,36 +383,37 @@ function formatTwoStageRoutes(routesList: RouteRecordRaw[]) {
   return newRoutesList;
 }
 
-/** 处理缓存路由（添加、删除、刷新） */
-function handleAliveRoute({ name }: ToRouteType, mode?: string) {
+/** 处理缓存路由（添加、删除、刷新；Tab 容器子路径统一归并到容器路由名，与 KeepAlive 组件 name 及多标签对齐） */
+function handleAliveRoute({ name, meta }: ToRouteType, mode?: string) {
+  const cacheName = meta?.tabContainerName || name;
   switch (mode) {
     case "add":
       usePermissionStoreHook().cacheOperate({
         mode: "add",
-        name
+        name: cacheName
       });
       break;
     case "delete":
       usePermissionStoreHook().cacheOperate({
         mode: "delete",
-        name
+        name: cacheName
       });
       break;
     case "refresh":
       usePermissionStoreHook().cacheOperate({
         mode: "refresh",
-        name
+        name: cacheName
       });
       break;
     default:
       usePermissionStoreHook().cacheOperate({
         mode: "delete",
-        name
+        name: cacheName
       });
       useTimeoutFn(() => {
         usePermissionStoreHook().cacheOperate({
           mode: "add",
-          name
+          name: cacheName
         });
       }, 100);
   }
@@ -434,17 +436,252 @@ function resolveViewComponent(
   return index !== -1 ? modulesRoutes[modulesRoutesKeys[index]] : undefined;
 }
 
-/** 为每个 Tab 容器路由生成与路由 name 一致的容器组件包装，保证 KeepAlive 按路由 name 正常缓存与刷新 */
+/**
+ * 为每个 Tab 容器路由生成与容器路由 name 一致的容器组件包装，并记忆化异步 Promise。
+ * 记忆化保证同一容器的根路由与全部子 Tab 路由（/<container>/<slug>）解析出严格相同的组件构造对象（===），
+ * 配合 lay-content 按 tabContainerPath 稳定 :key，在子 Tab 间切换时零卸载、零闪烁、完整保留 KeepAlive 状态。
+ */
 function createTabPageComponent(routeName: string): RouteComponent {
-  return () =>
-    TabPage().then(mod =>
-      defineComponent({
-        name: routeName,
-        render() {
-          return h(mod.default);
-        }
-      })
-    );
+  let cached: Promise<ReturnType<typeof defineComponent>> | null = null;
+  return () => {
+    if (!cached) {
+      cached = TabPage().then(mod =>
+        defineComponent({
+          name: routeName,
+          render() {
+            return h(mod.default);
+          }
+        })
+      );
+    }
+    return cached;
+  };
+}
+
+/**
+ * 规整 Tab 容器路径前缀，去除末尾斜杠及冗余的 /index 后缀，
+ * 确保子 Tab 拼装出的标准路径始终形如 /sysmgr/sysset/access/sysadmin（避免出现 .../index/<slug>）。
+ */
+function normalizeTabBasePath(containerPath: string): string {
+  const trimmed = (containerPath || "").trim().replace(/\/+$/, "");
+  const withoutIndex = trimmed.replace(/\/index$/i, "");
+  return withoutIndex || trimmed || "/";
+}
+
+/**
+ * 为 Tab 子菜单生成标准 URL 子段：
+ *  - 优先去掉后端菜单 name 的统一前缀 m_（如 m_sysadmin -> sysadmin），保证路由简洁语义化；
+ *  - 若 name 为空或含斜杠，则退回取菜单原始 path 去尾 /index 后的末段；
+ *  - 同容器内若发生重名则自动追加 -2/-3 后缀，杜绝子路径碰撞。
+ */
+function deriveTabSlug(
+  tabName: string,
+  tabPath: string,
+  usedSlugs: Set<string>
+): string {
+  const rawName = (tabName || "").trim();
+  let slug = rawName.replace(/^m_/i, "");
+  if (!slug || slug.includes("/")) {
+    const cleanPath = (tabPath || "")
+      .trim()
+      .replace(/\/+$/, "")
+      .replace(/\/index$/i, "");
+    const segs = cleanPath.split("/").filter(Boolean);
+    slug = segs[segs.length - 1] || rawName.replace(/\//g, "-") || "tab";
+  }
+  const encoded = encodeURIComponent(slug);
+  if (!usedSlugs.has(encoded)) {
+    usedSlugs.add(encoded);
+    return encoded;
+  }
+  let suffix = 2;
+  while (usedSlugs.has(`${encoded}-${suffix}`)) {
+    suffix += 1;
+  }
+  const uniqueSlug = `${encoded}-${suffix}`;
+  usedSlugs.add(uniqueSlug);
+  return uniqueSlug;
+}
+
+// 记录当前会话各已打开 Tab 容器的最后激活页签（键为 containerPath），
+// 用于从其他页面点左侧菜单或顶部多标签返回同一容器时无损恢复上次停留的子 Tab；
+// 关闭该容器标签页或退出登录 resetRouter() 时清理，防止跨会话或重开污染。
+const tabContainerActiveMap = new Map<string, string>();
+
+/** 记录 Tab 容器当前激活的子 Tab 路由名 */
+function rememberTabContainerActive(containerPath: string, tabName: string) {
+  if (containerPath && tabName) {
+    tabContainerActiveMap.set(containerPath, tabName);
+  }
+}
+
+/** 清理指定（或全部）Tab 容器的最后激活页签记忆 */
+function clearTabContainerActive(containerPath?: string) {
+  if (containerPath) {
+    tabContainerActiveMap.delete(containerPath);
+  } else {
+    tabContainerActiveMap.clear();
+  }
+}
+
+/** 超级管理员判定（仅管理员通道 usertype != 2 且 userid === "superadmin"，与后端 token.IsSuperAdmin 对齐） */
+function isSuperAdminSession(): boolean {
+  const info = storageLocal().getItem<DataInfo<number>>(userKey);
+  return info?.userid === "superadmin" && !isUserLogin();
+}
+
+/** 判断 Tab 容器是否具备当前登录主体有权访问的自身主页面 Tab（混合容器模式） */
+function hasOwnContainerTab(meta?: CustomizeRouteMeta): boolean {
+  if (!meta?.ownComponent) return false;
+  const ownAuths = Array.isArray(meta.ownAuths) ? meta.ownAuths : [];
+  return ownAuths.length > 0 || isSuperAdminSession();
+}
+
+/**
+ * 判断指定业务页面（菜单 name，如 "m_sysadmin"）在当前路由下是否处于前台激活态：
+ *  - 位于 Tab 容器内时，按标准子路径 /<container>/<slug> 精确匹配，兼容历史 ?tab= 与混合容器；
+ *  - 独立菜单页（menu_type=0）时，按 route.name 精确判定。
+ * 供 KeepAlive 缓存的业务子页安全消费路由 query，杜绝兄弟 Tab 或其他页面误触发。
+ */
+function isTabPageActive(
+  route: Pick<ToRouteType, "name" | "path" | "query" | "meta">,
+  pageName: string
+): boolean {
+  const tabChildren = route.meta?.tabChildren;
+  if (tabChildren?.length) {
+    const containerName =
+      route.meta?.tabContainerName || String(route.name || "");
+    const byPath = tabChildren.find(tab => tab.tabPath === route.path);
+    if (byPath) return byPath.name === pageName;
+
+    const rawTab = Array.isArray(route.query?.tab)
+      ? route.query.tab[0]
+      : route.query?.tab;
+    const requested = typeof rawTab === "string" ? rawTab.trim() : "";
+    if (requested) {
+      if (
+        hasOwnContainerTab(route.meta) &&
+        (requested === containerName ||
+          requested === containerName.replace(/^m_/i, ""))
+      ) {
+        return containerName === pageName;
+      }
+      const byQuery = tabChildren.find(
+        tab => tab.name === requested || tab.slug === requested
+      );
+      if (byQuery) return byQuery.name === pageName;
+    }
+
+    if (hasOwnContainerTab(route.meta)) {
+      return containerName === pageName;
+    }
+    return tabChildren[0]?.name === pageName;
+  }
+
+  return route.name === pageName;
+}
+
+/**
+ * 在路由前置守卫中统一规范 Tab 容器访问地址：
+ *  1. 历史书签携带 ?tab=<name|slug> 时，剥离 tab 参数并重定向到标准路径 /<container>/<slug>（保留其余业务 query）；
+ *  2. 访问纯 Tab 容器根路径（如 /sysmgr/sysset/access）时，自动落至上次激活（或首个可见）子 Tab 标准路径；
+ *  3. 若目标路径与当前所在路径/参数完全一致（如已在子 Tab 时重点击左侧容器菜单），返回 false 中止无意义重复跳转；
+ *  4. 站内切入保留 push 历史（确保浏览器返回键回上一页），首次直达/刷新或纯清洗 ?tab= 使用 replace。
+ */
+function resolveTabContainerRedirect(
+  to: ToRouteType,
+  from?: Pick<ToRouteType, "path" | "name" | "query" | "hash">
+):
+  | false
+  | {
+      path: string;
+      query: Record<string, any>;
+      hash: string;
+      replace: boolean;
+    }
+  | undefined {
+  const tabChildren = to.meta?.tabChildren;
+  const containerPath = to.meta?.tabContainerPath;
+  if (!tabChildren?.length || !containerPath) return undefined;
+
+  const hasOwnTab = hasOwnContainerTab(to.meta);
+  const containerName =
+    to.meta?.tabContainerName || (to.name as string) || containerPath;
+  const hasLegacyTabQuery = "tab" in (to.query || {});
+  const rawQueryTab = Array.isArray(to.query?.tab)
+    ? to.query.tab[0]
+    : to.query?.tab;
+  const requestedQueryTab =
+    typeof rawQueryTab === "string" ? rawQueryTab.trim() : "";
+
+  let targetPath = to.path;
+  let activeTabName = "";
+
+  if (requestedQueryTab) {
+    if (
+      hasOwnTab &&
+      (requestedQueryTab === containerName ||
+        requestedQueryTab === containerName.replace(/^m_/i, ""))
+    ) {
+      targetPath = containerPath;
+      activeTabName = containerName;
+    } else {
+      const matched =
+        tabChildren.find(
+          tab =>
+            tab.name === requestedQueryTab || tab.slug === requestedQueryTab
+        ) || tabChildren[0];
+      targetPath = matched.tabPath;
+      activeTabName = matched.name;
+    }
+  } else {
+    const matchedByPath = tabChildren.find(tab => tab.tabPath === to.path);
+    if (matchedByPath) {
+      targetPath = matchedByPath.tabPath;
+      activeTabName = matchedByPath.name;
+    } else if (to.path === containerPath) {
+      if (hasOwnTab) {
+        targetPath = containerPath;
+        activeTabName = containerName;
+      } else {
+        const remembered = tabContainerActiveMap.get(containerPath);
+        const target =
+          (remembered && tabChildren.find(tab => tab.name === remembered)) ||
+          tabChildren[0];
+        targetPath = target.tabPath;
+        activeTabName = target.name;
+      }
+    }
+  }
+
+  if (activeTabName) {
+    rememberTabContainerActive(containerPath, activeTabName);
+  }
+
+  if (targetPath === to.path && !hasLegacyTabQuery) {
+    return undefined;
+  }
+
+  const nextQuery: Record<string, any> = { ...(to.query || {}) };
+  if (hasLegacyTabQuery) {
+    delete nextQuery.tab;
+  }
+
+  if (
+    from &&
+    from.path === targetPath &&
+    (from.hash || "") === (to.hash || "") &&
+    isEqual(from.query || {}, nextQuery)
+  ) {
+    return false;
+  }
+
+  return {
+    path: targetPath,
+    query: nextQuery,
+    hash: to.hash || "",
+    replace: !from?.name || (hasLegacyTabQuery && from.path === targetPath)
+  };
 }
 
 /** 过滤后端传来的动态路由 重新生成规范路由 */
@@ -467,23 +704,38 @@ function addAsyncRoutes(
       const normalChildren = v.children.filter(c => c.meta?.menuType !== 4);
 
       if (rawTabChildren.length > 0) {
-        // Tab菜单不进入左侧导航栏；过滤 showLink === false 后按 rank 升序排列存入 meta.tabChildren
+        const parentPath = v.path;
+        const tabBasePath = normalizeTabBasePath(parentPath);
+        const usedSlugs = new Set<string>();
+
+        // Tab菜单不进入左侧导航栏；过滤 showLink === false 后按 rank 升序排列存入 meta.tabChildren，
+        // 并为每个子 Tab 生成标准嵌套子路径 /<containerBase>/<slug>（如 /sysmgr/sysset/access/sysadmin）
         const visibleTabChildren: Array<TabChildRoute> = ascending(
           rawTabChildren.filter(c => c.meta?.showLink !== false)
-        ).map(tab => ({
-          name: (tab.name as string) || tab.path,
-          path: tab.path,
-          component: resolveViewComponent(tab, modulesRoutesKeys),
-          meta: {
-            ...tab.meta,
-            backstage: true
-          }
-        }));
+        ).map(tab => {
+          const tabName = (tab.name as string) || tab.path;
+          const slug = deriveTabSlug(tabName, tab.path, usedSlugs);
+          const tabPath = `${tabBasePath === "/" ? "" : tabBasePath}/${slug}`;
+          return {
+            name: tabName,
+            slug,
+            tabPath,
+            path: tab.path,
+            component: resolveViewComponent(tab, modulesRoutesKeys),
+            meta: {
+              ...tab.meta,
+              backstage: true
+            }
+          };
+        });
 
         if (visibleTabChildren.length > 0) {
           const ownAuths = Array.isArray(v.meta.auths) ? [...v.meta.auths] : [];
+          const containerName = (v.name as string) || "LayTabPage";
           v.meta.ownComponent = ownComponent;
           v.meta.ownAuths = ownAuths;
+          v.meta.tabContainerPath = parentPath;
+          v.meta.tabContainerName = containerName;
           v.meta.tabChildren = visibleTabChildren;
 
           // 去重合并父节点与全部可见子 Tab 的按钮权限，保障子页面内原有 hasAuth(...) 原生命中
@@ -493,24 +745,40 @@ function addAsyncRoutes(
           });
           v.meta.auths = Array.from(mergedAuths);
 
-          // 替换为通用 Tab 页面容器
-          v.component = createTabPageComponent(
-            (v.name as string) || "LayTabPage"
-          );
+          // 生成记忆化通用 Tab 页面容器包装，使容器根路由与各子 Tab 路由共享同一组件实例
+          const tabPageComp = createTabPageComponent(containerName);
+          v.component = tabPageComp;
 
-          // 为每个可见子 Tab 注册隐藏直达兼容路由，保障旧书签与跨页 router.push(tab.path) 自动落入父容器并激活对应 Tab
-          const parentPath = v.path;
+          // 为每个可见子 Tab 注册独立标准子路径路由（/<container>/<slug>，如 /sysmgr/sysset/access/sysadmin），
+          // 规避 vue-router 静态 alias 同名无参被判为重复导航（NavigationFailureType.duplicated）的问题；
+          // 同时保留原菜单路径（如 /sysmgr/sysset/sysadmin/index）作为隐藏重定向路由与 router.hasRoute(tab.name) 探测入口。
           visibleTabChildren.forEach(tab => {
-            if (!tab.path || tab.path === parentPath) return;
+            if (tab.tabPath && tab.tabPath !== parentPath) {
+              tabRedirectRoutes.push({
+                path: tab.tabPath,
+                name: `${containerName}__tab__${tab.slug}`,
+                component: tabPageComp,
+                meta: {
+                  ...v.meta,
+                  showLink: false,
+                  hiddenTag: true
+                }
+              });
+            }
+            if (
+              !tab.path ||
+              tab.path === parentPath ||
+              tab.path === tab.tabPath
+            ) {
+              return;
+            }
             tabRedirectRoutes.push({
               path: tab.path,
               name: tab.name,
               redirect: to => ({
-                path: parentPath,
-                query: {
-                  ...to.query,
-                  tab: tab.name
-                }
+                path: tab.tabPath,
+                query: to.query,
+                hash: to.hash
               }),
               meta: {
                 ...tab.meta,
@@ -523,7 +791,9 @@ function addAsyncRoutes(
           // 若父节点原有 redirect 恰好指向已转为 Tab 的子路径，清除该 redirect 以防形成重定向死循环
           if (
             v.redirect &&
-            visibleTabChildren.some(tab => tab.path === v.redirect)
+            visibleTabChildren.some(
+              tab => tab.path === v.redirect || tab.tabPath === v.redirect
+            )
           ) {
             delete v.redirect;
           }
@@ -577,7 +847,7 @@ function getHistoryMode(routerHistory): RouterHistory {
 
 /** 获取当前页面按钮级别的权限 */
 function getAuths(): Array<string> {
-  return router.currentRoute.value.meta.auths as Array<string>;
+  return (router.currentRoute.value.meta.auths as Array<string>) ?? [];
 }
 
 /** 是否有按钮级别的权限（根据路由`meta`中的`auths`字段进行判断）*/
@@ -626,9 +896,14 @@ export {
   addAsyncRoutes,
   getParentPaths,
   findRouteByPath,
+  isTabPageActive,
   handleAliveRoute,
+  hasOwnContainerTab,
   closeMainMenuNotice,
   formatTwoStageRoutes,
   formatFlatteningRoutes,
-  filterNoPermissionTree
+  filterNoPermissionTree,
+  clearTabContainerActive,
+  rememberTabContainerActive,
+  resolveTabContainerRedirect
 };

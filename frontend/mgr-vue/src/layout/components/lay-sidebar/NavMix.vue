@@ -39,15 +39,16 @@ const {
 } = useNav();
 
 function getDefaultActive(routePath) {
+  const effectivePath = route.meta?.tabContainerPath || routePath;
   const wholeMenus = usePermissionStoreHook().wholeMenus;
   /** 当前路由的父级路径 */
-  const parentRoutes = getParentPaths(routePath, wholeMenus)[0];
+  const parentRoutes = getParentPaths(effectivePath, wholeMenus)[0];
   defaultActive.value = !isAllEmpty(route.meta?.activePath)
     ? route.meta.activePath
     : parentRoutes
       ? (findRouteByPath(parentRoutes, wholeMenus)?.children?.[0]?.path ??
-        routePath)
-      : routePath;
+        effectivePath)
+      : effectivePath;
 }
 
 onMounted(() => {

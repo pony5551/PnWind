@@ -29,14 +29,19 @@ const getBreadcrumb = (): void => {
       }
     });
   }
-  // 含 query（如 Tab 容器页的 ?tab=<name>）但未单独建 query 标签页时，回退按路由 path 匹配，避免面包屑丢失
+  // Tab 容器子路径（如 /sysmgr/sysset/access/sysadmin）或未单独建 query 标签页时，按容器根路径回退匹配，避免面包屑丢失
   if (!currentRoute) {
-    currentRoute = findRouteByPath(router.currentRoute.value.path, routes);
+    currentRoute = findRouteByPath(
+      router.currentRoute.value.meta?.tabContainerPath ||
+        router.currentRoute.value.path,
+      routes
+    );
   }
 
-  // 当前路由的父级路径组成的数组
+  // 当前路由的父级路径组成的数组（Tab 容器子路径使用容器规范路由名，确保正确反查上级目录）
   const parentRoutes = getParentPaths(
-    router.currentRoute.value.name as string,
+    (router.currentRoute.value.meta?.tabContainerName ||
+      router.currentRoute.value.name) as string,
     routes,
     "name"
   );
