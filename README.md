@@ -2,7 +2,7 @@
 
 PnWind 是一个 Go 后端框架，用来快速搭建企业中后台的用户管理系统：内核轻量、上手快、性能好。后端基于 Fiber v3、sqlx 和 PostgreSQL（连接池也支持 ClickHouse），配套基于 vue-pure-admin 的管理前端。
 
-> **状态：** 开发中，还没有发布正式版本，接口随时可能变化。
+> **版本说明：** 当前 `main` / `2.0` 分支（标签 `v2.0`）为 v2.0 模块化架构主线；原 1.0 架构已归档至 `1.0` 分支（标签 `v1.0`）。
 
 ## 特性
 
@@ -118,7 +118,7 @@ _bin/
   - 管理员登录：`POST /web/sysauth/auth/login`，请求体 `{"username": "...", "password": "..."}`（可选 `password2`、`auth:"ldap"`、`totp`、`remember`）。新客户端统一携带请求头 `X-Pwd-Mode: plain`（经 HTTPS 直传明文，服务端 Argon2id 核验并对存量 bcrypt/MD5 摘要自动原地升级）；未升级账号默认兼容传统 3×MD5 提交（可经 `PwdAllowLegacyMD5=false` 关闭）。响应的 `data.accessToken` 放进之后每个请求的 `Authorization: Bearer <令牌>` 头里。一个账号只能有一处登录：已经在别处登录着时回 `-10034`，带上二次密码 `password2` 再登录，会把那一处踢下线。登录入口与协议配置查询为 `POST /web/sysauth/auth/config`；启用 OIDC 时支持 `GET /web/sysauth/auth/oidclogin`、`GET /web/sysauth/auth/oidccallback` 与 `POST /web/sysauth/auth/oidcticket`。
   - 普通用户登录：`POST /web/sysuser/auth/login`，请求体 `{"account": "...", "password": "..."}`（支持手机号、邮箱或唯一用户名称，登录后签发 `user_type=2` 令牌，仅可访问用户菜单 `menu_class=1` 的接口，后登录自动顶替在线会话）。
   - 退出登录（管理员与普通用户共用）：`POST /web/sysauth/auth/logout`。
-- **页面：** `/web/<页面地址>/<act>`，例如部门列表是 `POST /web/sysmgr/sysset/sysdept/list`。默认仅允许 `POST`，仅显式声明 `AllowGet` 的只读接口（如 `getmainmenu`、`getsysconfig`、`oidclogin`、`oidccallback`）允许 `GET`。除了登录页，都要先登录，而且这个操作要在菜单表里配了权限且菜单分组与登录身份匹配（取主菜单 `getmainmenu`、取公开系统参数 `getsysconfig` 登录了就能调）。有哪些页面、每个页面有哪些 act，启动时会打印出来；当配置 `"Debug": true` 时，`GET /web/` 也返回这一份。
+- **页面与扩展接口：** `/web/<页面地址>/<act>`，例如部门列表是 `POST /web/sysmgr/sysset/sysdept/list`。默认仅允许 `POST`，仅显式声明 `AllowGet` 的只读接口（如 `getmainmenu`、`getsysconfig`、`schemaget`、`dashboard/overview`、`oidclogin`、`oidccallback`）允许 `GET`。除了登录页，都要先登录，而且这个操作要在菜单表里配了权限且菜单分组与登录身份匹配（取主菜单 `getmainmenu`、取公开系统参数 `getsysconfig`、工作台概览 `dashboard/overview` 登录了就能调；基础设置分组读写 `schemaget`/`schemasave` 复用 `m_sysconfigs:list`/`edit` 权限；菜单路由同步 `syncpreview`/`syncapply` 仅限超级管理员）。有哪些页面、每个页面有哪些 act，启动时会打印出来；当配置 `"Debug": true` 时，`GET /web/` 也返回这一份。
 - **响应：** 统一是 `{"code": 0, "message": "", "data": ...}`。`code` 为 0 表示成功，负数是错误码（定义在 `syscore/utils/mgr_define.go`）。业务上的错误 HTTP 状态码仍然是 200；令牌有问题（无效，或者已经退出、被顶替）是 401；地址不存在是 404。
 - **健康检查：** `GET /livez`、`GET /readyz`，不用登录。
 - **WebSocket：** `/ws`。
@@ -126,7 +126,9 @@ _bin/
 ## 开发
 
 - 怎么写一个页面、数据库的约定、日志和后台任务的用法、不能碰的红线：[AGENTS.md](AGENTS.md)。
-- 内核的结构、启动和退出的流程、每个配置项：[core/CORE.md](core/CORE.md)。
+- 内核的结构、启动和退出的流程、每个配置项、缓存与迁移引擎：[core/CORE.md](core/CORE.md)。
+- 外部业务项目作为 Go 底座二次开发示例：[examples/ext-demo/README.md](examples/ext-demo/README.md)。
+- 管理前端（`PnWind Vue Core`）原语与扩展插槽使用说明：[frontend/mgr-vue/README.md](frontend/mgr-vue/README.md)。
 - 开发规范和 agent 工作规范（每条规矩和它的理由）：[project-memory/README.md](project-memory/README.md)。
 
 交出一处改动之前：Windows、Linux、macOS 三个系统的 `go build ./...` 都要通过（`GOOS` 分别设成 `windows`、`linux`、`darwin`，加 `CGO_ENABLED=0`），改过的文件 `gofmt` 干净。

@@ -245,7 +245,7 @@ if err = core.GConfig.LoadConfig("./conf/dbconfig.json"); err != nil {
 
 读取配置文件，放进 `GConfig.Conf`（viper 实例），之后用 `GConfig.Conf.GetString("键名")` 这样取值（代码在 `config.go`），键名不分大小写。相对路径按当前目录找，格式按扩展名认。找不到文件、内容有错时返回错误，里面带着文件路径和原因，`GConfig.Conf` 保持原样。
 
-`main.go` 从里面取 `DeviceId`、`ServerAddr`、`ProxyProtocol`、`ProxyTrusted`、`TrustProxyHeader`、`TrustedProxies`、`PprofAddr`、`SysApiEnabled`、`OpenDataDelete`、`Debug`、`LogDir`、`LogFileOnly`、`LogKeepDays`、`JwtSecret`、`LoadRuters`，以及可选的 `TokenLifeHours`（默认 72 小时）、`RateLimitPerMin`（不写或 `<= 0` 不限制，正整数按每分钟单 IP 限流）、`WsAllowedOrigins`、`BodyLimitMB`、`ReadTimeoutSec`、`WriteTimeoutSec`、`IdleTimeoutSec`；内核自己只读 `dbs`。
+`main.go` 经 `ApplyConfig()` 与 `RouterConfigs()` 统一读取 `DeviceId`、`ServerAddr`、`ProxyProtocol`、`ProxyTrusted`、`TrustProxyHeader`、`TrustedProxies`、`PprofAddr`、`SysApiEnabled`、`OpenDataDelete`、`Debug`、`AutoMigrate`、`LogDir`、`LogFileOnly`、`LogKeepDays`、`JwtSecret`、`LoadRouters`（兼容 `LoadRuters`），以及可选的 `TokenLifeHours`（默认 72 小时）、`RateLimitPerMin`（不写或 `<= 0` 不限制，正整数按每分钟单 IP 限流）、`WsAllowedOrigins`、`BodyLimitMB`、`ReadTimeoutSec`、`WriteTimeoutSec`、`IdleTimeoutSec`（均支持对应 `PNWIND_*` 环境变量覆盖）；内核自己只读 `dbs`（支持 `PNWIND_DB_<TAG>_<FIELD>` 覆盖）。
 
 ---
 
@@ -467,6 +467,15 @@ log.Errorf("请求 %s 出错: %v", path, err) // 带 f：按格式串
 - 日志里的时间、日期目录什么时候换、定时任务的 cron，都按进程的时区。Linux 上看环境变量 `TZ`，没设就用系统的时区；容器里通常是 UTC，要东八区就在启动时设 `TZ=Asia/Shanghai`（镜像里写 `ENV TZ=Asia/Shanghai`，systemd 的单元里写 `Environment=TZ=Asia/Shanghai`）。时区数据已经编进程序里，镜像里没有装 tzdata 也认。`TZ` 要写这种"洲/城市"的名字，写错了、写成 `CST-8` 都不报错、按 UTC 算；启动时日志里有一行"时区: …"，以它为准。
 - `core` 包的 `init()` 里调 `InitZapLog` 接上日志文件，这之前的日志只写控制台。配置里的 `LogDir`、`LogFileOnly` 要等 `main.go` 读完配置才生效，在那之前出的错（配置文件读不了、`LogDir` 用不了）写在默认的目录里，控制台也有。默认的目录本身用不了时，"日志目录 … 用不了"这一条只在控制台看得到，后面跟着的一行 write error 说的是同一件事。
 - 优雅退出尾声调用 `log.Close()` 关闭当前日志文件句柄并置位关闭标记，防止极端情况下晚到的并发协程重新打开磁盘文件句柄；如需重新启用文件写入（如单元测试重启日志），重新调用 `InitZapLog` 或 `SetDir` 会自动复位该标记。
+
+---
+
+## 模块化装配、类型安全扩展、缓存与迁移（v2.0）
+
+- **模块生命周期（`core/module.go`、`core/app.go`）**：业务模块实现极简 `Module` 接口（`Name() string`），并按需组合 `Initializer`、`RouteRegistrar`、`Starter`、`Stopper`、`MigrationProvider`，经 `app.Use(mods...)` 显式装配；`Boot` 按注册顺序执行 `Init` → `RegisterRoutes` → `Start`，优雅退出时在 `Tasks.Stop()` 之后按注册逆序无超时执行 `Stop`。
+- **类型安全扩展（`core/ext.go`）**：基于 `SysExtension` 提供泛型助手 `core.RegisterExt[T]`、`core.GetExt[T]`、`core.MustExt[T]`、`core.RangeExt[T]`，避免跨模块弱类型断言风险。
+- **最小键值缓存（`core/cache`）**：定义 `Store` 接口（`Get` / `Set` / `Delete` / `DeletePrefix`，`[]byte` 值语义）与泛型 `GetJSON`/`SetJSON`/`GetOrLoad` 助手；默认使用并发安全、有界（默认 10000 条）、惰性过期且不额外起协程的 `MemoryStore`，多活部署可经 `app.SetCache(redisStore)` 替换。
+- **命名空间 SQL 迁移（`core/pnmigrate`）**：底座与各业务模块通过 `embed.FS` 注册独立命名空间（如 `pnwind`、`demo_todo`），记录于 `db_sys_migrations`；`Up`/`Baseline` 持 PostgreSQL 咨询锁并执行 LF 归一化 SHA-256 校验和比对，提供 `Status`/`Up`/`Baseline` 三种操作与命令行入口 `PnWind migrate status|up|baseline`。
 
 ---
 

@@ -6,11 +6,12 @@
   "SysApiEnabled": true,
   "OpenDataDelete": false,
   "Debug": false,
-  "LoadRuters": [
+  "AutoMigrate": false,
+  "LoadRouters": [
     { "name": "web", "prefix": "/web" },
     { "name": "api", "prefix": "/api" }
   ],
-  "JwtSecret": "change-me",
+  "JwtSecret": "change-me-to-at-least-32-chars-random-secret",
   "dbs": {
     "db1": {
       "DBDriver": "postgres",
