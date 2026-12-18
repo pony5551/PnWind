@@ -5,17 +5,17 @@ package sysauth
 import (
 	"bytes"
 	"context"
-	"database/sql"
-	"database/sql/driver"
 	"encoding/json"
 	"errors"
-	"io"
+	"fmt"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/pony5551/PnWind/core/database"
 	"github.com/pony5551/PnWind/core/pncontext"
 	"github.com/pony5551/PnWind/syscore/logutils"
 	"github.com/pony5551/PnWind/syscore/service/authservice"
@@ -23,16 +23,18 @@ import (
 	sysmodels "github.com/pony5551/PnWind/sysmgr/models"
 
 	"github.com/gofiber/fiber/v3"
-	"github.com/jmoiron/sqlx"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 // -------------------------------------------------------------------------
-// 轻量隔离内存 SQL 驱动（通过 driver.Connector 按用例完全隔离状态，无全局共享与竞态）
+// 轻量隔离内存 pgx database.DB 桩（按用例独立实例，零全局状态，完整兼容 -race）
 // -------------------------------------------------------------------------
 
 type profileExecRecord struct {
 	query string
-	args  []driver.NamedValue
+	args  []any
 }
 
 type profileSQLState struct {
@@ -51,142 +53,190 @@ type profileSQLState struct {
 	txRolledBack int
 }
 
-type profileSQLConnector struct {
+type profileMockDB struct {
 	state *profileSQLState
 }
 
-func (c *profileSQLConnector) Connect(context.Context) (driver.Conn, error) {
-	return &profileSQLConn{state: c.state}, nil
+func (db *profileMockDB) Begin(ctx context.Context) (pgx.Tx, error) {
+	return db.BeginTx(ctx, pgx.TxOptions{})
 }
 
-func (c *profileSQLConnector) Driver() driver.Driver { return profileSQLDriver{} }
-
-type profileSQLDriver struct{}
-
-func (profileSQLDriver) Open(string) (driver.Conn, error) {
-	return nil, errors.New("unused: use sql.OpenDB with profileSQLConnector")
+func (db *profileMockDB) BeginTx(context.Context, pgx.TxOptions) (pgx.Tx, error) {
+	db.state.mu.Lock()
+	db.state.txBegun++
+	db.state.mu.Unlock()
+	return &profileMockTx{db: db}, nil
 }
 
-type profileSQLConn struct {
-	state *profileSQLState
+func (db *profileMockDB) SendBatch(context.Context, *pgx.Batch) pgx.BatchResults { return nil }
+func (db *profileMockDB) CopyFrom(context.Context, pgx.Identifier, []string, pgx.CopyFromSource) (int64, error) {
+	return 0, errors.New("unused")
 }
 
-func (c *profileSQLConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unused") }
-func (c *profileSQLConn) Close() error                        { return nil }
-
-func (c *profileSQLConn) Begin() (driver.Tx, error) {
-	return c.BeginTx(context.Background(), driver.TxOptions{})
-}
-
-func (c *profileSQLConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
-	c.state.mu.Lock()
-	c.state.txBegun++
-	c.state.mu.Unlock()
-	return &profileSQLTx{state: c.state}, nil
-}
-
-func (c *profileSQLConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
-	c.state.mu.Lock()
-	c.state.queryCount++
-	noRows := c.state.accountNoRows
-	qErr := c.state.accountQueryErr
-	authSrc := c.state.authSrc
-	pwd := c.state.storedPassword
-	c.state.mu.Unlock()
+func (db *profileMockDB) Query(_ context.Context, query string, _ ...any) (pgx.Rows, error) {
+	db.state.mu.Lock()
+	db.state.queryCount++
+	noRows := db.state.accountNoRows
+	qErr := db.state.accountQueryErr
+	authSrc := db.state.authSrc
+	pwd := db.state.storedPassword
+	db.state.mu.Unlock()
 
 	if qErr != nil {
 		return nil, qErr
 	}
 	if strings.Contains(query, "FROM db_sys_logopt") {
 		if strings.Contains(query, "COUNT(*)") {
-			return &profileSQLRows{cols: []string{"count"}, data: [][]driver.Value{{int64(1)}}}, nil
+			return &profileMockRows{cols: []string{"count"}, data: [][]any{{int64(1)}}, idx: -1}, nil
 		}
-		return &profileSQLRows{
+		return &profileMockRows{
 			cols: []string{"id", "type", "events", "details", "ip", "created_at"},
-			data: [][]driver.Value{{int64(101), "认证安全", "login", "管理员登录[成功]", "127.0.0.1", time.Unix(1_800_000_000, 0)}},
+			data: [][]any{{int64(101), "认证安全", "login", "管理员登录[成功]", "127.0.0.1", time.Unix(1_800_000_000, 0)}},
+			idx:  -1,
 		}, nil
 	}
 	if strings.Contains(query, "FROM db_sys_admin") {
 		if noRows {
-			return &profileSQLRows{cols: []string{"auth_src", "password"}}, nil
+			return &profileMockRows{cols: []string{"auth_src", "password"}, idx: -1}, nil
 		}
-		return &profileSQLRows{
+		return &profileMockRows{
 			cols: []string{"auth_src", "password"},
-			data: [][]driver.Value{{authSrc, pwd}},
+			data: [][]any{{authSrc, pwd}},
+			idx:  -1,
 		}, nil
 	}
-	return &profileSQLRows{cols: []string{"v"}}, nil
+	return &profileMockRows{cols: []string{"v"}, idx: -1}, nil
 }
 
-func (c *profileSQLConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
-	c.state.mu.Lock()
-	c.state.execs = append(c.state.execs, profileExecRecord{
+func (db *profileMockDB) QueryRow(ctx context.Context, query string, args ...any) pgx.Row {
+	rows, err := db.Query(ctx, query, args...)
+	if err != nil {
+		return profileMockErrRow{err: err}
+	}
+	return &profileMockSingleRow{rows: rows}
+}
+
+func (db *profileMockDB) Exec(_ context.Context, query string, args ...any) (pgconn.CommandTag, error) {
+	db.state.mu.Lock()
+	db.state.execs = append(db.state.execs, profileExecRecord{
 		query: query,
-		args:  append([]driver.NamedValue(nil), args...),
+		args:  append([]any(nil), args...),
 	})
-	rowsAffected := c.state.updateRowsAffected
-	delErr := c.state.trustedDeleteErr
-	c.state.mu.Unlock()
+	rowsAffected := db.state.updateRowsAffected
+	delErr := db.state.trustedDeleteErr
+	db.state.mu.Unlock()
 
 	if strings.Contains(query, "DELETE FROM db_sys_trusted") {
 		if delErr != nil {
-			return nil, delErr
+			return pgconn.CommandTag{}, delErr
 		}
-		return driver.RowsAffected(1), nil
+		return pgconn.NewCommandTag("DELETE 1"), nil
 	}
 	if strings.Contains(query, "UPDATE db_sys_admin") {
-		return driver.RowsAffected(rowsAffected), nil
+		return pgconn.NewCommandTag(fmt.Sprintf("UPDATE %d", rowsAffected)), nil
 	}
-	return driver.RowsAffected(1), nil
+	return pgconn.NewCommandTag("OK 1"), nil
 }
 
-type profileSQLTx struct {
-	state *profileSQLState
-}
+type profileMockTx struct{ db *profileMockDB }
 
-func (t *profileSQLTx) Commit() error {
-	t.state.mu.Lock()
-	t.state.txCommitted++
-	t.state.mu.Unlock()
+func (t *profileMockTx) Begin(context.Context) (pgx.Tx, error)                  { return t, nil }
+func (t *profileMockTx) SendBatch(context.Context, *pgx.Batch) pgx.BatchResults { return nil }
+func (t *profileMockTx) LargeObjects() pgx.LargeObjects                         { return pgx.LargeObjects{} }
+func (t *profileMockTx) Conn() *pgx.Conn                                        { return nil }
+func (t *profileMockTx) CopyFrom(context.Context, pgx.Identifier, []string, pgx.CopyFromSource) (int64, error) {
+	return 0, errors.New("unused")
+}
+func (t *profileMockTx) Prepare(context.Context, string, string) (*pgconn.StatementDescription, error) {
+	return nil, errors.New("unused")
+}
+func (t *profileMockTx) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	return t.db.Exec(ctx, sql, args...)
+}
+func (t *profileMockTx) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	return t.db.Query(ctx, sql, args...)
+}
+func (t *profileMockTx) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	return t.db.QueryRow(ctx, sql, args...)
+}
+func (t *profileMockTx) Commit(context.Context) error {
+	t.db.state.mu.Lock()
+	t.db.state.txCommitted++
+	t.db.state.mu.Unlock()
+	return nil
+}
+func (t *profileMockTx) Rollback(context.Context) error {
+	t.db.state.mu.Lock()
+	t.db.state.txRolledBack++
+	t.db.state.mu.Unlock()
 	return nil
 }
 
-func (t *profileSQLTx) Rollback() error {
-	t.state.mu.Lock()
-	t.state.txRolledBack++
-	t.state.mu.Unlock()
-	return nil
+type profileMockErrRow struct{ err error }
+
+func (r profileMockErrRow) Scan(...any) error { return r.err }
+
+type profileMockSingleRow struct{ rows pgx.Rows }
+
+func (r *profileMockSingleRow) Scan(dest ...any) error {
+	defer r.rows.Close()
+	if !r.rows.Next() {
+		return pgx.ErrNoRows
+	}
+	return r.rows.Scan(dest...)
 }
 
-type profileSQLRows struct {
+type profileMockRows struct {
 	cols []string
-	data [][]driver.Value
+	data [][]any
 	idx  int
 }
 
-func (r *profileSQLRows) Columns() []string { return r.cols }
-func (r *profileSQLRows) Close() error      { return nil }
-func (r *profileSQLRows) Next(dest []driver.Value) error {
-	if r.idx >= len(r.data) {
-		return io.EOF
+func (r *profileMockRows) Close()                        {}
+func (r *profileMockRows) Err() error                    { return nil }
+func (r *profileMockRows) CommandTag() pgconn.CommandTag { return pgconn.CommandTag{} }
+func (r *profileMockRows) Conn() *pgx.Conn               { return nil }
+func (r *profileMockRows) TypeMap() *pgtype.Map          { return nil }
+func (r *profileMockRows) RawValues() [][]byte           { return nil }
+func (r *profileMockRows) FieldDescriptions() []pgconn.FieldDescription {
+	fds := make([]pgconn.FieldDescription, len(r.cols))
+	for i, c := range r.cols {
+		fds[i] = pgconn.FieldDescription{Name: c}
 	}
-	copy(dest, r.data[r.idx])
+	return fds
+}
+func (r *profileMockRows) Next() bool {
 	r.idx++
+	return r.idx < len(r.data)
+}
+func (r *profileMockRows) Scan(dest ...any) error {
+	row := r.data[r.idx]
+	for i, d := range dest {
+		if i >= len(row) || row[i] == nil {
+			continue
+		}
+		rv := reflect.ValueOf(d).Elem()
+		vv := reflect.ValueOf(row[i])
+		if vv.Type().AssignableTo(rv.Type()) {
+			rv.Set(vv)
+		} else if vv.Type().ConvertibleTo(rv.Type()) {
+			rv.Set(vv.Convert(rv.Type()))
+		}
+	}
 	return nil
 }
+func (r *profileMockRows) Values() ([]any, error) { return r.data[r.idx], nil }
 
-func openProfileTestDB(t *testing.T, st *profileSQLState) (*sqlx.DB, *profileSQLState) {
+func openProfileTestDB(t *testing.T, st *profileSQLState) (database.DB, *profileSQLState) {
 	t.Helper()
 	if st == nil {
 		st = &profileSQLState{}
 	}
-	rawDB := sql.OpenDB(&profileSQLConnector{state: st})
-	t.Cleanup(func() { _ = rawDB.Close() })
-	return sqlx.NewDb(rawDB, "postgres"), st
+	return &profileMockDB{state: st}, st
 }
 
 // callProfileAct 通过真实 Fiber 路由与 utils.ErrorHandler 调用 ProfileCont 的指定处理方法并解码统一响应体。
-func callProfileAct(t *testing.T, db *sqlx.DB, tok pncontext.TokenInfo, fn func(*ProfileCont, *pncontext.PnContext) error, body string) pncontext.Resp {
+func callProfileAct(t *testing.T, db database.DB, tok pncontext.TokenInfo, fn func(*ProfileCont, *pncontext.PnContext) error, body string) pncontext.Resp {
 	t.Helper()
 	cont := &ProfileCont{}
 	app := fiber.New(fiber.Config{ErrorHandler: utils.ErrorHandler})
@@ -217,7 +267,7 @@ func callProfileAct(t *testing.T, db *sqlx.DB, tok pncontext.TokenInfo, fn func(
 }
 
 // callProfilePassword 通过真实 Fiber 路由与 utils.ErrorHandler 调用 ProfileCont.Page_password 并解码统一响应体。
-func callProfilePassword(t *testing.T, db *sqlx.DB, tok pncontext.TokenInfo, body string) pncontext.Resp {
+func callProfilePassword(t *testing.T, db database.DB, tok pncontext.TokenInfo, body string) pncontext.Resp {
 	return callProfileAct(t, db, tok, (*ProfileCont).Page_password, body)
 }
 
@@ -530,25 +580,25 @@ func TestProfilePasswordLoginPwdOnly(t *testing.T) {
 			if len(upd.args) != 4 {
 				t.Fatalf("期望 4 个 SQL 绑定参数，实际 %d", len(upd.args))
 			}
-			s1, ok1 := upd.args[0].Value.(string)
+			s1, ok1 := upd.args[0].(string)
 			if !ok1 || !utils.IsBcryptHash(s1) {
-				t.Fatalf("$1 应为 bcrypt 摘要，实际 %#v", upd.args[0].Value)
+				t.Fatalf("$1 应为 bcrypt 摘要，实际 %#v", upd.args[0])
 			}
 			if verified, _ := utils.VerifyPassword(s1, testNewMD5); !verified {
 				t.Fatal("$1 bcrypt 摘要与提交的新登录密码不匹配")
 			}
-			if s2, ok2 := upd.args[1].Value.(string); !ok2 || s2 != "" {
-				t.Fatalf("仅改登录密码时 $2 应为空串，实际 %#v", upd.args[1].Value)
+			if s2, ok2 := upd.args[1].(string); !ok2 || s2 != "" {
+				t.Fatalf("仅改登录密码时 $2 应为空串，实际 %#v", upd.args[1])
 			}
-			if s3, ok3 := upd.args[2].Value.(string); !ok3 || s3 != tc.uid {
-				t.Fatalf("$3 user_id 不匹配: %#v", upd.args[2].Value)
+			if s3, ok3 := upd.args[2].(string); !ok3 || s3 != tc.uid {
+				t.Fatalf("$3 user_id 不匹配: %#v", upd.args[2])
 			}
-			if s4, ok4 := upd.args[3].Value.(string); !ok4 || s4 != tc.storedPwd {
-				t.Fatalf("$4 CAS 原密码摘要不匹配: %#v", upd.args[3].Value)
+			if s4, ok4 := upd.args[3].(string); !ok4 || s4 != tc.storedPwd {
+				t.Fatalf("$4 CAS 原密码摘要不匹配: %#v", upd.args[3])
 			}
 
 			del := findExecContaining(t, st.execs, "DELETE FROM db_sys_trusted")
-			if len(del.args) != 1 || del.args[0].Value != tc.uid {
+			if len(del.args) != 1 || del.args[0] != tc.uid {
 				t.Fatalf("清理受信浏览器参数不匹配: %#v", del.args)
 			}
 			if hasExecContaining(st.execs, "db_sys_tokenlist") {
@@ -580,12 +630,12 @@ func TestProfilePasswordSecondaryPwdOnly(t *testing.T) {
 	if len(upd.args) != 4 {
 		t.Fatalf("期望 4 个 SQL 绑定参数，实际 %d", len(upd.args))
 	}
-	if s1, ok1 := upd.args[0].Value.(string); !ok1 || s1 != "" {
-		t.Fatalf("仅改二次密码时 $1 应为空串以保留 must_change_pwd，实际 %#v", upd.args[0].Value)
+	if s1, ok1 := upd.args[0].(string); !ok1 || s1 != "" {
+		t.Fatalf("仅改二次密码时 $1 应为空串以保留 must_change_pwd，实际 %#v", upd.args[0])
 	}
-	s2, ok2 := upd.args[1].Value.(string)
+	s2, ok2 := upd.args[1].(string)
 	if !ok2 || !utils.IsBcryptHash(s2) {
-		t.Fatalf("仅改二次密码时 $2 应为 bcrypt 摘要，实际 %#v", upd.args[1].Value)
+		t.Fatalf("仅改二次密码时 $2 应为 bcrypt 摘要，实际 %#v", upd.args[1])
 	}
 	if verified, _ := utils.VerifyPassword(s2, testNew2MD5); !verified {
 		t.Fatal("$2 bcrypt 摘要与提交的新二次密码不匹配")
@@ -617,8 +667,8 @@ func TestProfilePasswordBothPasswords(t *testing.T) {
 		t.Fatalf("同时修改双密码期望成功，实际 code=%d msg=%q", res.Code, res.Message)
 	}
 	upd := findExecContaining(t, st.execs, "UPDATE db_sys_admin")
-	s1, _ := upd.args[0].Value.(string)
-	s2, _ := upd.args[1].Value.(string)
+	s1, _ := upd.args[0].(string)
+	s2, _ := upd.args[1].(string)
 	if !utils.IsBcryptHash(s1) || !utils.IsBcryptHash(s2) {
 		t.Fatalf("双密码均应以 bcrypt 落库: $1=%q $2=%q", s1, s2)
 	}
@@ -732,7 +782,7 @@ func TestProfileEditAvatarAndLogs(t *testing.T) {
 		t.Fatalf("管理员 edit 期望成功，实际 code=%d msg=%q", resEdit.Code, resEdit.Message)
 	}
 	updEdit := findExecContaining(t, st.execs, "SET real_name=$1, remark=$2")
-	if len(updEdit.args) != 3 || updEdit.args[0].Value != "运维主管" || updEdit.args[1].Value != "负责华东机房" || updEdit.args[2].Value != "u_admin" {
+	if len(updEdit.args) != 3 || updEdit.args[0] != "运维主管" || updEdit.args[1] != "负责华东机房" || updEdit.args[2] != "u_admin" {
 		t.Fatalf("管理员 edit SQL 参数异常: %#v", updEdit.args)
 	}
 
@@ -746,7 +796,7 @@ func TestProfileEditAvatarAndLogs(t *testing.T) {
 		t.Fatalf("合法 PNG 头像更新期望成功，实际 code=%d msg=%q", okAvatar.Code, okAvatar.Message)
 	}
 	updAvatar := findExecContaining(t, st.execs, "SET avatar=$1")
-	if len(updAvatar.args) != 2 || updAvatar.args[1].Value != "u_admin" {
+	if len(updAvatar.args) != 2 || updAvatar.args[1] != "u_admin" {
 		t.Fatalf("管理员 setavatar SQL 参数异常: %#v", updAvatar.args)
 	}
 

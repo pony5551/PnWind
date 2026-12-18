@@ -10,15 +10,15 @@ import (
 	"sync/atomic"
 	"time"
 
-	authmodels "github.com/pony5551/PnWind/sysauth/models"
-
-	"github.com/jmoiron/sqlx"
+	"github.com/pony5551/PnWind/core/clustersync"
+	"github.com/pony5551/PnWind/core/database"
+	authmodels "github.com/pony5551/PnWind/syscore/models"
 )
 
 const menuAuthCacheTTL = 30 * time.Second
 
 type menuAuthSnapshot struct {
-	db       *sqlx.DB
+	db       database.Querier
 	items    map[string]authmodels.SysMenuAuth
 	loadedAt time.Time
 }
@@ -31,16 +31,30 @@ var (
 	menuAuthLoader = loadMenuAuthFromDB
 )
 
-// InvalidateMenuAuthCache 主动失效按钮权限元数据缓存。
-// 菜单表发生新增、修改、删除后调用，确保按钮权限与操作日志开关变更立即在鉴权热路径生效。
-func InvalidateMenuAuthCache() {
+func init() {
+	clustersync.SubscribeDefault(func(ev clustersync.Event) {
+		if ev.Topic == clustersync.TopicMenuChanged || ev.Topic == clustersync.TopicReconnect {
+			invalidateMenuAuthLocal()
+		}
+	})
+}
+
+func invalidateMenuAuthLocal() {
 	menuAuthGen.Add(1)
 	menuAuthCache.Store(nil)
 }
 
+// InvalidateMenuAuthCache 主动失效按钮权限元数据缓存（本机 0ms 失效并经集群同步总线广播至其他节点）。
+// 菜单表发生新增、修改、删除后调用，确保按钮权限与操作日志开关变更立即在鉴权热路径生效。
+func InvalidateMenuAuthCache() {
+	_ = clustersync.PublishDefault(context.Background(), clustersync.Event{
+		Topic: clustersync.TopicMenuChanged,
+	})
+}
+
 // lookupMenuAuth 查询指定 pageAct（如 m_sysdept:add）对应的按钮权限元数据。
 // 优先命中进程内无锁只读快照（TTL 30 秒），未命中或过期时单飞回源加载全量按钮行并构建新快照。
-func lookupMenuAuth(ctx context.Context, db *sqlx.DB, pageAct string) (authmodels.SysMenuAuth, bool, error) {
+func lookupMenuAuth(ctx context.Context, db database.Querier, pageAct string) (authmodels.SysMenuAuth, bool, error) {
 	now := menuAuthNowFn()
 	if snap := menuAuthCache.Load(); snap != nil && snap.db == db && now.Sub(snap.loadedAt) < menuAuthCacheTTL {
 		item, ok := snap.items[pageAct]
@@ -75,9 +89,8 @@ func lookupMenuAuth(ctx context.Context, db *sqlx.DB, pageAct string) (authmodel
 }
 
 // loadMenuAuthFromDB 一次性加载全部按钮行（menu_type=3）及其上级页面标题与路径，用于构建只读快照。
-func loadMenuAuthFromDB(ctx context.Context, db *sqlx.DB) (map[string]authmodels.SysMenuAuth, error) {
-	var rows []authmodels.SysMenuAuth
-	err := db.SelectContext(ctx, &rows, `SELECT p.id, p.menu_class, p.title, p.name AS pageact, m.title AS menutitle, m.path AS menupath, p.loged
+func loadMenuAuthFromDB(ctx context.Context, db database.Querier) (map[string]authmodels.SysMenuAuth, error) {
+	rows, err := database.Select[authmodels.SysMenuAuth](ctx, db, `SELECT p.id, p.menu_class, p.title, p.name AS pageact, m.title AS menutitle, m.path AS menupath, p.loged
 		FROM db_sys_menus p INNER JOIN db_sys_menus m ON (p.parent_id = m.id)
 		WHERE p.menu_type = 3`)
 	if err != nil {

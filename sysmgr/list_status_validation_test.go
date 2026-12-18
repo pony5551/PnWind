@@ -5,10 +5,9 @@ package sysmgr
 import (
 	"bytes"
 	"context"
-	"database/sql"
-	"database/sql/driver"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -16,19 +15,20 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pony5551/PnWind/core/database"
 	"github.com/pony5551/PnWind/core/pncontext"
 	"github.com/pony5551/PnWind/core/validation"
 	"github.com/pony5551/PnWind/syscore/utils"
 	"github.com/pony5551/PnWind/sysmgr/models"
 
 	"github.com/gofiber/fiber/v3"
-	"github.com/jmoiron/sqlx"
+	"github.com/jackc/pgx/v5"
 )
 
 // listQueryCall 记录模拟数据库捕获到的单条查询语句及其绑定参数。
 type listQueryCall struct {
 	query string
-	args  []driver.NamedValue
+	args  []any
 }
 
 // listSQLState 隔离记录单次用例期间的所有 SQL 查询调用，支持并发安全读取。
@@ -37,9 +37,8 @@ type listSQLState struct {
 	calls []listQueryCall
 }
 
-func (s *listSQLState) record(query string, args []driver.NamedValue) {
-	copied := make([]driver.NamedValue, len(args))
-	copy(copied, args)
+func (s *listSQLState) record(query string, args []any) {
+	copied := append([]any(nil), args...)
 	s.mu.Lock()
 	s.calls = append(s.calls, listQueryCall{query: query, args: copied})
 	s.mu.Unlock()
@@ -53,66 +52,25 @@ func (s *listSQLState) snapshot() []listQueryCall {
 	return out
 }
 
-type listSQLConnector struct{ state *listSQLState }
-
-func (c *listSQLConnector) Connect(context.Context) (driver.Conn, error) {
-	return &listSQLConn{state: c.state}, nil
-}
-
-func (c *listSQLConnector) Driver() driver.Driver { return listSQLDriver{} }
-
-type listSQLDriver struct{}
-
-func (listSQLDriver) Open(string) (driver.Conn, error) {
-	return nil, errors.New("unused: use sql.OpenDB with listSQLConnector")
-}
-
-type listSQLConn struct{ state *listSQLState }
-
-func (c *listSQLConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unused") }
-func (c *listSQLConn) Close() error                        { return nil }
-func (c *listSQLConn) Begin() (driver.Tx, error)           { return nil, errors.New("unused") }
-
-func (c *listSQLConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
-	c.state.record(query, args)
-	if strings.Contains(query, "SELECT COUNT(*)") {
-		return &listSQLRows{
-			cols: []string{"count"},
-			data: [][]driver.Value{{int64(0)}},
-		}, nil
-	}
-	return &listSQLRows{cols: []string{"id"}}, nil
-}
-
-type listSQLRows struct {
-	cols []string
-	data [][]driver.Value
-	idx  int
-}
-
-func (r *listSQLRows) Columns() []string { return r.cols }
-func (r *listSQLRows) Close() error      { return nil }
-func (r *listSQLRows) Next(dest []driver.Value) error {
-	if r.idx >= len(r.data) {
-		return io.EOF
-	}
-	copy(dest, r.data[r.idx])
-	r.idx++
-	return nil
-}
-
-func openListValidationDB(t *testing.T) (*sqlx.DB, *listSQLState) {
+func openListValidationDB(t *testing.T) (database.DB, *listSQLState) {
 	t.Helper()
 	st := &listSQLState{}
-	rawDB := sql.OpenDB(&listSQLConnector{state: st})
-	t.Cleanup(func() { _ = rawDB.Close() })
-	return sqlx.NewDb(rawDB, "postgres"), st
+	db := &mockPgxDB{
+		queryFn: func(_ context.Context, query string, args ...any) (pgx.Rows, error) {
+			st.record(query, args)
+			if strings.Contains(query, "SELECT COUNT(*)") {
+				return newMockRows([]string{"count"}, []any{int64(0)}), nil
+			}
+			return newMockRows([]string{"id"}), nil
+		},
+	}
+	return db, st
 }
 
 // callListEndpoint 通过真实 Fiber 路由与 utils.ErrorHandler 触发目标列表处理器，返回解码后的统一响应。
 func callListEndpoint(
 	t *testing.T,
-	db *sqlx.DB,
+	db database.DB,
 	handler func(*pncontext.PnContext) error,
 	body string,
 ) pncontext.Resp {
@@ -268,7 +226,11 @@ func TestListControllersStatusGuard(t *testing.T) {
 							hasStatusFilter = true
 						}
 						for _, arg := range c.args {
-							if s, ok := arg.Value.(string); ok && s == tc.wantFilter {
+							if named, ok := arg.(pgx.NamedArgs); ok {
+								if v, exists := named["status"]; exists && fmt.Sprint(v) == tc.wantFilter {
+									hasStatusArg = true
+								}
+							} else if fmt.Sprint(arg) == tc.wantFilter {
 								hasStatusArg = true
 							}
 						}

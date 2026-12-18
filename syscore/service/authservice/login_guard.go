@@ -94,35 +94,23 @@ func AdminPwdTake(userID string) bool { return adminPwdGuard.take(userID, time.N
 func AdminPwdReset(userID string) { adminPwdGuard.reset(userID) }
 
 // failGuard 一张有界失败计数表：一个键 window 里错满 max 次，之后 lock 这么久里这个键一律不让试。
-// 内部通过两条侵入式双向链表维护插入/活跃顺序：
-//   - unlockedHead/unlockedTail：尚未触发锁定的活跃键（头部为最久未活跃项，满表时最先淘汰）；
-//   - lockedHead/lockedTail：处于锁定保护态的键（头部为最早到期项，防止正常未锁洪泛把已锁攻击目标挤出）。
+// 内部嵌入泛型 dualLRU[failItem] 维护普通/锁定两条侵入式双向链表，实现 O(1) 满表淘汰与增量过期清理。
 type failGuard struct {
 	max    int
 	window time.Duration
 	lock   time.Duration
 	limit  int
 
-	mu           sync.Mutex
-	m            map[string]*failItem
-	unlockedHead *failItem
-	unlockedTail *failItem
-	lockedHead   *failItem
-	lockedTail   *failItem
-	warned       time.Time // 上一次因为表满触发淘汰记日志的时刻
+	mu sync.Mutex
+	dualLRU[failItem]
+	warned time.Time // 上一次因为表满触发淘汰记日志的时刻
 }
 
 type failItem struct {
-	key      string
 	fails    int       // 这一轮错了几次
 	since    time.Time // 这一轮第一次错的时刻；零值是这一轮还没错过
 	locked   time.Time // 锁到这个时刻；过了就是没锁
 	lastSeen time.Time // 最近一次记录失败的时刻
-
-	prev     *failItem
-	next     *failItem
-	inLocked bool // 当前所在链表：false=未锁定链表，true=锁定保护链表
-	linked   bool // 是否已挂入任一条链表
 }
 
 // idle 这一项已经不起作用、可以清掉了：这一轮的窗口过了，也没锁着。调用方须持有 g.mu。
@@ -130,75 +118,19 @@ func (g *failGuard) idle(it *failItem, now time.Time) bool {
 	return !now.Before(it.since.Add(g.window)) && !now.Before(it.locked)
 }
 
-// unlinkLocked 将条目从当前所在双向链表摘除。调用方须持有 g.mu。
-func (g *failGuard) unlinkLocked(it *failItem) {
-	if !it.linked {
-		return
-	}
-	var head, tail **failItem
-	if it.inLocked {
-		head, tail = &g.lockedHead, &g.lockedTail
-	} else {
-		head, tail = &g.unlockedHead, &g.unlockedTail
-	}
-	if it.prev != nil {
-		it.prev.next = it.next
-	} else {
-		*head = it.next
-	}
-	if it.next != nil {
-		it.next.prev = it.prev
-	} else {
-		*tail = it.prev
-	}
-	it.prev, it.next = nil, nil
-	it.linked = false
-}
-
-// pushTailLocked 将条目挂到指定链表尾部（最新位置）。若原本已在链表中则先摘除。调用方须持有 g.mu。
-func (g *failGuard) pushTailLocked(it *failItem, locked bool) {
-	if it.linked {
-		g.unlinkLocked(it)
-	}
-	var head, tail **failItem
-	if locked {
-		head, tail = &g.lockedHead, &g.lockedTail
-	} else {
-		head, tail = &g.unlockedHead, &g.unlockedTail
-	}
-	it.inLocked = locked
-	it.prev = *tail
-	it.next = nil
-	if *tail != nil {
-		(*tail).next = it
-	} else {
-		*head = it
-	}
-	*tail = it
-	it.linked = true
-}
-
-// deleteEntryLocked 从链表与哈希表中同步移除条目。调用方须持有 g.mu。
-func (g *failGuard) deleteEntryLocked(it *failItem) {
-	g.unlinkLocked(it)
-	delete(g.m, it.key)
-}
-
 // reapExpiredHeadsLocked 按 O(1) 步长从两条链表头部清理已过期失效的条目，避免满表或常态下持锁全表 O(N) 扫描。
 // 调用方须持有 g.mu。
 func (g *failGuard) reapExpiredHeadsLocked(now time.Time, maxSteps int) {
-	for steps := 0; steps < maxSteps && g.unlockedHead != nil; steps++ {
-		if !g.idle(g.unlockedHead, now) {
-			break
+	g.reapRegularHead(maxSteps, func(it *failItem) bool {
+		return g.idle(it, now)
+	})
+	g.reapProtectHead(maxSteps, func(n *dualNode[failItem]) bool {
+		if !g.idle(&n.val, now) {
+			return false
 		}
-		g.deleteEntryLocked(g.unlockedHead)
-	}
-	for steps := 0; steps < maxSteps && g.lockedHead != nil; steps++ {
-		if !g.idle(g.lockedHead, now) {
-			break
-		}
-		g.deleteEntryLocked(g.lockedHead)
-	}
+		g.remove(n)
+		return true
+	})
 }
 
 // evictOneLocked 在表达到 limit 容量上限时腾出至少 1 个空位：
@@ -209,14 +141,10 @@ func (g *failGuard) reapExpiredHeadsLocked(now time.Time, maxSteps int) {
 // 调用方须持有 g.mu。
 func (g *failGuard) evictOneLocked(now time.Time) {
 	g.reapExpiredHeadsLocked(now, failGuardReapSteps)
-	if len(g.m) < g.limit {
+	if g.len() < g.limit {
 		return
 	}
-	if g.unlockedHead != nil {
-		g.deleteEntryLocked(g.unlockedHead)
-	} else if g.lockedHead != nil {
-		g.deleteEntryLocked(g.lockedHead)
-	}
+	g.evictOldest(nil)
 	if now.Sub(g.warned) >= time.Minute {
 		g.warned = now
 		log.Warnf("登录失败次数的计数表达到容量上限（%d 项），已按优先保护锁定项策略淘汰最老条目", g.limit)
@@ -227,15 +155,15 @@ func (g *failGuard) evictOneLocked(now time.Time) {
 func (g *failGuard) blocked(key string, now time.Time) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	it, ok := g.m[key]
+	n, ok := g.get(key)
 	if !ok {
 		return false
 	}
-	if now.Before(it.locked) {
+	if now.Before(n.val.locked) {
 		return true
 	}
-	if g.idle(it, now) {
-		g.deleteEntryLocked(it)
+	if g.idle(&n.val, now) {
+		g.remove(n)
 	}
 	return false
 }
@@ -249,32 +177,28 @@ func (g *failGuard) take(key string, now time.Time) bool {
 	// 每次少量探查头部过期项（O(1)），无高昂全表扫描
 	g.reapExpiredHeadsLocked(now, 2)
 
-	it, found := g.m[key]
+	n, found := g.get(key)
 	if found {
-		if now.Before(it.locked) {
+		if now.Before(n.val.locked) {
 			return false
 		}
-		if !now.Before(it.since.Add(g.window)) {
-			it.fails, it.since, it.locked = 0, now, time.Time{} // 上一轮的窗口过了（或者锁定刚到期），从这一次重新算
+		if !now.Before(n.val.since.Add(g.window)) {
+			n.val.fails, n.val.since, n.val.locked = 0, now, time.Time{} // 上一轮的窗口过了（或者锁定刚到期），从这一次重新算
 		}
 	} else {
-		if g.limit > 0 && len(g.m) >= g.limit {
+		if g.limit > 0 && g.len() >= g.limit {
 			g.evictOneLocked(now)
 		}
-		if g.m == nil {
-			g.m = map[string]*failItem{}
-		}
-		it = &failItem{key: key, since: now}
-		g.m[key] = it
+		n = g.putNew(key, failItem{since: now})
 	}
-	it.fails++
-	it.lastSeen = now
-	if it.fails >= g.max {
-		it.locked = now.Add(g.lock)
-		it.fails, it.since = 0, time.Time{} // 锁过之后重新算
-		g.pushTailLocked(it, true)
+	n.val.fails++
+	n.val.lastSeen = now
+	if n.val.fails >= g.max {
+		n.val.locked = now.Add(g.lock)
+		n.val.fails, n.val.since = 0, time.Time{} // 锁过之后重新算
+		g.pushTail(n, true)
 	} else {
-		g.pushTailLocked(it, false)
+		g.pushTail(n, false)
 	}
 	return true
 }
@@ -283,8 +207,8 @@ func (g *failGuard) take(key string, now time.Time) bool {
 func (g *failGuard) reset(key string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if it, ok := g.m[key]; ok {
-		g.deleteEntryLocked(it)
+	if n, ok := g.get(key); ok {
+		g.remove(n)
 	}
 }
 

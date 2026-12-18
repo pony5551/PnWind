@@ -2,21 +2,18 @@ package sysmgr
 
 import (
 	"context"
-	"database/sql"
-	"errors"
 	"slices"
 	"strings"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/pony5551/PnWind/core/database"
 	"github.com/pony5551/PnWind/core/pageservice"
 	"github.com/pony5551/PnWind/core/pncontext"
 	log "github.com/pony5551/PnWind/core/pnlogrus"
-	"github.com/pony5551/PnWind/core/util"
 	"github.com/pony5551/PnWind/syscore/middleware"
 	"github.com/pony5551/PnWind/syscore/utils"
 	"github.com/pony5551/PnWind/sysmgr/models"
-
-	"github.com/jmoiron/sqlx"
 )
 
 const superAdminDefaultPwdNotice = "安全警告：超级管理员仍在使用初始默认密码，请尽快修改密码！"
@@ -34,12 +31,11 @@ func (c *SysMenusService) SuperAdminSecurityNotice(pnctx *pncontext.PnContext) s
 	}
 	ctx, cancel := pnctx.DBContext()
 	defer cancel()
-	var mustChangePwd bool
-	err := pnctx.DB.GetContext(ctx, &mustChangePwd,
+	mustChangePwd, err := database.GetScalar[bool](ctx, pnctx.DB,
 		"SELECT must_change_pwd FROM db_sys_admin WHERE user_id=$1 AND deleted_at IS NULL LIMIT 1",
 		utils.SuperAdminUserID)
 	if err != nil {
-		if !errors.Is(err, sql.ErrNoRows) {
+		if !database.IsNoRows(err) {
 			log.Warnln("查询超级管理员初始密码安全状态失败:", err)
 		}
 		return ""
@@ -63,8 +59,16 @@ type SysMenusListItemMate map[string]interface{}
 func (c *SysMenusService) IntoTempMenu(pnctx *pncontext.PnContext, menusData *[]models.SysMenus, menuClass int16) (err error) {
 	ctx, cancel := pnctx.DBContext()
 	defer cancel()
-	strSQL := "select * from db_sys_menus where ($1 < 0 or menu_class = $1) order by parent_id asc, rank asc limit 10000"
-	return pnctx.DB.SelectContext(ctx, menusData, strSQL, menuClass)
+	strSQL := `SELECT id, menu_class, menu_type, parent_id, title, name, path, component, rank, redirect,
+		icon, extra_icon, enter_transition, leave_transition, active_path, auths, frame_src,
+		frame_loading, keep_alive, hidden_tag, fixed_tag, show_link, show_parent, loged, created_at, updated_at
+		FROM db_sys_menus WHERE ($1 < 0 OR menu_class = $1) ORDER BY parent_id ASC, rank ASC LIMIT 10000`
+	rows, err := database.Select[models.SysMenus](ctx, pnctx.DB, strSQL, menuClass)
+	if err != nil {
+		return err
+	}
+	*menusData = rows
+	return nil
 }
 
 // buildMenuParentIndex 按 parent_id 建立 O(N) 邻接索引，保留 menusData 原有的 rank 顺序。
@@ -301,9 +305,8 @@ func (c *SysMenusService) fixClass(ctx context.Context, q utils.TreeQuerier, dat
 	if dataForm.ParentId == 0 {
 		return nil
 	}
-	var class int16
-	err := q.GetContext(ctx, &class, "select menu_class from db_sys_menus where id=$1", dataForm.ParentId)
-	if errors.Is(err, sql.ErrNoRows) {
+	class, err := database.GetScalar[int16](ctx, q, "select menu_class from db_sys_menus where id=$1", dataForm.ParentId)
+	if database.IsNoRows(err) {
 		return nil
 	}
 	if err != nil {
@@ -322,9 +325,8 @@ func (c *SysMenusService) validateTabMenu(ctx context.Context, q utils.TreeQueri
 		if dataForm.ParentId <= 0 {
 			return pncontext.NewError(utils.Resp_code_paramParsel20002, "Tab菜单必须指定上级菜单")
 		}
-		var parentType int16
-		err := q.GetContext(ctx, &parentType, "SELECT menu_type FROM db_sys_menus WHERE id=$1", dataForm.ParentId)
-		if errors.Is(err, sql.ErrNoRows) {
+		parentType, err := database.GetScalar[int16](ctx, q, "SELECT menu_type FROM db_sys_menus WHERE id=$1", dataForm.ParentId)
+		if database.IsNoRows(err) {
 			return pncontext.NewError(utils.Resp_code_paramParsel20002, "上级菜单不存在")
 		}
 		if err != nil {
@@ -334,8 +336,7 @@ func (c *SysMenusService) validateTabMenu(ctx context.Context, q utils.TreeQueri
 			return pncontext.NewError(utils.Resp_code_paramParsel20002, "Tab菜单的上级只能是普通菜单")
 		}
 		if isUpdate {
-			var hasSubMenu bool
-			err := q.GetContext(ctx, &hasSubMenu,
+			hasSubMenu, err := database.GetScalar[bool](ctx, q,
 				"SELECT EXISTS (SELECT 1 FROM db_sys_menus WHERE parent_id=$1 AND menu_type<>$2)",
 				dataForm.Id, models.MenuTypeButton)
 			if err != nil {
@@ -349,9 +350,8 @@ func (c *SysMenusService) validateTabMenu(ctx context.Context, q utils.TreeQueri
 	}
 
 	if dataForm.MenuType != models.MenuTypeButton && dataForm.ParentId > 0 {
-		var parentType int16
-		err := q.GetContext(ctx, &parentType, "SELECT menu_type FROM db_sys_menus WHERE id=$1", dataForm.ParentId)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		parentType, err := database.GetScalar[int16](ctx, q, "SELECT menu_type FROM db_sys_menus WHERE id=$1", dataForm.ParentId)
+		if err != nil && !database.IsNoRows(err) {
 			return err
 		}
 		if err == nil && parentType == models.MenuTypeTab {
@@ -371,21 +371,26 @@ func (c *SysMenusService) Insert(pnctx *pncontext.PnContext, dataForm *models.Me
 	if err = c.fixClass(ctx, pnctx.DB, dataForm); err != nil {
 		return err
 	}
-	sqlStr := `
-INSERT INTO db_sys_menus (
-  menu_class, menu_type, parent_id, title, name, path, component, rank, redirect,
-  icon, extra_icon, enter_transition, leave_transition, active_path, auths,
-  frame_src, frame_loading, keep_alive, hidden_tag, fixed_tag, show_link,
-  show_parent, loged, created_at, updated_at
-) VALUES (
-  :menuClass, :menuType, :parentId, :title, :name, :path, :component, :rank, :redirect,
-  :icon, :extraIcon, :enterTransition, :leaveTransition, :activePath, :auths,
-  :frameSrc, :frameLoading, :keepAlive, :hiddenTag, :fixedTag, :showLink,
-  :showParent, :loged, :createdAt, :updatedAt
-);`
-	dbParams := util.StructToMap(*dataForm, "json")
-	dbParams["auths"] = utils.JsonbParam(dataForm.Auths) // auths 是 jsonb 列，不能直接传 json.RawMessage
-	_, err = pnctx.DB.NamedExecContext(ctx, sqlStr, dbParams)
+	sqlStr := `INSERT INTO db_sys_menus (
+		menu_class, menu_type, parent_id, title, name, path, component, rank, redirect,
+		icon, extra_icon, enter_transition, leave_transition, active_path, auths,
+		frame_src, frame_loading, keep_alive, hidden_tag, fixed_tag, show_link,
+		show_parent, loged, created_at, updated_at
+	) VALUES (
+		$1, $2, $3, $4, $5, $6, $7, $8, $9,
+		$10, $11, $12, $13, $14, $15,
+		$16, $17, $18, $19, $20, $21,
+		$22, $23, $24, $25
+	)`
+	_, err = pnctx.DB.Exec(ctx, sqlStr,
+		dataForm.MenuClass, dataForm.MenuType, dataForm.ParentId, dataForm.Title, dataForm.Name,
+		dataForm.Path, dataForm.Component, dataForm.Rank, dataForm.Redirect,
+		dataForm.Icon, dataForm.ExtraIcon, dataForm.EnterTransition, dataForm.LeaveTransition,
+		dataForm.ActivePath, utils.JsonbParam(dataForm.Auths),
+		dataForm.FrameSrc, dataForm.FrameLoading, dataForm.KeepAlive, dataForm.HiddenTag,
+		dataForm.FixedTag, dataForm.ShowLink, dataForm.ShowParent, dataForm.Loged,
+		dataForm.CreatedAt, dataForm.UpdatedAt,
+	)
 	if err = c.dupErr(err, dataForm); err != nil {
 		return err
 	}
@@ -406,13 +411,12 @@ func (c *SysMenusService) dupErr(err error, dataForm *models.MenusForm) error {
 // Update 修改菜单（事务内行锁校验存在性 + 祖先防环校验 + 菜单分组同步 + BuildUpsertSQL，杜绝并发删行 TOCTOU 与树环路）。
 // 菜单分组见 fixClass；这一行下面的菜单、按钮（一层层往下）跟着它换到同一个分组，和改这一行在同一个事务里。
 func (c *SysMenusService) Update(pnctx *pncontext.PnContext, dataForm *models.MenusForm) error {
-	err := pnctx.Tx(func(tx *sqlx.Tx) error {
+	err := pnctx.Tx(func(tx pgx.Tx) error {
 		ctx, cancel := pnctx.DBContext()
 		defer cancel()
 
-		var id int64
-		if err := tx.GetContext(ctx, &id, "select id from db_sys_menus where id=$1 for update", dataForm.Id); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
+		if _, err := database.GetScalar[int64](ctx, tx, "select id from db_sys_menus where id=$1 for update", dataForm.Id); err != nil {
+			if database.IsNoRows(err) {
 				return pncontext.NewError(utils.Resp_code_paramParsel20002, "菜单不存在")
 			}
 			return err
@@ -427,24 +431,39 @@ func (c *SysMenusService) Update(pnctx *pncontext.PnContext, dataForm *models.Me
 			return err
 		}
 
-		dbParams := util.StructToMap(*dataForm, "db")
-		dbParams["auths"] = utils.JsonbParam(dataForm.Auths) // auths 是 jsonb 列，不能直接传 json.RawMessage
-		fields := []string{
-			"id", "menu_class", "menu_type", "parent_id", "title", "name", "path", "component",
-			"rank", "redirect", "icon", "extra_icon", "enter_transition", "leave_transition",
-			"active_path", "auths", "frame_src", "frame_loading", "keep_alive", "hidden_tag",
-			"fixed_tag", "show_link", "show_parent", "loged", "created_at", "updated_at",
-		}
-		strSQL, err := utils.BuildUpsertSQL("db_sys_menus", fields, dbParams,
-			[]string{"id"}, []string{"created_at"}, []string{})
-		if err != nil {
-			return err
-		}
-		if _, err := tx.NamedExecContext(ctx, strSQL, dbParams); err != nil {
+		// 零反射显式位置参数 UPDATE：不改 created_at；文本列空串沿用原值（与既有 BuildUpsertSQL 行为保持一致）。
+		sqlStr := `UPDATE db_sys_menus SET
+			menu_class=$1, menu_type=$2, parent_id=$3,
+			title=CASE WHEN $4 <> '' THEN $4 ELSE title END,
+			name=CASE WHEN $5 <> '' THEN $5 ELSE name END,
+			path=CASE WHEN $6 <> '' THEN $6 ELSE path END,
+			component=CASE WHEN $7 <> '' THEN $7 ELSE component END,
+			rank=$8,
+			redirect=CASE WHEN $9 <> '' THEN $9 ELSE redirect END,
+			icon=CASE WHEN $10 <> '' THEN $10 ELSE icon END,
+			extra_icon=CASE WHEN $11 <> '' THEN $11 ELSE extra_icon END,
+			enter_transition=CASE WHEN $12 <> '' THEN $12 ELSE enter_transition END,
+			leave_transition=CASE WHEN $13 <> '' THEN $13 ELSE leave_transition END,
+			active_path=CASE WHEN $14 <> '' THEN $14 ELSE active_path END,
+			auths=$15,
+			frame_src=CASE WHEN $16 <> '' THEN $16 ELSE frame_src END,
+			frame_loading=$17, keep_alive=$18, hidden_tag=$19, fixed_tag=$20,
+			show_link=$21, show_parent=$22, loged=$23, updated_at=$24
+			WHERE id=$25`
+		if _, err := tx.Exec(ctx, sqlStr,
+			dataForm.MenuClass, dataForm.MenuType, dataForm.ParentId,
+			dataForm.Title, dataForm.Name, dataForm.Path, dataForm.Component,
+			dataForm.Rank, dataForm.Redirect, dataForm.Icon, dataForm.ExtraIcon,
+			dataForm.EnterTransition, dataForm.LeaveTransition, dataForm.ActivePath,
+			utils.JsonbParam(dataForm.Auths), dataForm.FrameSrc,
+			dataForm.FrameLoading, dataForm.KeepAlive, dataForm.HiddenTag, dataForm.FixedTag,
+			dataForm.ShowLink, dataForm.ShowParent, dataForm.Loged, dataForm.UpdatedAt,
+			dataForm.Id,
+		); err != nil {
 			return c.dupErr(err, dataForm)
 		}
 		// 用 UNION（不是 UNION ALL）：上下级万一成了环也停得下来；这一行下面的菜单、按钮跟着它换到同一个菜单分组
-		_, err = tx.ExecContext(ctx, `WITH RECURSIVE sub(id) AS (
+		_, err := tx.Exec(ctx, `WITH RECURSIVE sub(id) AS (
 				SELECT id FROM db_sys_menus WHERE parent_id = $1
 				UNION
 				SELECT m.id FROM db_sys_menus m JOIN sub s ON m.parent_id = s.id)
@@ -465,7 +484,7 @@ func (c *SysMenusService) Delete(pnctx *pncontext.PnContext, ids []int64) (err e
 	}
 	ctx, cancel := pnctx.DBContext()
 	defer cancel()
-	_, err = pnctx.DB.ExecContext(ctx, "delete from db_sys_menus where id = any($1)", database.Array(ids))
+	_, err = pnctx.DB.Exec(ctx, "delete from db_sys_menus where id = any($1)", database.Array(ids))
 	if err == nil {
 		middleware.InvalidateMenuAuthCache()
 	}

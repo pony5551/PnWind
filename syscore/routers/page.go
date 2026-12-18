@@ -121,16 +121,18 @@ func (p *Page) EffectivePermPrefix() string {
 }
 
 // PermKey 返回某个 act 对应的完整权限键（形如 m_sysdept:add）。
+// 保留请求中 act 的原始大小写，与 Page.Dispatch 及 AllowGet 精确匹配口径一致：
+// 防止大写 act（如 /LIST）被误转小写通过鉴权与记审计后再落到分发层报 -99999。
 func (p *Page) PermKey(act string) string {
-	return p.EffectivePermPrefix() + ":" + strings.ToLower(strings.TrimSpace(act))
+	return p.EffectivePermPrefix() + ":" + act
 }
 
-// IsLoginOnly 判断指定 act 是否声明为仅需登录免按钮鉴权。
+// IsLoginOnly 判断指定 act 是否声明为仅需登录免按钮鉴权（精确匹配小写，与 Page.Dispatch 口径一致）。
 func (p *Page) IsLoginOnly(act string) bool {
 	if len(p.LoginOnlyActs) == 0 {
 		return false
 	}
-	return p.LoginOnlyActs[strings.ToLower(strings.TrimSpace(act))]
+	return p.LoginOnlyActs[act]
 }
 
 // IsAuditAct 判断指定 act 在同步菜单时默认是否记录操作日志。
@@ -189,7 +191,7 @@ func NewPage[T any](ctrl *T) (*Page, error) {
 		return nil, fmt.Errorf("%s 上没有 Page_ 开头的方法，也没有 PageMain", t)
 	}
 	// 自动提取内嵌 ControllerBase 的展示名称，便于菜单扫描同步
-	if v := reflect.ValueOf(ctrl); v.Kind() == reflect.Ptr && !v.IsNil() {
+	if v := reflect.ValueOf(ctrl); v.Kind() == reflect.Pointer && !v.IsNil() {
 		elem := v.Elem()
 		if elem.Kind() == reflect.Struct {
 			if f := elem.FieldByName("CntlrParentName"); f.IsValid() && f.Kind() == reflect.String {

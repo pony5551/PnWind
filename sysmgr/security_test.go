@@ -2,11 +2,8 @@ package sysmgr
 
 import (
 	"context"
-	"database/sql"
-	"database/sql/driver"
+	"encoding/json"
 	"errors"
-	"io"
-	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -18,7 +15,8 @@ import (
 	"github.com/pony5551/PnWind/syscore/utils"
 	"github.com/pony5551/PnWind/sysmgr/models"
 
-	"github.com/jmoiron/sqlx"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // TestValidateAvatar 验证头像安全白名单拦截 SVG、JavaScript、路径穿越与超长数据，放行合法位图与站内图片。
@@ -184,55 +182,54 @@ type mockTokenKickQuerier struct {
 	roleMenus  map[string]database.StringArray
 }
 
-func (m *mockTokenKickQuerier) GetContext(_ context.Context, dest any, query string, _ ...any) error {
-	if strings.Contains(query, "SELECT dept_id FROM db_sys_admin") {
-		*(dest.(*int64)) = m.callerDeptID
-		return nil
-	}
-	return sql.ErrNoRows
+func (m *mockTokenKickQuerier) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
+	return pgconn.CommandTag{}, nil
 }
 
-func (m *mockTokenKickQuerier) SelectContext(_ context.Context, dest any, query string, _ ...any) error {
+func (m *mockTokenKickQuerier) Query(_ context.Context, query string, _ ...any) (pgx.Rows, error) {
 	switch {
+	case strings.Contains(query, "SELECT dept_id FROM db_sys_admin"):
+		return newMockRows([]string{"dept_id"}, []any{m.callerDeptID}), nil
 	case strings.Contains(query, "FROM db_sys_tokenlist"):
-		dv := reflect.ValueOf(dest).Elem()
+		data := make([][]any, 0, len(m.tokens))
 		for _, tok := range m.tokens {
-			elem := reflect.New(dv.Type().Elem()).Elem()
-			elem.FieldByName("UserType").SetInt(int64(tok.UserType))
-			elem.FieldByName("UserId").SetString(tok.UserId)
-			dv.Set(reflect.Append(dv, elem))
+			data = append(data, []any{tok.UserType, tok.UserId})
 		}
-		return nil
+		return newMockRows([]string{"user_type", "user_id"}, data...), nil
 	case strings.Contains(query, "WITH RECURSIVE sub"):
-		*(dest.(*[]int64)) = append([]int64(nil), m.allowedDepts...)
-		return nil
+		data := make([][]any, 0, len(m.allowedDepts))
+		for _, d := range m.allowedDepts {
+			data = append(data, []any{d})
+		}
+		return newMockRows([]string{"id"}, data...), nil
 	case strings.Contains(query, "SELECT id, user_id, dept_id FROM db_sys_admin"):
-		dv := reflect.ValueOf(dest).Elem()
+		data := make([][]any, 0, len(m.admins))
 		for _, a := range m.admins {
-			elem := reflect.New(dv.Type().Elem()).Elem()
-			elem.FieldByName("Id").SetInt(a.Id)
-			elem.FieldByName("UserId").SetString(a.UserId)
-			elem.FieldByName("DeptId").SetInt(a.DeptId)
-			dv.Set(reflect.Append(dv, elem))
+			data = append(data, []any{a.Id, a.UserId, a.DeptId})
 		}
-		return nil
+		return newMockRows([]string{"id", "user_id", "dept_id"}, data...), nil
 	case strings.Contains(query, "SELECT user_id, roles FROM db_sys_admin"):
-		dv := reflect.ValueOf(dest).Elem()
+		data := make([][]any, 0, len(m.admins))
 		for _, a := range m.admins {
-			elem := reflect.New(dv.Type().Elem()).Elem()
-			elem.FieldByName("UserId").SetString(a.UserId)
-			elem.FieldByName("Roles").Set(reflect.ValueOf(m.adminRoles[a.Id]))
-			dv.Set(reflect.Append(dv, elem))
+			data = append(data, []any{a.UserId, m.adminRoles[a.Id]})
 		}
-		return nil
+		return newMockRows([]string{"user_id", "roles"}, data...), nil
 	case strings.Contains(query, "SELECT menuset FROM db_sys_role"):
-		out := dest.(*[]database.StringArray)
+		data := make([][]any, 0, len(m.roleMenus))
 		for _, ms := range m.roleMenus {
-			*out = append(*out, ms)
+			data = append(data, []any{ms})
 		}
-		return nil
+		return newMockRows([]string{"menuset"}, data...), nil
 	}
-	return nil
+	return newMockRows([]string{"v"}), nil
+}
+
+func (m *mockTokenKickQuerier) QueryRow(ctx context.Context, query string, args ...any) pgx.Row {
+	rows, err := m.Query(ctx, query, args...)
+	if err != nil {
+		return mockPgxErrRow{err: err}
+	}
+	return &mockPgxSingleRow{rows: rows}
 }
 
 // TestTokenKickProtectionAndDataScope 验证 REQ-07 验收条件：
@@ -360,159 +357,98 @@ func TestDeptUpdateScopeGuard(t *testing.T) {
 	}
 }
 
-// ---- 轻量内存 SQL 驱动，用于无外部库时端到端验证事务内 db_sys_trusted 清理与防孤儿部门删除 ----
+// ---- 轻量内存 pgx database.DB 桩，用于无外部库时端到端验证事务内 db_sys_trusted 清理与防孤儿部门删除 ----
 
 type recSQLState struct {
 	mu                  sync.Mutex
 	execQueries         []string
-	execArgs            [][]driver.NamedValue
+	execArgs            [][]any
 	hasChildren         bool
 	hasAdmins           bool
 	adminNoticeQueries  int
-	adminNoticeArgs     [][]driver.NamedValue
+	adminNoticeArgs     [][]any
 	mustChangePwd       bool
 	mustChangePwdNoRows bool
 	mustChangePwdErr    error
 }
 
-type recSQLDriver struct {
-	state *recSQLState
-}
-
-func (d *recSQLDriver) Open(_ string) (driver.Conn, error) { return &recSQLConn{state: d.state}, nil }
-
-type recSQLConn struct{ state *recSQLState }
-
-func (c *recSQLConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unused") }
-func (c *recSQLConn) Close() error                        { return nil }
-func (c *recSQLConn) Begin() (driver.Tx, error)           { return &recSQLTx{}, nil }
-func (c *recSQLConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
-	return &recSQLTx{}, nil
-}
-
-func (c *recSQLConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
-	c.state.mu.Lock()
-	c.state.execQueries = append(c.state.execQueries, query)
-	c.state.execArgs = append(c.state.execArgs, append([]driver.NamedValue(nil), args...))
-	c.state.mu.Unlock()
-	return driver.RowsAffected(1), nil
-}
-
-func (c *recSQLConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
-	c.state.mu.Lock()
-	hasChildren := c.state.hasChildren
-	hasAdmins := c.state.hasAdmins
-	c.state.mu.Unlock()
-
-	switch {
-	case strings.Contains(query, "SELECT must_change_pwd FROM db_sys_admin"):
-		c.state.mu.Lock()
-		c.state.adminNoticeQueries++
-		c.state.adminNoticeArgs = append(c.state.adminNoticeArgs, append([]driver.NamedValue(nil), args...))
-		qErr := c.state.mustChangePwdErr
-		noRows := c.state.mustChangePwdNoRows
-		val := c.state.mustChangePwd
-		c.state.mu.Unlock()
-		if qErr != nil {
-			return nil, qErr
-		}
-		if noRows {
-			return &recSQLRows{cols: []string{"must_change_pwd"}}, nil
-		}
-		return &recSQLRows{cols: []string{"must_change_pwd"}, data: [][]driver.Value{{val}}}, nil
-	case strings.Contains(query, "from db_sys_menus"):
-		var menuClass int64 = -1
-		if len(args) > 0 {
-			if v, ok := args[0].Value.(int64); ok {
-				menuClass = v
-			}
-		}
-		now := time.Now()
-		cols := []string{
-			"id", "menu_class", "menu_type", "parent_id", "title", "name", "path", "component",
-			"rank", "redirect", "icon", "extra_icon", "enter_transition", "leave_transition",
-			"active_path", "auths", "frame_src", "frame_loading", "keep_alive", "hidden_tag",
-			"fixed_tag", "show_link", "show_parent", "loged", "created_at", "updated_at",
-		}
-		var rows [][]driver.Value
-		if menuClass < 0 || menuClass == int64(models.MenuClassAdmin) {
-			rows = append(rows, []driver.Value{
-				int64(19), int64(models.MenuClassAdmin), int64(0), int64(0), "管理员管理", "m_sysadmin", "/sysmgr/sysset/sysadmin/index", "",
-				int64(2), "", "ri:admin-line", "", "", "", "", []byte(`""`), "", true, true, false, false, true, false, false, now, now,
-			})
-		}
-		if menuClass < 0 || menuClass == int64(models.MenuClassUser) {
-			rows = append(rows, []driver.Value{
-				int64(330), int64(models.MenuClassUser), int64(0), int64(0), "个人中心", "m_myprofile", "/sysuser/myprofile/index", "",
-				int64(100), "", "ri:user-settings-line", "", "", "", "", []byte(`""`), "", true, true, false, false, true, false, false, now, now,
-			})
-		}
-		return &recSQLRows{cols: cols, data: rows}, nil
-	case strings.Contains(query, "SELECT user_id, roles FROM db_sys_admin"):
-		return &recSQLRows{cols: []string{"user_id", "roles"}, data: [][]driver.Value{{"u_target", "{r_Op}"}}}, nil
-	case strings.Contains(query, "DELETE FROM db_sys_tokenlist"):
-		return &recSQLRows{cols: []string{"user_id"}, data: [][]driver.Value{{"u_target"}}}, nil
-	case strings.Contains(query, "SELECT id FROM db_sys_dept WHERE id = ANY"):
-		return &recSQLRows{cols: []string{"id"}, data: [][]driver.Value{{int64(10)}}}, nil
-	case strings.Contains(query, "FROM db_sys_dept WHERE parent_id = ANY"):
-		return &recSQLRows{cols: []string{"exists"}, data: [][]driver.Value{{hasChildren}}}, nil
-	case strings.Contains(query, "FROM db_sys_admin WHERE deleted_at IS NULL AND dept_id = ANY"):
-		return &recSQLRows{cols: []string{"exists"}, data: [][]driver.Value{{hasAdmins}}}, nil
-	default:
-		return &recSQLRows{cols: []string{"v"}}, nil
-	}
-}
-
-type recSQLTx struct{}
-
-func (*recSQLTx) Commit() error   { return nil }
-func (*recSQLTx) Rollback() error { return nil }
-
-type recSQLRows struct {
-	cols []string
-	data [][]driver.Value
-	idx  int
-}
-
-func (r *recSQLRows) Columns() []string { return r.cols }
-func (r *recSQLRows) Close() error      { return nil }
-func (r *recSQLRows) Next(dest []driver.Value) error {
-	if r.idx >= len(r.data) {
-		return io.EOF
-	}
-	copy(dest, r.data[r.idx])
-	r.idx++
-	return nil
-}
-
-var (
-	recDriverOnce  sync.Once
-	recDriverState = &recSQLState{}
-)
-
-func openRecSQLDB(t *testing.T) (*sqlx.DB, *recSQLState) {
+func openRecSQLDB(t *testing.T) (database.DB, *recSQLState) {
 	t.Helper()
-	recDriverOnce.Do(func() {
-		sql.Register("pnwind_rec_sql_test", &recSQLDriver{state: recDriverState})
-	})
-	recDriverState.mu.Lock()
-	recDriverState.execQueries = nil
-	recDriverState.execArgs = nil
-	recDriverState.hasChildren = false
-	recDriverState.hasAdmins = false
-	recDriverState.adminNoticeQueries = 0
-	recDriverState.adminNoticeArgs = nil
-	recDriverState.mustChangePwd = false
-	recDriverState.mustChangePwdNoRows = false
-	recDriverState.mustChangePwdErr = nil
-	recDriverState.mu.Unlock()
+	st := &recSQLState{}
+	db := &mockPgxDB{
+		execFn: func(_ context.Context, query string, args ...any) (pgconn.CommandTag, error) {
+			st.mu.Lock()
+			st.execQueries = append(st.execQueries, query)
+			st.execArgs = append(st.execArgs, append([]any(nil), args...))
+			st.mu.Unlock()
+			return pgconn.NewCommandTag("OK 1"), nil
+		},
+		queryFn: func(_ context.Context, query string, args ...any) (pgx.Rows, error) {
+			st.mu.Lock()
+			hasChildren := st.hasChildren
+			hasAdmins := st.hasAdmins
+			st.mu.Unlock()
 
-	rawDB, err := sql.Open("pnwind_rec_sql_test", "")
-	if err != nil {
-		t.Fatalf("打开测试 SQL 驱动失败: %v", err)
+			switch {
+			case strings.Contains(query, "SELECT must_change_pwd FROM db_sys_admin"):
+				st.mu.Lock()
+				st.adminNoticeQueries++
+				st.adminNoticeArgs = append(st.adminNoticeArgs, append([]any(nil), args...))
+				qErr := st.mustChangePwdErr
+				noRows := st.mustChangePwdNoRows
+				val := st.mustChangePwd
+				st.mu.Unlock()
+				if qErr != nil {
+					return nil, qErr
+				}
+				if noRows {
+					return newMockRows([]string{"must_change_pwd"}), nil
+				}
+				return newMockRows([]string{"must_change_pwd"}, []any{val}), nil
+			case strings.Contains(strings.ToLower(query), "from db_sys_menus"):
+				var menuClass int16 = -1
+				if len(args) > 0 {
+					if v, ok := args[0].(int16); ok {
+						menuClass = v
+					}
+				}
+				now := time.Now()
+				cols := []string{
+					"id", "menu_class", "menu_type", "parent_id", "title", "name", "path", "component",
+					"rank", "redirect", "icon", "extra_icon", "enter_transition", "leave_transition",
+					"active_path", "auths", "frame_src", "frame_loading", "keep_alive", "hidden_tag",
+					"fixed_tag", "show_link", "show_parent", "loged", "created_at", "updated_at",
+				}
+				var rows [][]any
+				if menuClass < 0 || menuClass == models.MenuClassAdmin {
+					rows = append(rows, []any{
+						int64(19), models.MenuClassAdmin, int16(0), int64(0), "管理员管理", "m_sysadmin", "/sysmgr/sysset/sysadmin/index", "",
+						int64(2), "", "ri:admin-line", "", "", "", "", json.RawMessage(`""`), "", true, true, false, false, true, false, false, now, now,
+					})
+				}
+				if menuClass < 0 || menuClass == models.MenuClassUser {
+					rows = append(rows, []any{
+						int64(330), models.MenuClassUser, int16(0), int64(0), "个人中心", "m_myprofile", "/sysuser/myprofile/index", "",
+						int64(100), "", "ri:user-settings-line", "", "", "", "", json.RawMessage(`""`), "", true, true, false, false, true, false, false, now, now,
+					})
+				}
+				return newMockRows(cols, rows...), nil
+			case strings.Contains(query, "SELECT user_id, roles FROM db_sys_admin"):
+				return newMockRows([]string{"user_id", "roles"}, []any{"u_target", database.StringArray{"r_Op"}}), nil
+			case strings.Contains(query, "DELETE FROM db_sys_tokenlist"):
+				return newMockRows([]string{"user_id"}, []any{"u_target"}), nil
+			case strings.Contains(query, "SELECT id FROM db_sys_dept WHERE id = ANY"):
+				return newMockRows([]string{"id"}, []any{int64(10)}), nil
+			case strings.Contains(query, "FROM db_sys_dept WHERE parent_id = ANY"):
+				return newMockRows([]string{"exists"}, []any{hasChildren}), nil
+			case strings.Contains(query, "FROM db_sys_admin WHERE deleted_at IS NULL AND dept_id = ANY"):
+				return newMockRows([]string{"exists"}, []any{hasAdmins}), nil
+			default:
+				return newMockRows([]string{"v"}), nil
+			}
+		},
 	}
-	t.Cleanup(func() { _ = rawDB.Close() })
-	return sqlx.NewDb(rawDB, "postgres"), recDriverState
+	return db, st
 }
 
 func hasTrustedDelete(queries []string) bool {
@@ -626,7 +562,7 @@ func TestSysAdminResetPwdMustChangePwd(t *testing.T) {
 	}
 	svc := &SysAdminService{}
 
-	findAdminUpdate := func() (string, []driver.NamedValue) {
+	findAdminUpdate := func() (string, []any) {
 		for i, q := range st.execQueries {
 			if strings.Contains(q, "UPDATE db_sys_admin") {
 				return q, st.execArgs[i]
@@ -647,14 +583,14 @@ func TestSysAdminResetPwdMustChangePwd(t *testing.T) {
 	if len(args1) != 3 {
 		t.Fatalf("期望 3 个绑定参数，实际 %d", len(args1))
 	}
-	if s1, ok := args1[0].Value.(string); !ok || s1 != "" {
-		t.Fatalf("仅改二次密码时 $1 应为空串以保留 must_change_pwd，实际 %#v", args1[0].Value)
+	if s1, ok := args1[0].(string); !ok || s1 != "" {
+		t.Fatalf("仅改二次密码时 $1 应为空串以保留 must_change_pwd，实际 %#v", args1[0])
 	}
-	if s2, ok := args1[1].Value.(string); !ok || !utils.IsBcryptHash(s2) {
-		t.Fatalf("仅改二次密码时 $2 应为 bcrypt 摘要，实际 %#v", args1[1].Value)
+	if s2, ok := args1[1].(string); !ok || !utils.IsBcryptHash(s2) {
+		t.Fatalf("仅改二次密码时 $2 应为 bcrypt 摘要，实际 %#v", args1[1])
 	}
-	if idArg, ok := args1[2].Value.(int64); !ok || idArg != 1 {
-		t.Fatalf("目标 id 参数异常: %#v", args1[2].Value)
+	if idArg, ok := args1[2].(int64); !ok || idArg != 1 {
+		t.Fatalf("目标 id 参数异常: %#v", args1[2])
 	}
 	if hasTrustedDelete(st.execQueries) {
 		t.Fatalf("仅改二次密码不应误删 db_sys_trusted")
@@ -673,11 +609,11 @@ func TestSysAdminResetPwdMustChangePwd(t *testing.T) {
 	if len(args2) != 3 {
 		t.Fatalf("期望 3 个绑定参数，实际 %d", len(args2))
 	}
-	if s1, ok := args2[0].Value.(string); !ok || !utils.IsBcryptHash(s1) {
-		t.Fatalf("修改登录密码时 $1 应为非空 bcrypt 摘要以清零 must_change_pwd，实际 %#v", args2[0].Value)
+	if s1, ok := args2[0].(string); !ok || !utils.IsBcryptHash(s1) {
+		t.Fatalf("修改登录密码时 $1 应为非空 bcrypt 摘要以清零 must_change_pwd，实际 %#v", args2[0])
 	}
-	if s2, ok := args2[1].Value.(string); !ok || s2 != "" {
-		t.Fatalf("未改二次密码时 $2 应为空串，实际 %#v", args2[1].Value)
+	if s2, ok := args2[1].(string); !ok || s2 != "" {
+		t.Fatalf("未改二次密码时 $2 应为空串，实际 %#v", args2[1])
 	}
 	if !hasTrustedDelete(st.execQueries) {
 		t.Fatalf("修改登录密码后应在同一事务内清理 db_sys_trusted")

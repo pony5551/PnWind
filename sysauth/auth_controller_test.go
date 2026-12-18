@@ -3,19 +3,23 @@ package sysauth
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/pony5551/PnWind/core/cache"
+	"github.com/pony5551/PnWind/core/database"
 	"github.com/pony5551/PnWind/core/pncontext"
 	"github.com/pony5551/PnWind/syscore/logutils"
 	"github.com/pony5551/PnWind/syscore/service/authservice"
 	"github.com/pony5551/PnWind/syscore/utils"
 
 	"github.com/gofiber/fiber/v3"
-	"github.com/jmoiron/sqlx"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // TestTruncateRunes 验证审计 user_id 按 UTF-8 字符安全截断至 <=50 字符，不破坏多字节中文。
@@ -47,7 +51,7 @@ func TestPageLoginLockoutAuditThrottled(t *testing.T) {
 	authservice.DefaultAdminLoginGuard = guard
 
 	var auditWrites atomic.Int32
-	insertAuthAudit = func(_ *sqlx.DB, item *logutils.SysOptLogItem) error {
+	insertAuthAudit = func(_ database.Querier, item *logutils.SysOptLogItem) error {
 		if item != nil && strings.Contains(item.Details, "限流锁定") {
 			auditWrites.Add(1)
 		}
@@ -62,8 +66,8 @@ func TestPageLoginLockoutAuditThrottled(t *testing.T) {
 	cont := &UserAuthCont{}
 	app := fiber.New()
 	app.Post("/login", func(ctx fiber.Ctx) error {
-		// 使用非 nil 占位 *sqlx.DB，因请求在限流拦截阶段即返回，不会实际触库
-		pnctx := &pncontext.PnContext{Ctx: ctx, DB: &sqlx.DB{}}
+		// 使用非 nil 占位 *pgxpool.Pool，因请求在限流拦截阶段即返回，不会实际触库
+		pnctx := &pncontext.PnContext{Ctx: ctx, DB: &pgxpool.Pool{}}
 		return cont.Page_Login(pnctx)
 	})
 
@@ -91,5 +95,27 @@ func TestPageLoginLockoutAuditThrottled(t *testing.T) {
 
 	if got := auditWrites.Load(); got != 1 {
 		t.Fatalf("锁定后连续 100 次被拒请求应仅落库 1 条审计记录，实际写入 %d 条", got)
+	}
+}
+
+// TestOidcTicketCacheAtomicPop 验证 OIDC 一次性票据迁入 core/cache 后的一次性原子消费语义。
+func TestOidcTicketCacheAtomicPop(t *testing.T) {
+	prev := cache.Default()
+	cache.SetDefault(cache.NewMemoryStore(64))
+	t.Cleanup(func() { cache.SetDefault(prev) })
+
+	ctx := context.Background()
+	if !putOidcTicket(ctx, "tk-once", fiber.Map{"username": "alice"}, 30*time.Second) {
+		t.Fatal("写入 OIDC 票据失败")
+	}
+	got, ok := takeOidcTicket(ctx, "tk-once")
+	if !ok || got["username"] != "alice" {
+		t.Fatalf("首次消费 OIDC 票据应命中: ok=%v got=%+v", ok, got)
+	}
+	if _, ok := takeOidcTicket(ctx, "tk-once"); ok {
+		t.Fatal("OIDC 票据被消费一次后不得再次命中")
+	}
+	if _, ok := takeOidcTicket(ctx, ""); ok {
+		t.Fatal("空票据不得命中")
 	}
 }

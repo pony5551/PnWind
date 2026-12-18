@@ -3,13 +3,15 @@ package utils
 import (
 	"context"
 	"crypto/md5"
-	"database/sql"
 	"encoding/hex"
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+
 	"github.com/pony5551/PnWind/core/pncontext"
-	"github.com/pony5551/PnWind/sysmgr/models"
+	"github.com/pony5551/PnWind/syscore/models"
 )
 
 // TestQuoteIdentAndUpsertSQL 验证 SQL 标识符白名单校验与 BuildUpsertSQL 防注入能力。
@@ -150,7 +152,7 @@ func TestDataScopeClauseAndCheck(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ScopeDeptClause 失败: %v", err)
 	}
-	if clause != ` AND ("dept_id" = ANY(:_scope_dept_ids))` {
+	if clause != ` AND ("dept_id" = ANY(@_scope_dept_ids))` {
 		t.Fatalf("生成的隔离条件缺少外层括号或格式不符: %q", clause)
 	}
 	if _, ok := params["_scope_dept_ids"]; !ok {
@@ -186,10 +188,18 @@ type stubTrustedExecer struct {
 	args    [][]any
 }
 
-func (s *stubTrustedExecer) ExecContext(_ context.Context, query string, args ...any) (sql.Result, error) {
+func (s *stubTrustedExecer) Exec(_ context.Context, query string, args ...any) (pgconn.CommandTag, error) {
 	s.queries = append(s.queries, query)
 	s.args = append(s.args, args)
-	return nil, nil
+	return pgconn.CommandTag{}, nil
+}
+
+func (s *stubTrustedExecer) Query(context.Context, string, ...any) (pgx.Rows, error) {
+	return &scopeMockInt64Rows{idx: -1}, nil
+}
+
+func (s *stubTrustedExecer) QueryRow(context.Context, string, ...any) pgx.Row {
+	return scopeMockErrRow{err: pgx.ErrNoRows}
 }
 
 // TestDropAdminTrustedByIDs 验证 DropAdminTrustedByIDs 空切片短路与参数化删除语句（REQ-07）。

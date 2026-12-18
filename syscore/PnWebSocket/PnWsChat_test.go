@@ -13,7 +13,7 @@ import (
 
 	"github.com/pony5551/PnWind/core"
 	"github.com/pony5551/PnWind/core/pntask"
-	"github.com/pony5551/PnWind/sysmgr/models"
+	"github.com/pony5551/PnWind/syscore/models"
 
 	wsclient "github.com/fasthttp/websocket"
 	"github.com/gofiber/contrib/v3/websocket"

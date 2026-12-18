@@ -1,6 +1,7 @@
 package pnpartmgr
 
 import (
+	"context"
 	"fmt"
 	"net/url"
 	"os"
@@ -10,8 +11,9 @@ import (
 	"testing"
 	"time"
 
-	_ "github.com/jackc/pgx/v5/stdlib"
-	"github.com/jmoiron/sqlx"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/pony5551/PnWind/core/database"
 )
 
 // TestParseAndQuoteTable 验证分区管理器表名白名单解析、大小写折叠、长度上限与 SQL 注入拦截。
@@ -309,25 +311,26 @@ func TestCleanupExpiredPartitionsDB(t *testing.T) {
 	q.Set("search_path", schema)
 	u.RawQuery = q.Encode()
 
-	db, err := sqlx.Open("pgx", u.String())
+	ctx := context.Background()
+	db, err := pgxpool.New(ctx, u.String())
 	if err != nil {
-		t.Fatal("打开数据库连接失败（连接串不输出）")
+		t.Fatal("打开数据库连接池失败（连接串不输出）")
 	}
-	t.Cleanup(func() { _ = db.Close() })
-	if err := db.Ping(); err != nil {
+	t.Cleanup(func() { db.Close() })
+	if err := db.Ping(ctx); err != nil {
 		t.Fatal("连接测试数据库失败（连接串不输出）")
 	}
 
 	mustExec := func(sqlText string) {
 		t.Helper()
-		if _, err := db.Exec(sqlText); err != nil {
+		if _, err := db.Exec(ctx, sqlText); err != nil {
 			t.Fatalf("执行 SQL 失败: %v\nSQL: %s", err, sqlText)
 		}
 	}
 
 	mustExec("DROP SCHEMA IF EXISTS " + schema + " CASCADE")
 	mustExec("CREATE SCHEMA " + schema)
-	t.Cleanup(func() { _, _ = db.Exec("DROP SCHEMA IF EXISTS " + schema + " CASCADE") })
+	t.Cleanup(func() { _, _ = db.Exec(context.Background(), "DROP SCHEMA IF EXISTS "+schema+" CASCADE") })
 
 	now := time.Now()
 	monthAt := func(offset int) time.Time {
@@ -347,13 +350,13 @@ func TestCleanupExpiredPartitionsDB(t *testing.T) {
 	}
 	listChildren := func(table string) []string {
 		t.Helper()
-		var names []string
-		if err := db.Select(&names, `
+		names, err := database.SelectScalar[string](ctx, db, `
 			SELECT c.relname FROM pg_inherits i
 			JOIN pg_class c ON c.oid = i.inhrelid
 			WHERE i.inhparent = $1::regclass
 			ORDER BY c.relname ASC
-		`, table); err != nil {
+		`, table)
+		if err != nil {
 			t.Fatalf("查询子分区失败: %v", err)
 		}
 		return names
@@ -465,8 +468,8 @@ func TestCleanupExpiredPartitionsDB(t *testing.T) {
 	if err != nil || dropped {
 		t.Fatalf("已 DETACH 的归档表应跳过删除，实际 dropped=%v err=%v", dropped, err)
 	}
-	var stillExists bool
-	if err := db.Get(&stillExists, `SELECT to_regclass($1) IS NOT NULL`, archiveName); err != nil || !stillExists {
+	stillExists, err := database.GetScalar[bool](ctx, db, `SELECT to_regclass($1) IS NOT NULL`, archiveName)
+	if err != nil || !stillExists {
 		t.Fatalf("已 DETACH 的归档表 %s 应仍然存在，exists=%v err=%v", archiveName, stillExists, err)
 	}
 }

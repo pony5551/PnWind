@@ -24,3 +24,6 @@ Thumbs.db
 # 前端依赖与产物：构建出来的 frontend/mgr-vue/dist/mgr 要复制到 _bin/public/mgr
 node_modules/
 /frontend/mgr-vue/dist/
+
+# 临时架构审查/分析草稿目录（不入版本库）
+/docs/tmp/

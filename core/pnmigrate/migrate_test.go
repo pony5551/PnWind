@@ -2,16 +2,15 @@ package pnmigrate
 
 import (
 	"context"
-	"database/sql"
-	"database/sql/driver"
 	"errors"
-	"io"
 	"strings"
 	"testing"
 	"testing/fstest"
 	"time"
 
-	"github.com/jmoiron/sqlx"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 func TestParseSourcesOrderingAndChecksumNormalization(t *testing.T) {
@@ -63,41 +62,27 @@ func TestParseSourcesRejectsBadNamespaceAndDuplicateVersion(t *testing.T) {
 	}
 }
 
-// ---------- 内存驱动桩，用于离线验证 Up / Baseline / Status 与校验和冲突 ----------
+// ---------- 内存 pgx 后端桩，用于离线验证 Up / Baseline / Status 与校验和冲突 ----------
 
 type mockState struct {
 	applied map[string]appliedRow
 	execs   []string
 }
 
-type mockConnector struct{ st *mockState }
+type mockBackend struct{ st *mockState }
 
-func (c *mockConnector) Connect(context.Context) (driver.Conn, error) {
-	return &mockConn{st: c.st}, nil
-}
-func (c *mockConnector) Driver() driver.Driver { return mockDriver{} }
+func (b *mockBackend) Acquire(context.Context) (dbSession, error) { return b, nil }
+func (b *mockBackend) Release()                                   {}
+func (b *mockBackend) Begin(context.Context) (pgx.Tx, error)      { return &mockTx{b: b}, nil }
 
-type mockDriver struct{}
-
-func (mockDriver) Open(string) (driver.Conn, error) { return nil, errors.New("unused") }
-
-type mockConn struct{ st *mockState }
-
-func (c *mockConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unused") }
-func (c *mockConn) Close() error                        { return nil }
-func (c *mockConn) Begin() (driver.Tx, error)           { return mockTx{}, nil }
-func (c *mockConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
-	return mockTx{}, nil
-}
-
-func (c *mockConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
-	c.st.execs = append(c.st.execs, strings.TrimSpace(query))
-	if strings.Contains(query, "INSERT INTO db_sys_migrations") && len(args) == 4 {
-		ns := args[0].Value.(string)
-		ver := args[1].Value.(string)
-		name := args[2].Value.(string)
-		chk := args[3].Value.(string)
-		c.st.applied[migrationKey(ns, ver)] = appliedRow{
+func (b *mockBackend) Exec(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	b.st.execs = append(b.st.execs, strings.TrimSpace(sql))
+	if strings.Contains(sql, "INSERT INTO db_sys_migrations") && len(args) == 4 {
+		ns := args[0].(string)
+		ver := args[1].(string)
+		name := args[2].(string)
+		chk := args[3].(string)
+		b.st.applied[migrationKey(ns, ver)] = appliedRow{
 			Namespace: ns,
 			Version:   ver,
 			Name:      name,
@@ -105,56 +90,99 @@ func (c *mockConn) ExecContext(_ context.Context, query string, args []driver.Na
 			AppliedAt: time.Now(),
 		}
 	}
-	return driver.RowsAffected(1), nil
+	return pgconn.NewCommandTag("OK 1"), nil
 }
 
-func (c *mockConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
-	if strings.Contains(query, "FROM db_sys_migrations") {
-		data := make([][]driver.Value, 0, len(c.st.applied))
-		for _, r := range c.st.applied {
-			data = append(data, []driver.Value{r.Namespace, r.Version, r.Name, r.Checksum, r.AppliedAt})
+func (b *mockBackend) Query(_ context.Context, sql string, _ ...any) (pgx.Rows, error) {
+	if strings.Contains(sql, "FROM db_sys_migrations") {
+		rows := make([]appliedRow, 0, len(b.st.applied))
+		for _, r := range b.st.applied {
+			rows = append(rows, r)
 		}
-		return &mockRows{
-			cols: []string{"namespace", "version", "name", "checksum", "applied_at"},
-			data: data,
-		}, nil
+		return &mockAppliedRows{rows: rows, idx: -1}, nil
 	}
-	return &mockRows{cols: []string{"ok"}}, nil
+	return &mockAppliedRows{idx: -1}, nil
 }
 
-type mockTx struct{}
+func (b *mockBackend) QueryRow(context.Context, string, ...any) pgx.Row {
+	return mockErrRow{err: errors.New("unused")}
+}
 
-func (mockTx) Commit() error   { return nil }
-func (mockTx) Rollback() error { return nil }
+type mockTx struct{ b *mockBackend }
 
-type mockRows struct {
-	cols []string
-	data [][]driver.Value
+func (t *mockTx) Begin(context.Context) (pgx.Tx, error) { return t, nil }
+func (t *mockTx) Commit(context.Context) error          { return nil }
+func (t *mockTx) Rollback(context.Context) error        { return nil }
+func (t *mockTx) CopyFrom(context.Context, pgx.Identifier, []string, pgx.CopyFromSource) (int64, error) {
+	return 0, errors.New("unused")
+}
+func (t *mockTx) SendBatch(context.Context, *pgx.Batch) pgx.BatchResults { return nil }
+func (t *mockTx) LargeObjects() pgx.LargeObjects                         { return pgx.LargeObjects{} }
+func (t *mockTx) Prepare(context.Context, string, string) (*pgconn.StatementDescription, error) {
+	return nil, errors.New("unused")
+}
+func (t *mockTx) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	return t.b.Exec(ctx, sql, args...)
+}
+func (t *mockTx) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	return t.b.Query(ctx, sql, args...)
+}
+func (t *mockTx) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	return t.b.QueryRow(ctx, sql, args...)
+}
+func (t *mockTx) Conn() *pgx.Conn { return nil }
+
+type mockErrRow struct{ err error }
+
+func (r mockErrRow) Scan(...any) error { return r.err }
+
+type mockAppliedRows struct {
+	rows []appliedRow
 	idx  int
 }
 
-func (r *mockRows) Columns() []string { return r.cols }
-func (r *mockRows) Close() error      { return nil }
-func (r *mockRows) Next(dest []driver.Value) error {
-	if r.idx >= len(r.data) {
-		return io.EOF
+func (r *mockAppliedRows) Close()                        {}
+func (r *mockAppliedRows) Err() error                    { return nil }
+func (r *mockAppliedRows) CommandTag() pgconn.CommandTag { return pgconn.CommandTag{} }
+func (r *mockAppliedRows) Conn() *pgx.Conn               { return nil }
+func (r *mockAppliedRows) TypeMap() *pgtype.Map          { return nil }
+func (r *mockAppliedRows) RawValues() [][]byte           { return nil }
+func (r *mockAppliedRows) FieldDescriptions() []pgconn.FieldDescription {
+	return []pgconn.FieldDescription{
+		{Name: "namespace"},
+		{Name: "version"},
+		{Name: "name"},
+		{Name: "checksum"},
+		{Name: "applied_at"},
 	}
-	copy(dest, r.data[r.idx])
+}
+func (r *mockAppliedRows) Next() bool {
 	r.idx++
+	return r.idx < len(r.rows)
+}
+func (r *mockAppliedRows) Scan(dest ...any) error {
+	row := r.rows[r.idx]
+	*(dest[0].(*string)) = row.Namespace
+	*(dest[1].(*string)) = row.Version
+	*(dest[2].(*string)) = row.Name
+	*(dest[3].(*string)) = row.Checksum
+	*(dest[4].(*time.Time)) = row.AppliedAt
 	return nil
+}
+func (r *mockAppliedRows) Values() ([]any, error) {
+	row := r.rows[r.idx]
+	return []any{row.Namespace, row.Version, row.Name, row.Checksum, row.AppliedAt}, nil
 }
 
 func TestRunnerUpStatusAndChecksumMismatch(t *testing.T) {
 	st := &mockState{applied: map[string]appliedRow{}}
-	rawDB := sql.OpenDB(&mockConnector{st: st})
-	t.Cleanup(func() { _ = rawDB.Close() })
-	db := sqlx.NewDb(rawDB, "postgres")
+	backend := &mockBackend{st: st}
 
 	srcFS := fstest.MapFS{
 		"0001_init.sql": {Data: []byte("CREATE TABLE t1 (id int);")},
 		"0002_seed.sql": {Data: []byte("INSERT INTO t1 VALUES (1);")},
 	}
-	runner := NewRunner(db, Source{Namespace: "pnwind", FS: srcFS})
+	runner := newRunnerWithBackend(backend, Source{Namespace: "pnwind", FS: srcFS})
 
 	applied, err := runner.Up(context.Background())
 	if err != nil {
@@ -178,7 +206,7 @@ func TestRunnerUpStatusAndChecksumMismatch(t *testing.T) {
 		"0001_init.sql": {Data: []byte("CREATE TABLE t1 (id bigint);")},
 		"0002_seed.sql": {Data: []byte("INSERT INTO t1 VALUES (1);")},
 	}
-	runnerTampered := NewRunner(db, Source{Namespace: "pnwind", FS: tamperedFS})
+	runnerTampered := newRunnerWithBackend(backend, Source{Namespace: "pnwind", FS: tamperedFS})
 	if _, err := runnerTampered.Up(context.Background()); err == nil {
 		t.Fatal("已应用迁移被篡改后应返回校验和冲突错误")
 	}
@@ -194,14 +222,12 @@ func TestRunnerUpStatusAndChecksumMismatch(t *testing.T) {
 
 func TestRunnerBaselineSkipsSQLExecution(t *testing.T) {
 	st := &mockState{applied: map[string]appliedRow{}}
-	rawDB := sql.OpenDB(&mockConnector{st: st})
-	t.Cleanup(func() { _ = rawDB.Close() })
-	db := sqlx.NewDb(rawDB, "postgres")
+	backend := &mockBackend{st: st}
 
 	srcFS := fstest.MapFS{
 		"0001_init.sql": {Data: []byte("CREATE TABLE should_not_exec (id int);")},
 	}
-	runner := NewRunner(db, Source{Namespace: "pnwind", FS: srcFS})
+	runner := newRunnerWithBackend(backend, Source{Namespace: "pnwind", FS: srcFS})
 	recorded, err := runner.Baseline(context.Background())
 	if err != nil {
 		t.Fatalf("Baseline 失败: %v", err)

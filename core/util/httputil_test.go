@@ -74,7 +74,7 @@ func TestPnHttpNilRespData(t *testing.T) {
 
 // TestPnHttpSafeSSRFBlocked 验证显式安全客户端拦截非 http/https 协议以及环回、私网、云元数据、0.0.0.0/8 与 CGNAT 地址。
 func TestPnHttpSafeSSRFBlocked(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("secret-internal"))
 	}))
 	defer srv.Close()

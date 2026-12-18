@@ -5,10 +5,8 @@
 package sysauth
 
 import (
-	"database/sql"
-	"errors"
-
 	"github.com/pony5551/PnWind/core/controller"
+	"github.com/pony5551/PnWind/core/database"
 	"github.com/pony5551/PnWind/core/pncontext"
 	"github.com/pony5551/PnWind/sysauth/models"
 	"github.com/pony5551/PnWind/syscore/service/authservice"
@@ -33,7 +31,7 @@ const extPwdMsg = "外部账号的密码由身份提供方管理"
 // Page_get 自己的资料
 func (c *ProfileCont) Page_get(pnctx *pncontext.PnContext) error {
 	p, err := c.SVC.Get(pnctx)
-	if errors.Is(err, sql.ErrNoRows) {
+	if database.IsNoRows(err) {
 		return pnctx.RespErr(utils.Resp_code_loginFail10002, utils.RespCodeEnum(utils.Resp_code_loginFail10002).CodeParse())
 	}
 	if err != nil {
@@ -144,7 +142,7 @@ func (c *ProfileCont) Page_password(pnctx *pncontext.PnContext) error {
 
 	// 3. 读取本人账号并拦截外部身份源账号（外部账号直接拒收，不计入本地改密限流表）
 	a, err := c.SVC.PasswordAccount(pnctx)
-	if errors.Is(err, sql.ErrNoRows) {
+	if database.IsNoRows(err) {
 		return pnctx.RespErr(utils.Resp_code_loginFail10002, utils.RespCodeEnum(utils.Resp_code_loginFail10002).CodeParse())
 	}
 	if err != nil {
@@ -280,9 +278,9 @@ func (c *ProfileCont) Page_trusteddel(pnctx *pncontext.PnContext) error {
 
 // account 改两步验证的几步共用：取自己的账号，外部账号直接回提示。
 // 返回 nil、nil 时响应已经写好了（账号不在了或者是外部账号），调用的地方直接 return
-func (c *ProfileCont) account(pnctx *pncontext.PnContext) (*profileAccount, error) {
+func (c *ProfileCont) account(pnctx *pncontext.PnContext) (*ProfileAccount, error) {
 	a, err := c.SVC.Account(pnctx)
-	if errors.Is(err, sql.ErrNoRows) {
+	if database.IsNoRows(err) {
 		return nil, pnctx.RespErr(utils.Resp_code_loginFail10002, utils.RespCodeEnum(utils.Resp_code_loginFail10002).CodeParse())
 	}
 	if err != nil {

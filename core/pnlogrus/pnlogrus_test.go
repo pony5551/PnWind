@@ -377,11 +377,11 @@ func TestSetFileOnly(t *testing.T) {
 // mustEval 把路径里的符号链接解开（macOS、Windows 的临时目录路径里可能有）
 func mustEval(t *testing.T, path string) string {
 	t.Helper()
-	real, err := filepath.EvalSymlinks(path)
+	resolved, err := filepath.EvalSymlinks(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return real
+	return resolved
 }
 
 // 换了一天就换到新一天的目录，同时清掉过期的目录
@@ -641,5 +641,51 @@ func TestClosePreventsReopenAndRestartable(t *testing.T) {
 	logFile.mu.Unlock()
 	if !restartedInit {
 		t.Fatal("InitZapLog 后应复位 closed 并恢复打开日志文件句柄")
+	}
+}
+
+// TestDynamicLogLevel 验证 InitZapLog(true) 激活 DebugLevel 与 SetLevel / SetLevelString 运行期动态切换生效。
+func TestDynamicLogLevel(t *testing.T) {
+	oldDir := t.TempDir()
+	oldFile := logFile
+	oldSugar := sugar.Load()
+	oldLevel := Level()
+	logFile = &dayFile{logDir: oldDir, keepDays: defaultKeepDays}
+	t.Cleanup(func() {
+		_ = Close()
+		logFile = oldFile
+		sugar.Store(oldSugar)
+		SetLevel(oldLevel)
+	})
+
+	InitZapLog(false)
+	if Level() != zapcore.InfoLevel {
+		t.Fatalf("InitZapLog(false) 期望 InfoLevel，实际 %v", Level())
+	}
+	Debugf("debug-hidden-at-info")
+
+	InitZapLog(true)
+	if Level() != zapcore.DebugLevel {
+		t.Fatalf("InitZapLog(true) 期望 DebugLevel，实际 %v", Level())
+	}
+	Debugf("debug-visible-at-debug")
+
+	if err := SetLevelString("warn"); err != nil {
+		t.Fatalf("SetLevelString(warn) 不应报错: %v", err)
+	}
+	if Level() != zapcore.WarnLevel {
+		t.Fatalf("SetLevelString(warn) 后级别应为 WarnLevel，实际 %v", Level())
+	}
+	if err := SetLevelString("invalid_lvl"); err == nil {
+		t.Fatal("非法日志级别应返回错误")
+	}
+
+	_ = Close()
+	got := today(t, oldDir)
+	if strings.Contains(got, "debug-hidden-at-info") {
+		t.Fatalf("InfoLevel 下不应输出 Debug 日志:\n%s", got)
+	}
+	if !strings.Contains(got, "debug-visible-at-debug") {
+		t.Fatalf("DebugLevel 下应正常输出 Debug 日志:\n%s", got)
 	}
 }

@@ -1,6 +1,6 @@
 # PnWind
 
-PnWind 是一个 Go 后端框架，用来快速搭建企业中后台的用户管理系统：内核轻量、上手快、性能好。后端基于 Fiber v3、sqlx 和 PostgreSQL（连接池也支持 ClickHouse），配套基于 vue-pure-admin 的管理前端。
+PnWind 是一个 Go 后端框架，用来快速搭建企业中后台的用户管理系统：内核轻量、上手快、性能好。后端基于 Fiber v3、原生 `pgx/v5/pgxpool` 和 PostgreSQL（同时保留独立 ClickHouse 连接池支持），配套基于 vue-pure-admin 的管理前端。
 
 > **版本说明：** 当前 `main` / `2.0` 分支（标签 `v2.0`）为 v2.0 模块化架构主线；原 1.0 架构已归档至 `1.0` 分支（标签 `v1.0`）。
 
@@ -8,9 +8,9 @@ PnWind 是一个 Go 后端框架，用来快速搭建企业中后台的用户管
 
 - **轻量。** 内核只做基础设施：配置、数据库连接池、启动和优雅退出、基础中间件、日志、任务管理。代码平铺直叙，没有多余的抽象。
 - **上手快。** 一个页面三个文件（控制器、服务、结构体），照着现成的页面写。接口地址、参数校验、权限、操作日志都按约定自动对上。
-- **性能好。** HTTP 层是 Fiber v3（fasthttp），数据库用 `pgx/v5/stdlib` + `sqlx` 手写 SQL 参数化查询，并内置 `core/cache` 最小键值缓存（默认有界内存，支持 `DataScope` 部门子树缓存及多活替换 Redis）。
+- **性能好。** HTTP 层是 Fiber v3（fasthttp），PostgreSQL 数据层直接使用原生 `pgx/v5/pgxpool`（零 `database/sql` 桥接、支持管道批处理 `pgx.Batch` 与 `CopyFrom`，异步审计日志单 RTT 批量落库，同时保留独立 ClickHouse 连接池），并内置 16 分片有界缓存 `core/cache`（`TypedCache` + `Singleflight` 防击穿）、统一会话热路径缓存 `syscore/session`（含 20s `UNNEST` 批量异步活跃时间刷新）以及三模式 `core/clustersync` 集群广播总线（默认单机零开销 / `ClusterSync="pg"` 启用 PG 原生 `LISTEN/NOTIFY` 零中间件多活 / 可插拔 Redis）。
 - **模块化底座与迁移引擎。** 支持以标准 Go Module 引入（`core.App` + `app.Use(Module)` + 泛型 `core.GetExt[T]` + `syscore/hooks` 多播事件），内置 `core/pnmigrate` 命名空间 SQL 迁移器（支持 `PnWind migrate status / up / baseline`）与 `PNWIND_*` 环境变量覆盖。
-- **双轨安全认证与鉴权。** JWT 登录，支持 `X-Pwd-Mode: plain` 明文传输（HTTPS）+ 服务端 Argon2id 慢哈希落库并兼容存量 3×MD5 静默原地升级与防降级；管理员（`user_type=1`）与普通用户（`user_type=2`）双通道隔离及双菜单分组（管理菜单 `menu_class=0`、用户菜单 `menu_class=1`），一个账号只能有一处登录，权限细到按钮，操作日志入库；可选配置 LDAP、OIDC 外部认证，支持本地管理员两步验证（TOTP）与 30 天受信浏览器。
+- **双轨安全认证与鉴权。** JWT 登录（支持 `JwtPreviousSecret` 双密钥无感轮换），支持 `X-Pwd-Mode: plain` 明文传输（HTTPS）+ 服务端 Argon2id 慢哈希落库并兼容存量 3×MD5 静默原地升级与防降级；管理员（`user_type=1`）与普通用户（`user_type=2`）双通道隔离及双菜单分组（管理菜单 `menu_class=0`、用户菜单 `menu_class=1`），一个账号只能有一处登录，权限细到按钮，操作日志入库；可选配置 LDAP、OIDC（一次性票据存 `core/cache` 支持多活）外部认证，支持本地管理员两步验证（TOTP，可选 `DataEncKey` AES-256-GCM 静态加密）与 30 天受信浏览器。
 - **八个系统页面、真实工作台与前端可插拔底座。** 内置基础设置（Schema 分组表单 + 原始键值双视图）、管理员、角色（含权限统计角标与一键只读勾选）、菜单（渐进折叠表单 + 后端路由权限一键同步）、部门、在线用户、操作日志、用户，以及彻底隔离的管理员/用户双个人中心（附动态账户安全评分）；首页提供通道隔离的真实聚合工作台与 `Ctrl+K` 全局命令面板，并提供 `src/core/registry.ts`（工作台卡片 / 命令 / 设置标签页注册中心）及 `PnAuthBtn` / `PnFilterBar` / `PnCrudPage` 底座原语。
 - **优雅退出。** 退出时等定时任务、后台协程和进行中的请求全部做完，不设超时。
 - **任务管理。** 按 cron 表达式定时执行的任务，和常驻的后台协程，都由内核管着。
@@ -23,7 +23,7 @@ PnWind 是一个 Go 后端框架，用来快速搭建企业中后台的用户管
 
 | 部分 | 用到的 |
 |---|---|
-| 后端 | Go 1.26、Fiber v3、sqlx、pgx/v5、clickhouse-go、zap、viper、golang-jwt、go-playground/validator |
+| 后端 | Go 1.26、Fiber v3、pgx/v5/pgxpool、clickhouse-go、zap、viper、golang-jwt、go-playground/validator |
 | 前端 | Vue 3、Vite、TypeScript、Element Plus、Pinia（vue-pure-admin 7.0.0） |
 | 数据库 | PostgreSQL；ClickHouse 可选 |
 
@@ -33,7 +33,7 @@ PnWind 是一个 Go 后端框架，用来快速搭建企业中后台的用户管
 |---|---|
 | `main.go` | 装配清单：读配置、连数据库、挂中间件和路由、登记定时任务、启动 |
 | `core/` | 内核，只做基础设施，不知道业务的约定。说明见 [core/CORE.md](core/CORE.md) |
-| `syscore/` | 业务层的公共部分：页面注册和分发（`routers`）、多播事件总线（`hooks`）、Schema 分组配置注册中心（`settings`）、登录校验和权限（`middleware`）、操作日志（`logutils`）、响应码/双轨口令/泛型分页和助手函数（`utils`）、WebSocket（`PnWebSocket`）、登录增强服务插件（`service/authservice`） |
+| `syscore/` | 业务层的公共部分：共享契约（`models`）、统一会话缓存与异步刷新（`session`）、页面注册和分发（`routers`）、多播事件总线（`hooks`）、Schema 分组配置注册中心（`settings`）、登录校验和权限（`middleware`）、操作日志（`logutils`）、响应码/双轨口令/泛型分页和助手函数（`utils`）、WebSocket（`PnWebSocket`）、登录增强模块（`service/authservice`） |
 | `sysauth/` | 管理员登录与退出（本地/LDAP/OIDC/两步验证/受信浏览器）、管理员个人中心（`/sysauth/profile`）、普通用户登录（`/sysuser/auth`），导出 `Module()` |
 | `sysuser/` | 普通用户端受鉴权页面（用户个人中心 `/sysuser/myprofile`，`menu_class = 1`），导出 `Module()` |
 | `sysmgr/` | 八个系统页面（含菜单权限自动扫描同步、基础设置 Schema 分组接口）与真实工作台聚合接口（`/sysmgr/dashboard/overview`），导出 `Module()` |
@@ -76,9 +76,13 @@ _bin/
    | `ServerAddr` | 监听地址，例如 `:9001`。一定要写 |
    | `dbs` | 数据库，一个标签一组：`DBDriver`（`postgres` 或 `clickhouse`）、`DBHost`、`DBPort`、`DBUser`、`DBPass`、`DBName`。主库的标签是 `db1`，必须有 |
    | `JwtSecret` | 登录令牌的签名密钥，至少 32 个字符（支持 `PNWIND_JWT_SECRET` 环境变量覆盖，生产建议走环境变量不落盘）。不够长服务不启动 |
+   | `JwtPreviousSecret` | 可选，JWT 双密钥无感轮换的旧密钥（支持 `PNWIND_JWT_PREVIOUS_SECRET`，设置时须至少 32 字符；新签发只用 `JwtSecret`，验签先验主密钥再平滑回退旧密钥） |
+   | `DataEncKey` | 可选，敏感凭据静态信封加密主密钥（支持 `PNWIND_DATA_ENC_KEY`，支持 64 位 Hex / 32B Base64 / `>= 32` 字符口令，当前用于 TOTP 密钥 AES-256-GCM 落库加密并向下兼容既有明文） |
+   | `LogLevel` | 可选，日志输出级别（`debug`/`info`/`warn`/`error`，支持 `PNWIND_LOG_LEVEL`；`Debug: true` 时默认开启 `debug`） |
    | `LoadRouters` | 装哪几组路由（平滑兼容 `LoadRuters`），每一项是组名和地址前缀，例如 `{"name": "web", "prefix": "/web"}` |
    | `DeviceId` | 节点号（0 到 1023），用来生成雪花 ID，几个实例不能相同 |
    | `OpenDataDelete` | 是否对非超级管理员开放删除数据（超级管理员 `superadmin` 不受此开关限制，生产环境推荐 `false`） |
+   | `ClusterSync` | 可选，多实例缓存/踢线同步模式（支持 `PNWIND_CLUSTER_SYNC`）：默认 `""`/`"local"` 单机模式；设为 `"pg"` 自动启用 PostgreSQL 原生 `LISTEN/NOTIFY` 零中间件多活；也可经 `app.SetClusterSync` 注入 Redis Pub/Sub |
    | `Ldap`、`Oidc` | 可选，外部认证配置节，默认都不启用；启用后启动期自动校验必填项与默认角色 |
 
    其余的（`ProxyProtocol`、`ProxyTrusted`、`PprofAddr`、`LogDir`、`LogFileOnly`、`LogKeepDays` 等）见 [core/CORE.md](core/CORE.md)。
@@ -136,7 +140,7 @@ _bin/
 
 ## 测试
 
-项目带 23 个单元测试包，运行全量测试：
+项目带 25 个单元测试包（含根级 `arch_test.go` 架构分层与 `sync.Map` 红线门禁），运行全量测试：
 
 ```sh
 go test ./...
@@ -150,7 +154,7 @@ go test ./...
 
 ## 致谢
 
-- 后端：[Fiber](https://github.com/gofiber/fiber)、[sqlx](https://github.com/jmoiron/sqlx)、[pgx](https://github.com/jackc/pgx)、[zap](https://github.com/uber-go/zap)、[viper](https://github.com/spf13/viper) 等，完整的依赖见 `go.mod`。
+- 后端：[Fiber](https://github.com/gofiber/fiber)、[pgx/v5](https://github.com/jackc/pgx)、[zap](https://github.com/uber-go/zap)、[viper](https://github.com/spf13/viper) 等，完整的依赖见 `go.mod`。
 - 前端：[vue-pure-admin](https://github.com/pure-admin/vue-pure-admin)（MIT），`frontend/mgr-vue/` 是在它的 7.0.0 上改的，它的许可证在 `frontend/mgr-vue/LICENSE`。
 
 ## 许可证

@@ -1,7 +1,6 @@
 package utils
 
 import (
-	"sync"
 	"testing"
 
 	"github.com/pony5551/PnWind/core"
@@ -42,22 +41,6 @@ func TestMgrFuncsEdgeSafety(t *testing.T) {
 	DbStructToMap(nil, nil, "db")
 	m := map[string]any{}
 	DbStructToMap(m, nil, "db")
-
-	// 并发调用 GoValidatorMap 不再修改全局 CustomTypeTagMap，在 -race 下零竞态
-	var wg sync.WaitGroup
-	for range 8 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for range 50 {
-				_, _ = GoValidatorMap(
-					map[string]any{"n": float64(1.5), "arr": []int{1}},
-					map[string]any{"n": "numeric64", "arr": "IsSlice"},
-				)
-			}
-		}()
-	}
-	wg.Wait()
 }
 
 func TestGenerateSnowFlakeIdNilGuard(t *testing.T) {

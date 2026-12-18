@@ -1,7 +1,6 @@
 package sysauth
 
 import (
-	"database/sql"
 	"errors"
 	"time"
 
@@ -11,7 +10,10 @@ import (
 	log "github.com/pony5551/PnWind/core/pnlogrus"
 	"github.com/pony5551/PnWind/syscore/middleware"
 	"github.com/pony5551/PnWind/syscore/service/authservice"
+	"github.com/pony5551/PnWind/syscore/session"
 	"github.com/pony5551/PnWind/syscore/utils"
+
+	"github.com/jackc/pgx/v5"
 )
 
 type UserAuthService struct {
@@ -26,13 +28,13 @@ type UserAuthService struct {
 //
 // 有没有、过没过期、换不换都在这一条原子 UPSERT 语句里由数据库按唯一索引判断，无需在每次登录前全表 DELETE 过期行。
 func (c *UserAuthService) InsertTokenList(pnctx *pncontext.PnContext, params map[string]interface{}, takeover bool) (nRet int64, err error) {
-	//log.Println(params)
 	params["menusets"] = database.Array(params["menuset"])
+	params["roles"] = database.Array(params["roles"])
 	onConflict := "DO UPDATE SET token_id=EXCLUDED.token_id, roles=EXCLUDED.roles, menuset=EXCLUDED.menuset, " +
 		"ip=EXCLUDED.ip, created_at=EXCLUDED.created_at, updated_at=EXCLUDED.updated_at"
 	if !takeover {
 		params["expired_before"] = time.Now().Add(-middleware.TokenLife)
-		onConflict += " WHERE db_sys_tokenlist.created_at < :expired_before"
+		onConflict += " WHERE db_sys_tokenlist.created_at < @expired_before"
 	}
 	sqlStr :=
 		"INSERT INTO db_sys_tokenlist (" +
@@ -44,36 +46,31 @@ func (c *UserAuthService) InsertTokenList(pnctx *pncontext.PnContext, params map
 			"ip," +
 			"created_at" +
 			") VALUES (" +
-			":token_id," +
-			":user_type," +
-			":user_id," +
-			":roles," +
-			":menusets," +
-			":ip," +
-			":created_at" +
+			"@token_id," +
+			"@user_type," +
+			"@user_id," +
+			"@roles," +
+			"@menusets," +
+			"@ip," +
+			"@created_at" +
 			") ON CONFLICT (user_type, user_id) " + onConflict + " RETURNING id"
 	ctx, cancel := pnctx.DBContext()
 	defer cancel()
-	rows, err := pnctx.DB.NamedQueryContext(ctx, sqlStr, params)
+	nLastInsertId, err := database.GetScalar[int64](ctx, pnctx.DB, sqlStr, pgx.NamedArgs(params))
+	if database.IsNoRows(err) {
+		return 0, nil
+	}
 	if err != nil {
-		//原样记下来:库里没有那个唯一约束时报的错里也带着 unique,下面会把它换成"请勿重复提交",不记的话查不出原因
 		log.Println(err)
 	}
-	//校验是否是重复报错
-	err = utils.GetVerfication(err)
-	if err != nil {
+	if err = utils.GetVerfication(err); err != nil {
 		return 0, err
 	}
-	defer rows.Close()
-	var nLastInsertId int64
-	if rows.Next() {
-		err = rows.Scan(&nLastInsertId)
-		if err != nil {
-			return 0, err
+	// 新令牌原子写入成功后立即失效该账号可能残留在 L1/L2 中的旧令牌缓存（顶号/重新登录均即时生效）
+	if nLastInsertId > 0 {
+		if uid, ok := params["user_id"].(string); ok && uid != "" {
+			session.Default().InvalidateUsers(ctx, false, uid)
 		}
-	}
-	if err = rows.Err(); err != nil {
-		return 0, err
 	}
 	return nLastInsertId, nil
 }
@@ -83,9 +80,9 @@ func (c *UserAuthService) InsertTokenList(pnctx *pncontext.PnContext, params map
 func (c *UserAuthService) SignedIn(pnctx *pncontext.PnContext, userId string) bool {
 	ctx, cancel := pnctx.DBContext()
 	defer cancel()
-	var exists bool
-	if err := pnctx.DB.GetContext(ctx, &exists, "select exists(select 1 from db_sys_tokenlist where user_type=1 and user_id=$1 and created_at >= $2)",
-		userId, time.Now().Add(-middleware.TokenLife)); err != nil {
+	exists, err := database.GetScalar[bool](ctx, pnctx.DB, "select exists(select 1 from db_sys_tokenlist where user_type=1 and user_id=$1 and created_at >= $2)",
+		userId, time.Now().Add(-middleware.TokenLife))
+	if err != nil {
 		log.Println(err)
 	}
 	return exists
@@ -106,22 +103,21 @@ func (c *UserAuthService) ExtAccount(pnctx *pncontext.PnContext, u authservice.E
 	defer cancel()
 
 	u.RealName, u.Email = authservice.Clip(u.RealName, 100), authservice.Clip(u.Email, 100) // 列是 varchar(100)
-	user := &SysAdmin{}
-	err := db.GetContext(ctx, user, "select "+adminCols+" from db_sys_admin where auth_src=$1 and ext_id=$2 and deleted_at is null", u.Src, u.ExtId)
+	foundUser, err := database.Get[SysAdmin](ctx, db, "select "+adminCols+" from db_sys_admin where auth_src=$1 and ext_id=$2 and deleted_at is null", u.Src, u.ExtId)
 	if err == nil {
 		//只是给页面看的,更新不了只记日志,不让这次登录失败
-		if _, err := db.ExecContext(ctx, `update db_sys_admin set real_name=COALESCE(NULLIF($1,''),real_name), email=COALESCE(NULLIF($2,''),email)
+		if _, err := db.Exec(ctx, `update db_sys_admin set real_name=COALESCE(NULLIF($1,''),real_name), email=COALESCE(NULLIF($2,''),email)
 			where auth_src=$3 and ext_id=$4`, u.RealName, u.Email, u.Src, u.ExtId); err != nil {
 			log.Println(err)
 		}
-		return user, nil
+		return &foundUser, nil
 	}
-	if !errors.Is(err, sql.ErrNoRows) {
+	if !database.IsNoRows(err) {
 		return nil, err
 	}
 
-	var exists bool
-	if err = db.GetContext(ctx, &exists, "select exists(select 1 from db_sys_admin where auth_src=$1 and ext_id=$2)", u.Src, u.ExtId); err != nil {
+	exists, err := database.GetScalar[bool](ctx, db, "select exists(select 1 from db_sys_admin where auth_src=$1 and ext_id=$2)", u.Src, u.ExtId)
+	if err != nil {
 		return nil, err
 	}
 	if exists {
@@ -134,7 +130,8 @@ func (c *UserAuthService) ExtAccount(pnctx *pncontext.PnContext, u authservice.E
 	name := authservice.Clip(u.Username, 100-len(u.Src)-1)
 	taken := true
 	for _, candidate := range []string{name, name + "_" + u.Src} {
-		if err = db.GetContext(ctx, &taken, "select exists(select 1 from db_sys_admin where user_id=$1 or username=$1 or phone=$1 or email=$1)", candidate); err != nil {
+		taken, err = database.GetScalar[bool](ctx, db, "select exists(select 1 from db_sys_admin where user_id=$1 or username=$1 or phone=$1 or email=$1)", candidate)
+		if err != nil {
 			return nil, err
 		}
 		if !taken {
@@ -150,7 +147,7 @@ func (c *UserAuthService) ExtAccount(pnctx *pncontext.PnContext, u authservice.E
 	if err != nil {
 		return nil, err
 	}
-	user = &SysAdmin{
+	user := &SysAdmin{
 		UserId:   u.Src + "_" + id,
 		Username: name,
 		Password: "!" + authservice.RandToken(16), //本地口令比的是三重MD5或bcrypt,带 ! 的串谁也对不上;本地登录也先按 auth_src = '' 过滤
@@ -159,7 +156,7 @@ func (c *UserAuthService) ExtAccount(pnctx *pncontext.PnContext, u authservice.E
 		AuthSrc:  u.Src,
 	}
 	//两处同时第一次登录时,后到的撞上唯一约束、这次登录失败,再登录一次就是"找到了"
-	_, err = db.ExecContext(ctx, `insert into db_sys_admin (user_id, username, password, real_name, email, roles, status, created_ip, auth_src, ext_id)
+	_, err = db.Exec(ctx, `insert into db_sys_admin (user_id, username, password, real_name, email, roles, status, created_ip, auth_src, ext_id)
 		values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
 		user.UserId, user.Username, user.Password, u.RealName, u.Email, database.Array(roles), user.Status, pnctx.IP(), u.Src, u.ExtId)
 	if err != nil {

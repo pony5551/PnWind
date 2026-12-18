@@ -2,18 +2,18 @@ package utils
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"slices"
 	"strconv"
 	"time"
 
 	"github.com/pony5551/PnWind/core/cache"
+	"github.com/pony5551/PnWind/core/clustersync"
 	"github.com/pony5551/PnWind/core/database"
 	"github.com/pony5551/PnWind/core/pncontext"
-	"github.com/pony5551/PnWind/sysmgr/models"
+	"github.com/pony5551/PnWind/syscore/models"
 
-	"github.com/jmoiron/sqlx"
+	"github.com/jackc/pgx/v5"
 )
 
 // SuperAdminUserID 系统超级管理员保留 user_id 常量。
@@ -24,14 +24,24 @@ const deptSubtreeCachePrefix = "pnwind:dept:subtree:"
 // DeptScopeCacheTTL 是部门子树 DataScope 缓存的默认有效期；部门发生增删改时会主动失效全部子树缓存。
 var DeptScopeCacheTTL = 5 * time.Minute
 
-// InvalidateDeptScopeCache 失效全部已缓存的部门子树范围。
-// 部门表（db_sys_dept）在事务提交后发生新增、修改或删除时必须调用，确保跨请求与多活（Redis Store）即时生效。
+func init() {
+	clustersync.SubscribeDefault(func(ev clustersync.Event) {
+		if ev.Topic == clustersync.TopicDeptChanged || ev.Topic == clustersync.TopicReconnect {
+			cache.Default().DeletePrefix(context.Background(), deptSubtreeCachePrefix)
+		}
+	})
+}
+
+// InvalidateDeptScopeCache 失效全部已缓存的部门子树范围（本机 0ms 失效并经集群同步总线广播至所有节点）。
+// 部门表（db_sys_dept）在事务提交后发生新增、修改或删除时必须调用，确保跨请求与多活即时生效。
 func InvalidateDeptScopeCache(ctx ...context.Context) {
 	c := context.Background()
 	if len(ctx) > 0 && ctx[0] != nil {
 		c = ctx[0]
 	}
-	cache.Default().DeletePrefix(c, deptSubtreeCachePrefix)
+	_ = clustersync.PublishDefault(c, clustersync.Event{
+		Topic: clustersync.TopicDeptChanged,
+	})
 }
 
 // DataScope 描述当前已认证操作者在无 ORM 场景下的服务端可信数据可见范围。
@@ -68,13 +78,27 @@ func ResolveAdminScope(ctx context.Context, q RbacQuerier, pnctx *pncontext.PnCo
 	if q == nil {
 		return nil, errors.New("数据库连接未初始化")
 	}
-	var deptID int64
-	err := q.GetContext(ctx, &deptID, "SELECT dept_id FROM db_sys_admin WHERE user_id = $1 AND deleted_at IS NULL", uid)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, pncontext.NewError(Resp_code_authFail30002, "当前管理员账号不存在或已删除")
+	// 非事务查询优先复用会话 Principal 内联缓存的 dept_id（零额外查库）；
+	// 事务（pgx.Tx）内或未携带 dept_id 时实时查库，确保事务快照一致性。
+	_, isTx := q.(pgx.Tx)
+	var (
+		deptID  int64
+		hasDept bool
+	)
+	if !isTx {
+		if da, ok := pnctx.TokenList.(models.DeptAware); ok {
+			deptID, hasDept = da.GetDeptID()
+		}
 	}
-	if err != nil {
-		return nil, err
+	if !hasDept {
+		var err error
+		deptID, err = database.GetScalar[int64](ctx, q, "SELECT dept_id FROM db_sys_admin WHERE user_id = $1 AND deleted_at IS NULL", uid)
+		if database.IsNoRows(err) {
+			return nil, pncontext.NewError(Resp_code_authFail30002, "当前管理员账号不存在或已删除")
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
 	scope.DeptId = deptID
 	if deptID <= 0 {
@@ -82,9 +106,8 @@ func ResolveAdminScope(ctx context.Context, q RbacQuerier, pnctx *pncontext.PnCo
 		return scope, nil
 	}
 
-	// 仅在普通连接池（*sqlx.DB）读取时使用部门子树缓存；
-	// 事务（*sqlx.Tx）内及单元测试 mock 查询器始终实时查库，确保事务快照一致性与测试隔离。
-	_, useCache := q.(*sqlx.DB)
+	// 非事务查询使用部门子树缓存；事务（pgx.Tx）内始终实时查库，确保事务快照一致性。
+	useCache := !isTx
 	cacheKey := deptSubtreeCachePrefix + strconv.FormatInt(deptID, 10)
 	if useCache {
 		if cached, ok := cache.GetJSON[[]int64](ctx, cache.Default(), cacheKey); ok && len(cached) > 0 {
@@ -93,8 +116,7 @@ func ResolveAdminScope(ctx context.Context, q RbacQuerier, pnctx *pncontext.PnCo
 		}
 	}
 
-	var deptIDs []int64
-	err = q.SelectContext(ctx, &deptIDs, `
+	deptIDs, err := database.SelectScalar[int64](ctx, q, `
 		WITH RECURSIVE sub(id, depth) AS (
 			SELECT id, 1 FROM db_sys_dept WHERE id = $1
 			UNION ALL
@@ -117,7 +139,7 @@ func ResolveAdminScope(ctx context.Context, q RbacQuerier, pnctx *pncontext.PnCo
 }
 
 // ScopeDeptClause 生成带外层括号的部门隔离 WHERE 片段，并将安全数组参数写入 params["_scope_dept_ids"]。
-// 返回值形如 ` AND ("dept_id" = ANY(:_scope_dept_ids))`，避免与周边 OR 条件产生运算符优先级短路。
+// 返回值形如 ` AND ("dept_id" = ANY(@_scope_dept_ids))`，避免与周边 OR 条件产生运算符优先级短路。
 func ScopeDeptClause(scope *DataScope, column string, params map[string]any) (string, error) {
 	if scope == nil || scope.Unrestricted {
 		return "", nil
@@ -127,7 +149,7 @@ func ScopeDeptClause(scope *DataScope, column string, params map[string]any) (st
 		return "", err
 	}
 	params["_scope_dept_ids"] = database.Array(scope.AllowedDeptIDs)
-	return " AND (" + quotedCol + " = ANY(:_scope_dept_ids))", nil
+	return " AND (" + quotedCol + " = ANY(@_scope_dept_ids))", nil
 }
 
 // CheckDeptInScope 校验目标部门是否落在当前操作者的数据权限范围内。
@@ -140,8 +162,3 @@ func CheckDeptInScope(scope *DataScope, targetDeptID int64) bool {
 	}
 	return slices.Contains(scope.AllowedDeptIDs, targetDeptID)
 }
-
-var (
-	_ RbacQuerier = (*sqlx.DB)(nil)
-	_ RbacQuerier = (*sqlx.Tx)(nil)
-)

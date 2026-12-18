@@ -1,15 +1,15 @@
 package sysmgr
 
 import (
-	"slices"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
+
+	"github.com/pony5551/PnWind/core/database"
 	"github.com/pony5551/PnWind/core/pncontext"
 	"github.com/pony5551/PnWind/syscore/settings"
 	"github.com/pony5551/PnWind/syscore/utils"
 	"github.com/pony5551/PnWind/sysmgr/models"
-
-	"github.com/jmoiron/sqlx"
 )
 
 // SysConfigSchemaSaveForm 是按 Schema 分组批量保存系统配置的表单。
@@ -22,14 +22,7 @@ func hasAdminPerm(pnctx *pncontext.PnContext, permKey string) bool {
 	if pnctx == nil || pnctx.TokenList == nil || pnctx.TokenList.GetUserType() != models.UserTypeAdmin {
 		return false
 	}
-	if utils.IsSuperAdmin(pnctx) {
-		return true
-	}
-	tok, ok := pnctx.TokenList.(*models.SysTokenList)
-	if !ok || tok == nil {
-		return false
-	}
-	return slices.Contains(tok.UserMenuSet, permKey)
+	return utils.CallerHasPerm(pnctx, permKey)
 }
 
 // Page_schemaget 返回 Schema 分组配置元数据与当前数据库值（需具备 m_sysconfigs:list 权限）。
@@ -64,8 +57,8 @@ func (c *SysConfigsService) ReadAllMap(pnctx *pncontext.PnContext) (map[string]s
 	ctx, cancel := pnctx.DBContext()
 	defer cancel()
 
-	var list []models.SysConfig
-	if err := pnctx.DB.SelectContext(ctx, &list, "SELECT config_id, sort, key, value, remark FROM db_sys_config ORDER BY sort, config_id ASC LIMIT 10000"); err != nil {
+	list, err := database.Select[models.SysConfig](ctx, pnctx.DB, "SELECT config_id, sort, key, value, remark FROM db_sys_config ORDER BY sort, config_id ASC LIMIT 10000")
+	if err != nil {
 		return nil, err
 	}
 	out := make(map[string]settings.RowMeta, len(list))
@@ -121,11 +114,11 @@ func (c *SysConfigsService) SaveSchemaGroup(pnctx *pncontext.PnContext, form *Sy
 		return nil
 	}
 
-	err := pnctx.Tx(func(tx *sqlx.Tx) error {
+	err := pnctx.Tx(func(tx pgx.Tx) error {
 		ctx, cancel := pnctx.DBContext()
 		defer cancel()
 		for _, item := range updates {
-			_, err := tx.ExecContext(ctx, `
+			_, err := tx.Exec(ctx, `
 INSERT INTO db_sys_config (sort, key, value, remark)
 VALUES ($1, $2, $3, $4)
 ON CONFLICT (sort, key) DO UPDATE SET value = EXCLUDED.value`,

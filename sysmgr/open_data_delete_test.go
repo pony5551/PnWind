@@ -6,10 +6,7 @@ package sysmgr
 import (
 	"bytes"
 	"context"
-	"database/sql"
-	"database/sql/driver"
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -18,13 +15,15 @@ import (
 	"time"
 
 	"github.com/pony5551/PnWind/core"
+	"github.com/pony5551/PnWind/core/database"
 	"github.com/pony5551/PnWind/core/pncontext"
 	"github.com/pony5551/PnWind/core/pnlibs"
 	"github.com/pony5551/PnWind/syscore/utils"
 	"github.com/pony5551/PnWind/sysmgr/models"
 
 	"github.com/gofiber/fiber/v3"
-	"github.com/jmoiron/sqlx"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // delSQLState 并发安全记录单次用例期间触发的所有 SQL 语句。
@@ -47,79 +46,29 @@ func (s *delSQLState) snapshot() []string {
 	return out
 }
 
-type delSQLConnector struct{ state *delSQLState }
-
-func (c *delSQLConnector) Connect(context.Context) (driver.Conn, error) {
-	return &delSQLConn{state: c.state}, nil
-}
-
-func (c *delSQLConnector) Driver() driver.Driver { return delSQLDriver{} }
-
-type delSQLDriver struct{}
-
-func (delSQLDriver) Open(string) (driver.Conn, error) {
-	return nil, errors.New("unused: use sql.OpenDB with delSQLConnector")
-}
-
-type delSQLConn struct{ state *delSQLState }
-
-func (c *delSQLConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unused") }
-func (c *delSQLConn) Close() error                        { return nil }
-func (c *delSQLConn) Begin() (driver.Tx, error)           { return delSQLTx{}, nil }
-func (c *delSQLConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
-	return delSQLTx{}, nil
-}
-
-func (c *delSQLConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
-	c.state.record(query)
-	return driver.RowsAffected(1), nil
-}
-
-func (c *delSQLConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
-	c.state.record(query)
-	if strings.Contains(query, "SELECT EXISTS(") {
-		return &delSQLRows{
-			cols: []string{"exists"},
-			data: [][]driver.Value{{false}},
-		}, nil
-	}
-	return &delSQLRows{cols: []string{"id"}}, nil
-}
-
-type delSQLTx struct{}
-
-func (delSQLTx) Commit() error   { return nil }
-func (delSQLTx) Rollback() error { return nil }
-
-type delSQLRows struct {
-	cols []string
-	data [][]driver.Value
-	idx  int
-}
-
-func (r *delSQLRows) Columns() []string { return r.cols }
-func (r *delSQLRows) Close() error      { return nil }
-func (r *delSQLRows) Next(dest []driver.Value) error {
-	if r.idx >= len(r.data) {
-		return io.EOF
-	}
-	copy(dest, r.data[r.idx])
-	r.idx++
-	return nil
-}
-
-func openDeleteGuardDB(t *testing.T) (*sqlx.DB, *delSQLState) {
+func openDeleteGuardDB(t *testing.T) (database.DB, *delSQLState) {
 	t.Helper()
 	st := &delSQLState{}
-	rawDB := sql.OpenDB(&delSQLConnector{state: st})
-	t.Cleanup(func() { _ = rawDB.Close() })
-	return sqlx.NewDb(rawDB, "postgres"), st
+	db := &mockPgxDB{
+		execFn: func(_ context.Context, query string, _ ...any) (pgconn.CommandTag, error) {
+			st.record(query)
+			return pgconn.NewCommandTag("OK 1"), nil
+		},
+		queryFn: func(_ context.Context, query string, _ ...any) (pgx.Rows, error) {
+			st.record(query)
+			if strings.Contains(query, "SELECT EXISTS(") {
+				return newMockRows([]string{"exists"}, []any{false}), nil
+			}
+			return newMockRows([]string{"id"}), nil
+		},
+	}
+	return db, st
 }
 
 // callDeleteEndpoint 经真实 Fiber 路由与 utils.ErrorHandler 调用删除/清空控制器方法。
 func callDeleteEndpoint(
 	t *testing.T,
-	db *sqlx.DB,
+	db database.DB,
 	tok *models.SysTokenList,
 	handler func(*pncontext.PnContext) error,
 	body string,

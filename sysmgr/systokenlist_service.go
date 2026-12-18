@@ -4,14 +4,15 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/pony5551/PnWind/core/database"
 	"github.com/pony5551/PnWind/core/pageservice"
 	"github.com/pony5551/PnWind/core/pncontext"
 	"github.com/pony5551/PnWind/syscore/utils"
 	"github.com/pony5551/PnWind/sysmgr/models"
-
-	"github.com/jmoiron/sqlx"
 )
 
 // SysTokenListService Token列表业务服务层
@@ -30,75 +31,75 @@ type SysTokenListListRoot struct {
 	Data SysTokenListListData
 }
 
-type SysTokenListListItem map[string]interface{}
+// SysTokenListListItem 在线令牌列表行（强类型零反射，附加前端表格 key，JSON 字段与既有接口完全一致）。
+type SysTokenListListItem struct {
+	Key uint64 `json:"key"`
+	models.SysTokenListRow
+}
 
-// ReadList 查询Token列表（分页），接收强类型 *SysTokenListListRoot 并完整向上传播错误。
+// ReadList 查询Token列表（分页），复用 utils.QueryPage 并在零反射下组装强类型列表项。
 func (c *SysTokenListService) ReadList(pnctx *pncontext.PnContext, dataRoot *SysTokenListListRoot, params models.SysTokenListSearchParams) error {
 	if pnctx.DB == nil {
 		return fmt.Errorf("数据库连接未初始化")
 	}
-	limit, offset, normSize, normPage := models.NormalizePage(params.PageSize, params.CurrentPage, models.DefaultPageSize)
-	dbParams := map[string]any{
-		"pageSize": limit,
-		"offset":   offset,
-	}
+	limit, _, normSize, normPage := models.NormalizePage(params.PageSize, params.CurrentPage, models.DefaultPageSize)
+	dbParams := map[string]any{}
 
 	strWhere := " WHERE (1=1)"
 	if params.UserId != "" {
 		dbParams["user_id"] = params.UserId
-		strWhere += " AND user_id=:user_id"
+		strWhere += " AND user_id=@user_id"
 	}
 	if params.UserType > 0 {
 		dbParams["user_type"] = params.UserType
-		strWhere += " AND user_type=:user_type"
+		strWhere += " AND user_type=@user_type"
 	}
 	if params.Ip != "" {
 		dbParams["ip"] = utils.EscapeLikeParam(params.Ip)
-		strWhere += ` AND ip LIKE :ip ESCAPE '\'`
+		strWhere += ` AND ip LIKE @ip ESCAPE '\'`
 	}
-	// 起止时间带着时区（见 SysTokenListSearchParams），和带时区的 created_at 比的是同一个时刻
+	// 起止时间带着时区（见 SysTokenListSearchParams），解析为 time.Time 以全 QueryExecMode 兼容二进制编码
 	if params.StartTime != "" {
-		dbParams["starttime"] = params.StartTime
-		strWhere += " AND created_at >= :starttime"
+		if t, perr := time.Parse(time.RFC3339, params.StartTime); perr == nil {
+			dbParams["starttime"] = t
+		} else {
+			dbParams["starttime"] = params.StartTime
+		}
+		strWhere += " AND created_at >= @starttime"
 	}
 	if params.EndTime != "" {
-		dbParams["endtime"] = params.EndTime
-		strWhere += " AND created_at <= :endtime"
+		if t, perr := time.Parse(time.RFC3339, params.EndTime); perr == nil {
+			dbParams["endtime"] = t
+		} else {
+			dbParams["endtime"] = params.EndTime
+		}
+		strWhere += " AND created_at <= @endtime"
 	}
 
 	ctx, cancel := pnctx.DBContext()
 	defer cancel()
 
-	strSQL1 := "SELECT COUNT(*) FROM db_sys_tokenlist" + strWhere
-	total, err := utils.NamedCount(ctx, pnctx.DB, strSQL1, dbParams)
-	if err != nil {
-		return err
-	}
-	dataRoot.Data.Total = total
-
-	strSQL := "SELECT id, token_id, user_type, user_id, ip, created_at, updated_at FROM db_sys_tokenlist" +
+	countSQL := "SELECT COUNT(*) FROM db_sys_tokenlist" + strWhere
+	listSQL := "SELECT id, token_id, user_type, user_id, ip, created_at, updated_at FROM db_sys_tokenlist" +
 		strWhere +
-		" ORDER BY id DESC LIMIT :pageSize OFFSET :offset"
-	rows, err := pnctx.DB.NamedQueryContext(ctx, strSQL, dbParams)
+		" ORDER BY id DESC LIMIT @limit OFFSET @offset"
+	page, err := utils.QueryPage[models.SysTokenListRow](ctx, pnctx.DB, countSQL, listSQL, dbParams, utils.PageParams{
+		CurrentPage: normPage,
+		PageSize:    limit,
+	})
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		v := models.SysTokenListRow{}
-		if err = rows.StructScan(&v); err != nil {
-			return err
-		}
-		mn := SysTokenListListItem{}
-		mn["key"] = v.Id
-		utils.DbStructToMap(mn, &v, "db")
-		dataRoot.Data.List = append(dataRoot.Data.List, mn)
-	}
-	if err = rows.Err(); err != nil {
-		return err
-	}
+	dataRoot.Data.Total = page.Total
 	dataRoot.Data.PageSize = normSize
 	dataRoot.Data.CurrentPage = normPage
+	dataRoot.Data.List = make([]SysTokenListListItem, len(page.List))
+	for i := range page.List {
+		dataRoot.Data.List[i] = SysTokenListListItem{
+			Key:             page.List[i].Id,
+			SysTokenListRow: page.List[i],
+		}
+	}
 	return nil
 }
 
@@ -109,7 +110,7 @@ func (c *SysTokenListService) Delete(pnctx *pncontext.PnContext, ids []int64) er
 		return nil
 	}
 	var kicked []string
-	err := pnctx.Tx(func(tx *sqlx.Tx) error {
+	err := pnctx.Tx(func(tx pgx.Tx) error {
 		ctx, cancel := pnctx.DBContext()
 		defer cancel()
 
@@ -139,10 +140,10 @@ func validateTokenKickTargets(ctx context.Context, q utils.RbacQuerier, pnctx *p
 		UserType int16  `db:"user_type"`
 		UserId   string `db:"user_id"`
 	}
-	var targets []tokenTargetRow
-	if err := q.SelectContext(ctx, &targets,
+	targets, err := database.Select[tokenTargetRow](ctx, q,
 		"SELECT user_type, user_id FROM db_sys_tokenlist WHERE id = ANY($1) FOR UPDATE",
-		database.Array(ids)); err != nil {
+		database.Array(ids))
+	if err != nil {
 		return err
 	}
 
@@ -172,10 +173,10 @@ func validateTokenKickTargets(ctx context.Context, q utils.RbacQuerier, pnctx *p
 		UserId string `db:"user_id"`
 		DeptId int64  `db:"dept_id"`
 	}
-	var admins []adminTarget
-	if err := q.SelectContext(ctx, &admins,
+	admins, err := database.Select[adminTarget](ctx, q,
 		"SELECT id, user_id, dept_id FROM db_sys_admin WHERE user_id = ANY($1)",
-		database.Array(adminUIDs)); err != nil {
+		database.Array(adminUIDs))
+	if err != nil {
 		return err
 	}
 	adminIDs := make([]int64, 0, len(admins))

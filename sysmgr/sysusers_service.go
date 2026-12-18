@@ -3,16 +3,15 @@ package sysmgr
 import (
 	"fmt"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/pony5551/PnWind/core"
 	"github.com/pony5551/PnWind/core/database"
 	"github.com/pony5551/PnWind/core/pageservice"
 	"github.com/pony5551/PnWind/core/pncontext"
-	"github.com/pony5551/PnWind/core/util"
 	"github.com/pony5551/PnWind/syscore/hooks"
 	"github.com/pony5551/PnWind/syscore/utils"
 	"github.com/pony5551/PnWind/sysmgr/models"
-
-	"github.com/jmoiron/sqlx"
 )
 
 // SysUsersService 用户管理页的服务（用户表 db_sys_users）
@@ -31,85 +30,75 @@ type SysUsersListRoot struct {
 	Data SysUsersListData
 }
 
-type SysUsersListItem map[string]interface{}
+// SysUsersListItem 用户列表行（强类型零反射，附加前端表格 key，JSON 字段与既有接口完全一致）。
+type SysUsersListItem struct {
+	Key int64 `json:"key"`
+	models.SysUsers
+}
 
-// ReadList 查询用户列表（分页，不返回密码字段，不含已删除的），接收强类型 *SysUsersListRoot 并完整返回错误。
+// ReadList 查询用户列表（分页，不返回密码字段，不含已删除的），复用 utils.QueryPage 并在零反射下组装强类型列表项。
 func (c *SysUsersService) ReadList(pnctx *pncontext.PnContext, dataRoot *SysUsersListRoot, params models.SysUsersSearchParams) error {
 	if pnctx.DB == nil {
 		return fmt.Errorf("数据库连接未初始化")
 	}
-	limit, offset, normSize, normPage := models.NormalizePage(params.PageSize, params.CurrentPage, models.DefaultPageSize)
-	dbParams := map[string]any{
-		"pageSize": limit,
-		"offset":   offset,
-	}
+	limit, _, normSize, normPage := models.NormalizePage(params.PageSize, params.CurrentPage, models.DefaultPageSize)
+	dbParams := map[string]any{}
 
 	strWhere := " WHERE deleted_at IS NULL"
 	if params.UserId != "" {
 		dbParams["user_id"] = params.UserId
-		strWhere += " AND user_id=:user_id"
+		strWhere += " AND user_id=@user_id"
 	}
 	if params.Name != "" {
 		dbParams["name"] = utils.EscapeLikeParam(params.Name)
-		strWhere += ` AND name LIKE :name ESCAPE '\'`
+		strWhere += ` AND name LIKE @name ESCAPE '\'`
 	}
 	if params.Email != "" {
 		dbParams["email"] = utils.EscapeLikeParam(params.Email)
-		strWhere += ` AND email LIKE :email ESCAPE '\'`
+		strWhere += ` AND email LIKE @email ESCAPE '\'`
 	}
 	if params.Phone != "" {
 		dbParams["phone"] = utils.EscapeLikeParam(params.Phone)
-		strWhere += ` AND phone LIKE :phone ESCAPE '\'`
+		strWhere += ` AND phone LIKE @phone ESCAPE '\'`
 	}
 	if params.Type != 0 {
 		dbParams["type"] = params.Type
-		strWhere += " AND type=:type"
+		strWhere += " AND type=@type"
 	}
 	if params.Status != nil {
 		dbParams["status"] = *params.Status
-		strWhere += " AND status=:status"
+		strWhere += " AND status=@status"
 	}
 
 	ctx, cancel := pnctx.DBContext()
 	defer cancel()
 
-	// 查询总数
-	strSQL1 := "SELECT COUNT(*) FROM db_sys_users" + strWhere
-	total, err := utils.NamedCount(ctx, pnctx.DB, strSQL1, dbParams)
-	if err != nil {
-		return err
-	}
-	dataRoot.Data.Total = total
-
-	// 查询列表（显式排除密码字段）
-	strSQL := `SELECT id, user_id, name, type, status, email, phone, roles,
+	countSQL := "SELECT COUNT(*) FROM db_sys_users" + strWhere
+	listSQL := `SELECT id, user_id, name, type, status, email, phone, roles,
 config, verified_id, remark,
 last_login_ip, last_login_at, created_ip, created_at, updated_at FROM db_sys_users` + strWhere +
-		" ORDER BY id DESC LIMIT :pageSize OFFSET :offset"
-	rows, err := pnctx.DB.NamedQueryContext(ctx, strSQL, dbParams)
+		" ORDER BY id DESC LIMIT @limit OFFSET @offset"
+	page, err := utils.QueryPage[models.SysUsers](ctx, pnctx.DB, countSQL, listSQL, dbParams, utils.PageParams{
+		CurrentPage: normPage,
+		PageSize:    limit,
+	})
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		v := models.SysUsers{}
-		if err = rows.StructScan(&v); err != nil {
-			return err
-		}
-		mn := SysUsersListItem{}
-		mn["key"] = v.Id
-		utils.DbStructToMap(mn, &v, "db")
-		dataRoot.Data.List = append(dataRoot.Data.List, mn)
-	}
-	if err = rows.Err(); err != nil {
-		return err
-	}
+	dataRoot.Data.Total = page.Total
 	dataRoot.Data.PageSize = normSize
 	dataRoot.Data.CurrentPage = normPage
+	dataRoot.Data.List = make([]SysUsersListItem, len(page.List))
+	for i := range page.List {
+		dataRoot.Data.List[i] = SysUsersListItem{
+			Key:      page.List[i].Id,
+			SysUsers: page.List[i],
+		}
+	}
 	return nil
 }
 
-// Insert 新增用户。user_id、created_at 由表上的默认值填；非空密码统一经服务端 bcrypt 慢哈希后入库。
+// Insert 新增用户。user_id、created_at 由表上的默认值填；非空密码统一经服务端慢哈希入库；零反射直接走位置参数。
 func (c *SysUsersService) Insert(pnctx *pncontext.PnContext, dataForm *models.SysUsersAddForm) (err error) {
 	if dataForm.Config == "" {
 		dataForm.Config = "{}"
@@ -117,7 +106,7 @@ func (c *SysUsersService) Insert(pnctx *pncontext.PnContext, dataForm *models.Sy
 	if dataForm.Roles == nil {
 		dataForm.Roles = database.StringArray{}
 	}
-	dbParams := util.StructToMap(*dataForm, "db")
+	passwordHash := ""
 	if dataForm.Password != "" {
 		pwdMode := utils.PasswordModeFromCtx(pnctx.Ctx, "")
 		if pwdMode == utils.PwdModePlain {
@@ -129,19 +118,21 @@ func (c *SysUsersService) Insert(pnctx *pncontext.PnContext, dataForm *models.Sy
 		if herr != nil {
 			return pncontext.NewError(utils.Resp_code_paramParsel20002, herr.Error())
 		}
-		dbParams["password"] = hashedPwd
+		passwordHash = hashedPwd
 	}
 	ctx, cancel := pnctx.DBContext()
 	defer cancel()
-	if err := utils.EnsureUserRolesValid(ctx, pnctx.DB, []string(dataForm.Roles)); err != nil {
+	if err := utils.EnsureUserRolesValid(ctx, pnctx.DB, dataForm.Roles); err != nil {
 		return err
 	}
 	sqlStr := `INSERT INTO db_sys_users
 (name, type, status, email, phone, roles, password, config, remark, created_ip)
-VALUES (:name, :type, :status, :email, :phone, :roles, :password, :config, :remark, :created_ip)`
-	dbParams["roles"] = database.Array([]string(dataForm.Roles))
-	dbParams["created_ip"] = pnctx.IP()
-	_, err = pnctx.DB.NamedExecContext(ctx, sqlStr, dbParams)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`
+	_, err = pnctx.DB.Exec(ctx, sqlStr,
+		dataForm.Name, dataForm.Type, dataForm.Status,
+		dataForm.Email, dataForm.Phone, database.Array(dataForm.Roles),
+		passwordHash, dataForm.Config, dataForm.Remark, pnctx.IP(),
+	)
 	return c.dupErr(err)
 }
 
@@ -157,31 +148,34 @@ func (c *SysUsersService) Update(pnctx *pncontext.PnContext, dataForm *models.Sy
 	}
 	var kicked []string
 	var blocked []string
-	err := pnctx.Tx(func(tx *sqlx.Tx) error {
+	err := pnctx.Tx(func(tx pgx.Tx) error {
 		ctx, cancel := pnctx.DBContext()
 		defer cancel()
 
-		var cur struct {
+		type userCur struct {
 			UserId string               `db:"user_id"`
 			Roles  database.StringArray `db:"roles"`
 		}
-		if err := tx.GetContext(ctx, &cur, "SELECT user_id, roles FROM db_sys_users WHERE id=$1 FOR UPDATE", dataForm.Id); err != nil {
+		cur, err := database.Get[userCur](ctx, tx, "SELECT user_id, roles FROM db_sys_users WHERE id=$1 FOR UPDATE", dataForm.Id)
+		if err != nil {
 			return err
 		}
-		if err := utils.EnsureUserRolesValid(ctx, tx, []string(dataForm.Roles)); err != nil {
+		if err := utils.EnsureUserRolesValid(ctx, tx, dataForm.Roles); err != nil {
 			return err
 		}
-		rolesChanged := !utils.SameStringSet([]string(cur.Roles), []string(dataForm.Roles))
+		rolesChanged := !utils.SameStringSet(cur.Roles, dataForm.Roles)
 
 		sqlStr := `UPDATE db_sys_users SET
-name=:name, type=:type, status=:status,
-email=:email, phone=:phone, roles=:roles,
-config=:config, remark=:remark,
+name=$1, type=$2, status=$3,
+email=$4, phone=$5, roles=$6,
+config=$7, remark=$8,
 updated_at=CURRENT_TIMESTAMP
-WHERE id=:id`
-		dbParams := util.StructToMap(*dataForm, "db")
-		dbParams["roles"] = database.Array([]string(dataForm.Roles))
-		if _, err := tx.NamedExecContext(ctx, sqlStr, dbParams); err != nil {
+WHERE id=$9`
+		if _, err := tx.Exec(ctx, sqlStr,
+			dataForm.Name, dataForm.Type, dataForm.Status,
+			dataForm.Email, dataForm.Phone, database.Array(dataForm.Roles),
+			dataForm.Config, dataForm.Remark, dataForm.Id,
+		); err != nil {
 			return c.dupErr(err)
 		}
 		if dataForm.Status != 1 || rolesChanged {
@@ -239,16 +233,18 @@ func (c *SysUsersService) dupErr(err error) error {
 
 // RoleList 获取启用角色列表（按 parentId 过滤，parentId>0 时过滤，否则返回全部）
 func (c *SysUsersService) RoleList(pnctx *pncontext.PnContext, parentId int64) (list []models.SysRoleSimple, err error) {
-	list = []models.SysRoleSimple{}
 	ctx, cancel := pnctx.DBContext()
 	defer cancel()
 	if parentId > 0 {
-		err = pnctx.DB.SelectContext(ctx, &list,
+		list, err = database.Select[models.SysRoleSimple](ctx, pnctx.DB,
 			"SELECT id, name, code FROM db_sys_role WHERE status=1 AND parent_id=$1 ORDER BY sort ASC, id ASC LIMIT 10000",
 			parentId)
 	} else {
-		err = pnctx.DB.SelectContext(ctx, &list,
+		list, err = database.Select[models.SysRoleSimple](ctx, pnctx.DB,
 			"SELECT id, name, code FROM db_sys_role WHERE status=1 ORDER BY sort ASC, id ASC LIMIT 10000")
+	}
+	if list == nil {
+		list = []models.SysRoleSimple{}
 	}
 	return
 }
@@ -271,11 +267,11 @@ func (c *SysUsersService) ResetPassword(pnctx *pncontext.PnContext, dataForm *mo
 	}
 
 	var kicked []string
-	err = pnctx.Tx(func(tx *sqlx.Tx) error {
+	err = pnctx.Tx(func(tx pgx.Tx) error {
 		ctx, cancel := pnctx.DBContext()
 		defer cancel()
 
-		if _, err := tx.ExecContext(ctx,
+		if _, err := tx.Exec(ctx,
 			"UPDATE db_sys_users SET password=$1, updated_at=CURRENT_TIMESTAMP WHERE id=$2",
 			hashed, dataForm.Id); err != nil {
 			return err
@@ -299,20 +295,21 @@ func (c *SysUsersService) Delete(pnctx *pncontext.PnContext, ids []int64) error 
 	}
 	var kicked []string
 	var blocked []string
-	err := pnctx.Tx(func(tx *sqlx.Tx) error {
+	err := pnctx.Tx(func(tx pgx.Tx) error {
 		ctx, cancel := pnctx.DBContext()
 		defer cancel()
 
-		if _, err := tx.ExecContext(ctx,
+		if _, err := tx.Exec(ctx,
 			"UPDATE db_sys_users SET deleted_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP WHERE deleted_at IS NULL AND id = ANY($1)",
 			database.Array(ids),
 		); err != nil {
 			return err
 		}
-		if err := tx.SelectContext(ctx, &blocked, "SELECT user_id FROM db_sys_users WHERE id = ANY($1)", database.Array(ids)); err != nil {
+		var err error
+		blocked, err = database.SelectScalar[string](ctx, tx, "SELECT user_id FROM db_sys_users WHERE id = ANY($1)", database.Array(ids))
+		if err != nil {
 			return err
 		}
-		var err error
 		kicked, err = utils.DropUserTokensByIDs(ctx, tx, ids...)
 		return err
 	})

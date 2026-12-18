@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/pony5551/PnWind/core/cache"
+	"github.com/pony5551/PnWind/core/clustersync"
 	log "github.com/pony5551/PnWind/core/pnlogrus"
 	"github.com/pony5551/PnWind/core/pnmigrate"
 	"github.com/pony5551/PnWind/core/router"
@@ -70,6 +71,29 @@ func (c *SysConfig) SetCache(s cache.Store) *SysConfig {
 		c.Cache = s
 		if c == GConfig {
 			cache.SetDefault(s)
+		}
+	}
+	return c
+}
+
+// ClusterSyncBus 返回当前应用实例关联的集群失效广播总线（未显式设置时回退到全局默认单机总线）。
+func (c *SysConfig) ClusterSyncBus() clustersync.Bus {
+	if c != nil && c.ClusterSync != nil {
+		return c.ClusterSync
+	}
+	return clustersync.Default()
+}
+
+// SetClusterSync 为应用实例设置集群同步总线（如 PGNotifyBus 或外接 Redis Pub/Sub 适配器）；
+// 当操作全局 GConfig 时同步更新 clustersync.Default。
+func (c *SysConfig) SetClusterSync(b clustersync.Bus) *SysConfig {
+	if b == nil {
+		b = clustersync.NewLocalBus()
+	}
+	if c != nil {
+		c.ClusterSync = b
+		if c == GConfig {
+			clustersync.SetDefault(b)
 		}
 	}
 	return c
@@ -136,6 +160,7 @@ func (c *SysConfig) ApplyConfig() error {
 	c.OpenDataDelete = c.ConfigBool("OpenDataDelete", "PNWIND_OPEN_DATA_DELETE", c.OpenDataDelete)
 	c.Debug = c.ConfigBool("Debug", "PNWIND_DEBUG", c.Debug)
 	c.AutoMigrate = c.ConfigBool("AutoMigrate", "PNWIND_AUTO_MIGRATE", c.AutoMigrate)
+	c.ClusterSyncMode = strings.ToLower(strings.TrimSpace(c.ConfigString("ClusterSync", "PNWIND_CLUSTER_SYNC", c.ClusterSyncMode)))
 
 	c.LogDir = c.ConfigString("LogDir", "PNWIND_LOG_DIR", c.LogDir)
 	c.LogFileOnly = c.ConfigBool("LogFileOnly", "PNWIND_LOG_FILE_ONLY", c.LogFileOnly)
@@ -165,6 +190,14 @@ func (c *SysConfig) ApplyConfig() error {
 
 	if err := log.SetDir(c.LogDir); err != nil {
 		return err
+	}
+	if c.Debug {
+		log.InitZapLog(true)
+	}
+	if lvl := c.ConfigString("LogLevel", "PNWIND_LOG_LEVEL", ""); lvl != "" {
+		if err := log.SetLevelString(lvl); err != nil {
+			return err
+		}
 	}
 	log.SetFileOnly(c.LogFileOnly)
 	log.SetKeepDays(c.LogKeepDays)

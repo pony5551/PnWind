@@ -14,9 +14,9 @@ import (
 	"github.com/pony5551/PnWind/core/pnpartmgr"
 	"github.com/pony5551/PnWind/core/pntask"
 	"github.com/pony5551/PnWind/sysauth"
-	authmodels "github.com/pony5551/PnWind/sysauth/models"
 	"github.com/pony5551/PnWind/syscore/PnWebSocket"
 	sys_middleware "github.com/pony5551/PnWind/syscore/middleware"
+	authmodels "github.com/pony5551/PnWind/syscore/models"
 	sys_routers "github.com/pony5551/PnWind/syscore/routers"
 	"github.com/pony5551/PnWind/syscore/service/authservice"
 	"github.com/pony5551/PnWind/syscore/utils"
@@ -62,9 +62,10 @@ func main() {
 	log.Println("时区:", time.Now().Format("MST -07:00"))
 
 	// -------------------------------------------------------------------------
-	// 2. 装配内置模块（认证、系统管理、用户端）
+	// 2. 装配内置模块（登录增强、认证、系统管理、用户端统一走 Module 生命周期）
 	// -------------------------------------------------------------------------
 	app.Use(
+		authservice.Module(),
 		sysauth.Module(),
 		sysmgr.Module(),
 		sysuser.Module(),
@@ -87,10 +88,22 @@ func main() {
 		return
 	}
 
-	// 登录令牌的签名密钥：不写在代码里，支持 JwtSecret 配置或 PNWIND_JWT_SECRET 环境变量
+	// 登录令牌的签名密钥：不写在代码里，支持 JwtSecret 配置或 PNWIND_JWT_SECRET 环境变量；
+	// 可选配置 JwtPreviousSecret（PNWIND_JWT_PREVIOUS_SECRET）实现双钥零停机轮换。
 	authmodels.SecretKey = app.ConfigString("JwtSecret", "PNWIND_JWT_SECRET", "")
 	if len(authmodels.SecretKey) < 32 {
 		err = errors.New("配置文件里的 JwtSecret（或环境变量 PNWIND_JWT_SECRET）没有配置，或者不足 32 个字符")
+		log.Errorln(err)
+		return
+	}
+	authmodels.PreviousSecretKey = app.ConfigString("JwtPreviousSecret", "PNWIND_JWT_PREVIOUS_SECRET", "")
+	if authmodels.PreviousSecretKey != "" && len(authmodels.PreviousSecretKey) < 32 {
+		err = errors.New("配置文件里的 JwtPreviousSecret（或环境变量 PNWIND_JWT_PREVIOUS_SECRET）不足 32 个字符")
+		log.Errorln(err)
+		return
+	}
+	// 可选应用层数据加密主密钥（用于 TOTP 等敏感字段 AES-256-GCM 信封加密，不配时保持存量明文兼容）
+	if err = authservice.SetDataEncKey(app.ConfigString("DataEncKey", "PNWIND_DATA_ENC_KEY", "")); err != nil {
 		log.Errorln(err)
 		return
 	}
@@ -117,11 +130,15 @@ func main() {
 		log.Errorln(err.Error())
 		return
 	}
+	utils.SubscribeSysConfigReload(app)
 
 	partTables := []string{"db_demo_partition"}
 	pm := pnpartmgr.NewPnPartitionManager(DBOne)
-	_ = pm.CheckPartitionsAll(partTables, 3, 1)
-	if err = app.Tasks.AddTask(pntask.NewTask("检查分区", "0 0 3 * * *", func(ctx context.Context) error {
+	if err = pm.CheckPartitionsAll(partTables, 3, 1); err != nil {
+		log.Errorln("初始化分区表检查失败:", err)
+		return
+	}
+	if err = app.Tasks.AddTask(pntask.NewTask("检查分区", "0 0 3 * * *", func(_ context.Context) error {
 		return pm.CheckPartitionsAll(partTables, 3, 1)
 	})); err != nil {
 		log.Errorln("登记检查分区的定时任务出错:", err)
@@ -129,12 +146,8 @@ func main() {
 	}
 
 	// -------------------------------------------------------------------------
-	// 5. 服务插件与 HTTP 中间件 / 路由 / 静态资源
+	// 5. HTTP 中间件 / 路由 / 静态资源
 	// -------------------------------------------------------------------------
-	app.Services = append(app.Services,
-		authservice.Plugin{}, // 登录增强（LDAP/OIDC、受信浏览器与过期令牌清理）
-	)
-
 	rateLimit := app.ConfigInt("RateLimitPerMin", "PNWIND_RATE_LIMIT_PER_MIN", 0)
 	wsAllowedOrigins := app.ConfigStringSlice("WsAllowedOrigins", "PNWIND_WS_ALLOWED_ORIGINS", nil)
 
@@ -161,41 +174,24 @@ func main() {
 			}))
 		}
 
-		// 首页不缓存；仅对非 /uploads/ 路径下的精确静态后缀补 utf-8 Content-Type
-		fiberApp.Use(func(ctx fiber.Ctx) error {
-			p := ctx.Path()
-			if p == "/" || p == "/index.html" || p == "/mgr" || p == "/mgr/" || p == "/mgr/index.html" {
-				ctx.Response().Header.Add("Cache-Control", "no-cache")
-				ctx.Response().Header.Add("Expires", "0")
-			}
-			pagePath := strings.ToLower(p)
-			if !strings.HasPrefix(pagePath, "/uploads/") {
-				if strings.HasSuffix(pagePath, ".js") || strings.HasSuffix(pagePath, ".mjs") {
-					ctx.Response().Header.Set("Content-Type", "application/javascript; charset=utf-8")
-				} else if strings.HasSuffix(pagePath, ".css") {
-					ctx.Response().Header.Set("Content-Type", "text/css; charset=utf-8")
-				} else if strings.HasSuffix(pagePath, ".html") || strings.HasSuffix(pagePath, ".htm") {
-					ctx.Response().Header.Set("Content-Type", "text/html; charset=utf-8")
-				}
-			}
-			return ctx.Next()
-		})
-
 		chatCenter := PnWebSocket.NewPnChatCenter()
 		chatCenter.AllowedOrigins = wsAllowedOrigins
-		chatCenter.UseWebSocket(fiberApp)
+		chatCenter.UseWebSocketForApp(app, fiberApp)
 	}
 
-	// 按配置加载路由分组（优先 LoadRouters，平滑兼容 LoadRuters）
+	// 按配置加载路由分组（优先 LoadRouters，平滑兼容 LoadRuters）；配置错误时立即 Fail-Fast 拒绝带病启动
 	routerItems, rErr := app.RouterConfigs()
 	if rErr != nil {
-		log.Errorln(rErr)
+		err = rErr
+		log.Errorln("加载路由配置失败:", err)
+		return
 	}
+	authMiddleware := sys_middleware.NewAuth(app)
 	for _, v := range routerItems {
 		item := v
 		app.Routers = append(app.Routers, &sys_routers.SysRouter{
 			Item: &item,
-			Auth: sys_middleware.IsAuthenticated,
+			Auth: authMiddleware,
 			App:  app,
 		})
 	}
@@ -211,7 +207,29 @@ func main() {
 			}
 			return ctx.Next()
 		})
-		fiberApp.Use("/", static.New("./public"))
+		// 静态资源挂载：首页不缓存，并为 .js/.mjs/.css/.html 补齐 utf-8 Content-Type；
+		// 置于 static.Config.ModifyResponse 内，仅静态命中时执行，彻底移出 /web/* API 热路径。
+		fiberApp.Use("/", static.New("./public", static.Config{
+			ModifyResponse: func(c fiber.Ctx) error {
+				p := c.Path()
+				if p == "/" || p == "/index.html" || p == "/mgr/" || p == "/mgr/index.html" {
+					c.Response().Header.Set("Cache-Control", "no-cache")
+					c.Response().Header.Set("Expires", "0")
+					c.Response().Header.Set("Content-Type", "text/html; charset=utf-8")
+					return nil
+				}
+				lp := strings.ToLower(p)
+				switch {
+				case strings.HasSuffix(lp, ".js"), strings.HasSuffix(lp, ".mjs"):
+					c.Response().Header.Set("Content-Type", "application/javascript; charset=utf-8")
+				case strings.HasSuffix(lp, ".css"):
+					c.Response().Header.Set("Content-Type", "text/css; charset=utf-8")
+				case strings.HasSuffix(lp, ".html"), strings.HasSuffix(lp, ".htm"):
+					c.Response().Header.Set("Content-Type", "text/html; charset=utf-8")
+				}
+				return nil
+			},
+		}))
 		fiberApp.Use("/uploads", static.New("./uploads", static.Config{
 			ModifyResponse: func(c fiber.Ctx) error {
 				c.Set("X-Content-Type-Options", "nosniff")

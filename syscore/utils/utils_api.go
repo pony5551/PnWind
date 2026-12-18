@@ -2,6 +2,8 @@ package utils
 
 import (
 	"database/sql"
+
+	"github.com/pony5551/PnWind/core/database"
 	"github.com/pony5551/PnWind/core/pncontext"
 )
 
@@ -12,9 +14,7 @@ type SysSysConfigValue struct {
 func GetWebApiStatus(pnctx *pncontext.PnContext) (string, error) {
 	ctx, cancel := pnctx.DBContext()
 	defer cancel()
-	var configVal []SysSysConfigValue
-	strSQL := "select value from db_sys_config where sort='web' and key='apistatus'"
-	err := pnctx.DB.SelectContext(ctx, &configVal, strSQL)
+	configVal, err := database.Select[SysSysConfigValue](ctx, pnctx.DB, "select value from db_sys_config where sort='web' and key='apistatus'")
 	if err != nil {
 		return "", err
 	}
@@ -27,9 +27,7 @@ func GetWebApiStatus(pnctx *pncontext.PnContext) (string, error) {
 func GetWebVar(pnctx *pncontext.PnContext, key string) (string, error) {
 	ctx, cancel := pnctx.DBContext()
 	defer cancel()
-	var configVal []SysSysConfigValue
-	strSQL := "select value from db_sys_config where sort='web' and key=$1"
-	err := pnctx.DB.SelectContext(ctx, &configVal, strSQL, key)
+	configVal, err := database.Select[SysSysConfigValue](ctx, pnctx.DB, "select value from db_sys_config where sort='web' and key=$1", key)
 	if err != nil {
 		return "", err
 	}

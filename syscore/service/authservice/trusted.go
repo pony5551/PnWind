@@ -3,15 +3,12 @@ package authservice
 import (
 	"context"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/hex"
-	"errors"
 	"strings"
 	"time"
 
+	"github.com/pony5551/PnWind/core/database"
 	log "github.com/pony5551/PnWind/core/pnlogrus"
-
-	"github.com/jmoiron/sqlx"
 )
 
 // trustedDBTimeout 受信浏览器单次数据库校验/登记的超时上限，避免数据库锁等待拖死登录协程。
@@ -33,17 +30,16 @@ func TrustedHash(token string) string {
 
 // TrustedValid 浏览器带来的受信浏览器 cookie 的值（token）是不是这个账号的、没过期的；是就顺手记下这次使用的时间。
 // db 是这次请求的库连接。查库出错只记日志、当作不受信：多要一次验证码，不会放过不该放过的人
-func TrustedValid(db *sqlx.DB, userId, token string) bool {
-	if token == "" {
+func TrustedValid(db database.Querier, userId, token string) bool {
+	if token == "" || db == nil {
 		return false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), trustedDBTimeout)
 	defer cancel()
-	var id int64
-	err := db.GetContext(ctx, &id, `update db_sys_trusted set last_used_at=$1
+	_, err := database.GetScalar[int64](ctx, db, `update db_sys_trusted set last_used_at=$1
 		where token_hash=$2 and user_id=$3 and expires_at > $1 returning id`, time.Now(), TrustedHash(token), userId)
 	if err != nil {
-		if !errors.Is(err, sql.ErrNoRows) {
+		if !database.IsNoRows(err) {
 			log.Println(err)
 		}
 		return false
@@ -53,12 +49,15 @@ func TrustedValid(db *sqlx.DB, userId, token string) bool {
 
 // IssueTrusted 登记一个受信浏览器，返回要种进 cookie 的值。userAgent、ip 是这次请求的：库里记认出来的浏览器和系统、来源地址，
 // 给个人中心的列表看。登记失败返回空串、只记日志：这次登录照常，只是下次还要输验证码
-func IssueTrusted(db *sqlx.DB, userId, userAgent, ip string) string {
+func IssueTrusted(db database.Querier, userId, userAgent, ip string) string {
+	if db == nil {
+		return ""
+	}
 	token := RandToken(32)
 	now := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), trustedDBTimeout)
 	defer cancel()
-	_, err := db.ExecContext(ctx, `insert into db_sys_trusted (user_id, token_hash, name, ip, created_at, last_used_at, expires_at)
+	_, err := db.Exec(ctx, `insert into db_sys_trusted (user_id, token_hash, name, ip, created_at, last_used_at, expires_at)
 		values ($1, $2, $3, $4, $5, $5, $6)`, userId, TrustedHash(token), uaName(userAgent), ip, now, now.Add(TrustedLife))
 	if err != nil {
 		log.Println(err)
@@ -68,17 +67,17 @@ func IssueTrusted(db *sqlx.DB, userId, userAgent, ip string) string {
 }
 
 // PurgeExpiredTrusted 清理 db_sys_trusted 中已过期的受信浏览器记录，配合每日定时任务防止历史过期行无限堆积。
-func PurgeExpiredTrusted(ctx context.Context, db *sqlx.DB) (int64, error) {
+func PurgeExpiredTrusted(ctx context.Context, db database.Querier) (int64, error) {
 	if db == nil {
 		return 0, nil
 	}
 	qCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	res, err := db.ExecContext(qCtx, `DELETE FROM db_sys_trusted WHERE expires_at <= now()`)
+	tag, err := db.Exec(qCtx, `DELETE FROM db_sys_trusted WHERE expires_at <= now()`)
 	if err != nil {
 		return 0, err
 	}
-	return res.RowsAffected()
+	return tag.RowsAffected(), nil
 }
 
 // uaName 从 User-Agent 粗略认出浏览器和系统，例如 "Chrome · Windows"，给个人中心的列表看，认错了也不影响什么。

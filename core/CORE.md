@@ -35,20 +35,20 @@ core/
 ├── middleware.go      基础中间件（安全响应头、请求编号、访问日志、panic 兜底）和健康检查
 ├── listen.go          监听（L4 PROXY 协议、可信代理网段校验）和性能剖析（pprof）
 ├── pnmigrate/         命名空间 SQL 迁移引擎（db_sys_migrations、PG 咨询锁、SHA-256 校验和、Status/Up/Baseline）
-├── cache/             最小化键值缓存接口（Store）、默认有界并发安全内存实现（MemoryStore）与泛型 JSON 助手
+├── cache/             16 分片有界键值缓存（Store / AtomicPopStore / MemoryStore）、Singleflight 防击穿与零拷贝 TypedCache[K, V]
+├── clustersync/       三模式跨实例轻量失效/踢线广播总线（默认单机 LocalBus / 可选 PG 原生 LISTEN/NOTIFY / 可插拔 Redis）
 ├── router/            路由接口定义（Router、RouterItem）
-├── pncontext/         请求上下文 PnContext（Bind、RespOK、RespErr、DBContext、Tx、TxContext、业务错误 Error）
+├── pncontext/         请求上下文 PnContext（Bind、RespOK、RespErr、DB/DB2/Pool、DBByName、ClickHouseByName、DBContext、Tx、TxContext、TxOptions、业务错误 Error）
 ├── validation/        请求参数的解析和校验（Bind）
 ├── controller/        控制器基类（ControllerBase）
 ├── pageservice/       页面服务的基类（PageService）：每个页面的 XxxService 内嵌它
 ├── service/           服务插件的接口（Service），见"服务插件"
-├── database/          数据库连接封装（DBConn、DBConfig，PostgreSQL 使用 pgx/v5/stdlib、保留 ClickHouse）及 PG 数组/错误工具
+├── database/          原生数据库访问层（Manager 多库注册中心、PostgreSQL 原生 pgx/v5/pgxpool、独立 ClickHouse *sql.DB、Querier/Batcher/DB 接口、泛型 Select/Get/GetScalar/SelectScalar/Tx/ReadTx/ExecBatch、PG 原生切片数组/错误归类）
 ├── pnlibs/            通用工具库（PnObjects、PnIDGenerator、PnQueue、ExitWatch 等）
 ├── pnlogrus/          日志（log.Println、log.Errorf 这一套函数，底层是 zap），见"日志"
 ├── pnpartmgr/         分区表管理器（PnPartitionManager），见"分区表管理"
 ├── pntask/            任务管理：定时任务、常驻的后台协程（Manager、NewTask）
-├── pnamqp/            RabbitMQ 客户端（PnMQClient）
-├── util/              通用函数（JSON、压缩、MD5、HTTP 请求等）
+├── util/              通用函数（JSON、GZIP 安全解压、MD5、HTTP 安全请求等）
 └── CORE.md            本文档
 ```
 
@@ -73,22 +73,23 @@ type SysConfig struct { ... }
 | `PprofAddr` | `string` | 性能剖析的监听地址，空着不开，见"性能剖析（pprof）说明" |
 | `SysApiEnabled` | `bool` | 是否启用系统内置 API（现在没有代码读它）|
 | `OpenDataDelete` | `bool` | 是否对非超级管理员开放数据删除操作（默认 `false`；超级管理员 `user_type=1` 且 `user_id="superadmin"` 不受该开关限制）|
-| `Debug` | `bool` | 调试模式（默认 `false`），影响模板热重载与调试入口页 |
+| `Debug` | `bool` | 调试模式（默认 `false`），影响模板热重载、调试入口页并自动将 `core/pnlogrus` 切至 `Debug` 级别 |
 | `AutoMigrate` | `bool` | 是否在启动期自动执行已注册模块的 SQL 迁移（默认 `false`，生产环境建议通过 `PnWind migrate up` 显式执行）|
-| `LogDir` / `LogFileOnly` / `LogKeepDays` | `string` / `bool` / `int` | 日志目录、仅写文件开关、保留天数（由 `ApplyConfig()` 统一应用并支持 `PNWIND_LOG_*` 环境变量覆盖）|
+| `LogDir` / `LogFileOnly` / `LogKeepDays` / `LogLevel` | `string` / `bool` / `int` / `string` | 日志目录、仅写文件开关、保留天数与运行日志级别（`debug`/`info`/`warn`/`error`，由 `ApplyConfig()` 统一应用并支持 `PNWIND_LOG_*` 环境变量覆盖）|
 | `Fiber` | `fiber.Config` | Fiber 框架配置 |
 | `IdGen` | `*PnIDGenerator` | 雪花ID生成器，`Boot` 第 1 步创建，在这之前是 nil |
 | `Tasks` | `*pntask.Manager` | 任务管理器：定时任务和常驻的后台协程，见"任务管理" |
-| `DbPool` | `*PnObjects[string, *database.DBConn]` | 数据库连接池，key 为数据库标签（如 "db1"）|
+| `DB` | `*database.Manager` | 多数据库连接管理器，按驱动隔离托管 PostgreSQL（`*pgxpool.Pool`）与 ClickHouse（`*sql.DB`），key 为数据库标签（如 `"db1"`、`"ch1"`）|
 | `PagePool` | `*PnObjects[string, *PnObjects[string, any]]` | 页面对象池，每组路由一个，key 为这一组的名字（如 "web"）|
 | `Routers` | `[]router.Router` | 各组路由，`Boot` 按顺序逐组安装 |
 | `Services` | `[]service.Service` | 服务插件，在开始监听接收连接之前 `Boot` 按顺序调它们的 `Setup(app)`，见"服务插件" |
 | `Modules` | `[]Module` | 业务模块列表，经 `app.Use(...)` 注册，由 `Boot` 按生命周期驱动 `Init` / `RegisterRoutes` / `Start` / 逆序 `Stop` |
 | `SysConfigCache` | `*PnObjects[string, string]` | 系统参数缓存：参数表读进内存的一份，key 为 "分组.参数名"，值是参数值。由 `syscore/utils` 的 `LoadSysConfig` 在启动、写配置和点"加载设置"时刷新；`sysconfigs/getsysconfig` 优先从中按公开白名单读取 |
-| `Cache` | `cache.Store` | 平台最小化键值缓存（默认进程内有界 `MemoryStore`，支持 TTL 与前缀失效；多活部署可经 `SetCache` 替换为 Redis 适配器） |
+| `Cache` | `cache.Store` | 平台最小化键值缓存（默认 16 分片有界 `MemoryStore`，支持 TTL、前缀失效、原子弹出 `AtomicPopStore` 与 `Singleflight` 防击穿；多活可经 `SetCache` 替换为 Redis 适配器） |
+| `ClusterSyncMode` | `string` | 集群同步模式（配置键 `ClusterSync` / 环境变量 `PNWIND_CLUSTER_SYNC`）：`""` 或 `"local"` 单机默认（零额外连接）、`"pg"` 自动启用 PostgreSQL 原生 `LISTEN/NOTIFY` 零中间件多活 |
+| `ClusterSync` | `clustersync.Bus` | 集群轻量广播总线（会话踢线、菜单/部门/配置失效），可通过 `SetClusterSync` 注入外部 Redis Pub/Sub 实现 |
 | `PreSetup` | `func(*fiber.App)` | 中间件注册钩子，在业务路由之前执行 |
 | `Setup` | `func(*fiber.App)` | 兜底路由钩子，在业务路由之后执行 |
-| `SetupViewEngine` | `func(any)` | 视图引擎自定义配置钩子 |
 | `SysExtension` | `*PnObjects[string, any]` | 系统扩展表：由各模块在启动期注册自定义扩展对象，供模块间解耦互调 |
 
 默认值（`NewSysConfig()` 给的）：`ServerAddr` 是 `:3000`，`SysApiEnabled` 是 `true`，`Debug`、`OpenDataDelete` 是 `false`；`Fiber` 默认 `BodyLimit` 为 10MB、`ReadTimeout` 为 30 秒、`WriteTimeout` 为 60 秒、`IdleTimeout` 为 60 秒、`Concurrency` 为 65536、`Immutable` 为 `true`、`ServerHeader` 为空（隐藏服务指纹），其余是零值。`main.go` 读完配置文件之后，把 `DeviceId`、`ServerAddr`、`ProxyProtocol`、`ProxyTrusted`、`TrustProxyHeader`、`TrustedProxies`、`PprofAddr`、`SysApiEnabled`、`OpenDataDelete`、`Debug` 都换成配置里的值，配置里不写就成了零值，所以这几项以配置文件为准；另外支持可选的 `BodyLimitMB`、`ReadTimeoutSec`、`WriteTimeoutSec`、`IdleTimeoutSec`、`TokenLifeHours`、`RateLimitPerMin`、`WsAllowedOrigins` 覆盖默认值（不写时沿用内核安全默认值）。`ServerAddr` 一定要写：不写是空串，服务会监听在一个随机端口上。
@@ -103,9 +104,11 @@ type SysConfig struct { ... }
 | `ConfigString/Int/Int64/Bool/StringSlice` | 按「环境变量 > 配置文件 > 默认值」优先级读取配置项 |
 | `Use(mods...)` / `Run(exitFn)` | 注册业务模块 / 启动服务并阻塞至优雅退出完成 |
 | `CacheStore()` / `SetCache(s)` | 读取或替换应用级键值缓存实现（操作 `GConfig` 时同步更新 `cache.Default()`） |
+| `ClusterSyncBus()` / `SetClusterSync(b)` | 读取或替换应用级集群广播总线（操作 `GConfig` 时同步更新 `clustersync.Default()` 并自动迁移既有订阅） |
 | `RunMigrations` / `BaselineMigrations` / `MigrationStatus` | 汇总所有实现 `MigrationProvider` 的模块迁移源并执行 `pnmigrate` 升级/基线/状态检查 |
-| `InitDbPool()` | 按配置连接各个数据库（支持 `PNWIND_DB_<TAG>_<FIELD>` 覆盖），有一个写错了或者连不上就返回错误 |
-| `GetMainDB()` / `GetDBByName(name)` | 取主库 / 取指定的库 |
+| `InitDbPool()` | 按配置连接各个数据库（支持 `PNWIND_DB_<TAG>_<FIELD>` 覆盖），全有或全无原子接入，任一失败自动关闭已开连接池 |
+| `MainPool()` / `LookupDB(name)` | 无锁零分配获取主库 `*pgxpool.Pool` 或按标签查找 PG 池（不存在时零分配返回 `false`，供热路径使用） |
+| `GetMainDB()` / `GetDBByName(name)` / `GetClickHouseByName(name)` | 取 PostgreSQL 主库 `*pgxpool.Pool` / 取指定 PG 池 / 取指定 ClickHouse `*sql.DB` |
 | `GetPagePool(name)` | 取一组路由的页面对象池，没有就建一个 |
 
 ---
@@ -155,29 +158,25 @@ Setup(app)              ← 兜底静态文件层（前端页面在这里）
 ```
 Boot(c *SysConfig, exitFn func() error) error
 │
-├── 1. 按 c.DeviceId 创建雪花ID生成器（c.IdGen），并按注册顺序调用业务模块的 Init(c)
-│       └── DeviceId 不在 0～1023 之内或模块 Init 失败时 Boot 直接返回错误，不启动
+├── 1. 按 c.DeviceId 创建雪花ID生成器（c.IdGen），若 ClusterSyncMode == "pg" 自动初始化 PostgreSQL 原生 LISTEN/NOTIFY 总线（SetClusterSync），随后按注册顺序调用业务模块的 Init(c)
+│       └── DeviceId 不在 0～1023 之内、ClusterSync 配置不合法或模块 Init 失败时 Boot 直接返回错误，不启动
 │
-├── 2. 初始化视图引擎
-│       └── 若 c.Fiber.Views == nil，使用默认 html 引擎（./views/*.tpl），
-│           Debug 为 true 时模板热重载；有 SetupViewEngine 就把引擎交给它再配置
-│
-├── 3. 校验 L7 反向代理信任链（TrustProxyHeader / TrustedProxies）并创建 Fiber 实例（若 c.Fiber.BodyLimit <= 0 则补默认 10MB，不覆盖调用方自定义值）
+├── 2. 校验 L7 反向代理信任链（TrustProxyHeader / TrustedProxies）并创建 Fiber 实例（若 c.Fiber.BodyLimit <= 0 则补默认 10MB，不覆盖调用方自定义值；若需模板渲染由调用方显式设置 c.Fiber.Views，不再默认挂载 html 引擎）
 │       ├── 注册健康检查：/livez、/readyz（在基础中间件的前面，不经过它们）
 │       └── 挂基础中间件：panic 兜底 → 安全响应头 → 请求编号 → 访问日志 → panic 兜底（middleware.go）
 │
-├── 4. 执行 PreSetup（若不为 nil）
-│       └── main.go 里注册的是：compress、可配置全局限流、首页不缓存和精确后缀静态文件的 Content-Type、WebSocket（/ws）
+├── 3. 执行 PreSetup（若不为 nil）
+│       └── main.go 里注册的是：compress、可配置全局限流、WebSocket（/ws）
 │
-├── 5. 注册业务路由与模块自定义路由
+├── 4. 注册业务路由与模块自定义路由
 │       ├── 按 Routers 的顺序，每一组：Setup(app, GetPagePool(这一组的名字))
 │       │   组名和地址前缀来自配置的 LoadRouters（兼容 LoadRuters，例如 web → /web、api → /api）
 │       └── 按注册顺序调用实现了 RouteRegistrar 的模块 RegisterRoutes(c, app)
 │
-├── 6. 执行 Setup（若不为 nil）
-│       └── 注册静态文件路由：/（public目录）、/uploads；走到这一步的请求不记访问日志
+├── 5. 执行 Setup（若不为 nil）
+│       └── 注册静态文件路由：/（public 目录，首页不缓存与精确后缀 UTF-8 Content-Type 在 static.Config.ModifyResponse 内仅静态命中时执行）、/uploads；走到这一步的请求不记访问日志
 │
-├── 7. 安装服务插件（Services）并启动实现了 Starter 的业务模块
+├── 6. 安装服务插件（Services）并启动实现了 Starter 的业务模块；若集群同步总线需要后台监听协程，通过 c.Tasks 托管启动
 │       ├── 按 Services 顺序调用 plugin.Setup(app)
 │       └── 按 Modules 顺序调用 starter.Start(ctx, c)；任一失败即逆序无超时停止已启动模块并终止启动
 │
@@ -193,7 +192,7 @@ Boot(c *SysConfig, exitFn func() error) error
         ├── 业务模块逆序 Stop(ctx)：所有实现了 Stopper 的模块按注册逆序无超时完成清理
         ├── exitFn（业务自己的清理；这时任务与模块都已停止，HTTP 还在线）
         ├── app.Shutdown()：不再接收新连接，等进行中的请求全部完成
-        ├── 清空 c.PagePool 各页面对象池，断开 c.DbPool 所有数据库连接
+        ├── 清空 c.PagePool 各页面对象池，调用 c.DB.Close() 关闭全部 PostgreSQL 与 ClickHouse 连接池
         ├── 停止性能剖析服务：等正在进行的剖析做完
         └── 关闭当前日志文件句柄（log.Close）
         （若由 HTTP 监听异常触发，收尾完成后 `Boot` 返回该错误使进程以退出码 1 退出，避免假活）
@@ -230,7 +229,7 @@ Boot(c *SysConfig, exitFn func() error) error
 注册在基础中间件的前面：不经过鉴权，不记访问日志，响应里也没有 `X-Request-ID`。
 
 - `GET /livez`：进程在就返回 200 `ok`，给容器、守护进程探活用。
-- `GET /readyz`：正常时返回 200 `ok`；收到退出信号之后返回 503 `stopping`，负载均衡据此不再转发新请求（等任务结束和 `exitFn` 执行期间 HTTP 还在线，这段时间看得到 503）。
+- `GET /readyz`：收到退出信号立即返回 503 `stopping`（不走缓存），负载均衡据此不再转发新请求；正常运行时若配置了主库（`db1`），还会执行带 2 秒缓存与 1 秒超时的主库 `Ping` 探活，数据库不可达时返回 503 `db_unavailable`，健康时返回 200 `ok`。
 
 ---
 
@@ -245,7 +244,7 @@ if err = core.GConfig.LoadConfig("./conf/dbconfig.json"); err != nil {
 
 读取配置文件，放进 `GConfig.Conf`（viper 实例），之后用 `GConfig.Conf.GetString("键名")` 这样取值（代码在 `config.go`），键名不分大小写。相对路径按当前目录找，格式按扩展名认。找不到文件、内容有错时返回错误，里面带着文件路径和原因，`GConfig.Conf` 保持原样。
 
-`main.go` 经 `ApplyConfig()` 与 `RouterConfigs()` 统一读取 `DeviceId`、`ServerAddr`、`ProxyProtocol`、`ProxyTrusted`、`TrustProxyHeader`、`TrustedProxies`、`PprofAddr`、`SysApiEnabled`、`OpenDataDelete`、`Debug`、`AutoMigrate`、`LogDir`、`LogFileOnly`、`LogKeepDays`、`JwtSecret`、`LoadRouters`（兼容 `LoadRuters`），以及可选的 `TokenLifeHours`（默认 72 小时）、`RateLimitPerMin`（不写或 `<= 0` 不限制，正整数按每分钟单 IP 限流）、`WsAllowedOrigins`、`BodyLimitMB`、`ReadTimeoutSec`、`WriteTimeoutSec`、`IdleTimeoutSec`（均支持对应 `PNWIND_*` 环境变量覆盖）；内核自己只读 `dbs`（支持 `PNWIND_DB_<TAG>_<FIELD>` 覆盖）。
+`main.go` 经 `ApplyConfig()` 与 `RouterConfigs()` 统一读取 `DeviceId`、`ServerAddr`、`ProxyProtocol`、`ProxyTrusted`、`TrustProxyHeader`、`TrustedProxies`、`PprofAddr`、`SysApiEnabled`、`OpenDataDelete`、`Debug`、`AutoMigrate`、`ClusterSync`、`LogDir`、`LogFileOnly`、`LogKeepDays`、`LogLevel`、`JwtSecret`、`JwtPreviousSecret`（可选，JWT 无感轮换旧密钥，须 `>= 32` 字符）、`DataEncKey`（可选，TOTP 密钥 AES-256-GCM 静态加密主密钥）、`LoadRouters`（兼容 `LoadRuters`），以及可选的 `TokenLifeHours`（默认 72 小时）、`RateLimitPerMin`（不写或 `<= 0` 不限制，正整数按每分钟单 IP 限流）、`WsAllowedOrigins`、`BodyLimitMB`、`ReadTimeoutSec`、`WriteTimeoutSec`、`IdleTimeoutSec`（均支持对应 `PNWIND_*` 环境变量覆盖）；内核自己只读 `dbs`（支持 `PNWIND_DB_<TAG>_<FIELD>` 覆盖）。
 
 ---
 
@@ -260,7 +259,7 @@ if err := core.GConfig.InitDbPool(); err != nil {
 }
 ```
 
-从配置文件 `dbs` 节点读取所有数据库配置，按标签的顺序逐个建立连接并存入 `DbPool`。写错的、连不上的不在第一个就停，全部看完之后一起返回，错误里列出每一个有问题的库，并自动关闭回滚本次已打开的连接池防止泄漏；`main.go` 见到错误就不启动。
+从配置文件 `dbs` 节点读取所有数据库配置，按标签顺序交由 `c.DB`（`*database.Manager`）逐个校验并建立连接。写错的、连不上的不在第一个就停，全部检查完后一起返回（错误里列出每一个有问题的库），并自动关闭回滚本次已打开的连接池防止泄漏；`main.go` 见到错误就不启动。
 
 配置文件示例（dbconfig.json）：
 ```json
@@ -274,7 +273,7 @@ if err := core.GConfig.InitDbPool(); err != nil {
       "DBPass": "xxx",
       "DBName": "xxx",
       "maxConnNum": 50,
-      "maxIdleNum": 10
+      "minConnNum": 5
     }
   }
 }
@@ -282,34 +281,52 @@ if err := core.GConfig.InitDbPool(); err != nil {
 
 - `DBDriver` 支持 `postgres`、`clickhouse`，写成别的不启动。没有 `DBDriver` 的条目不当成库，整个跳过。
 - `DBHost`、`DBPort`、`DBUser`、`DBName` 必须写，少了不启动，日志里写明哪个库缺哪几项；`DBPass` 可以是空的。`DBPort` 写成字符串、数字都行。
-- `maxConnNum`（最大连接数）、`maxIdleNum`（最大空闲连接数）可以不写，默认 50 和 10。最大连接数要比数据库允许的连接数小（PostgreSQL 的 `max_connections` 默认 100，各个库、各个节点、查库的工具一起算）：超过了数据库直接拒绝新连接，请求报错；比它小，就是在连接池里排队。连接最长存活 30 分钟、最长空闲 10 分钟是固定的，没有配置项。
-- `statementTimeoutMs`（可选，仅 PostgreSQL）：单条 SQL 超时毫秒数，不配置或 `<= 0` 时不限制（与 PostgreSQL 原生 `statement_timeout = 0` 一致），设为正整数则按配置值写入连接串的 `statement_timeout`。
-- `db1` 是主库。请求上下文里 `pnctx.DB` 是 `db1`，`pnctx.DB2` 是 `db2`（配置了才有），其余的用 `pnctx.DBByName("库名")` 取。
+- `maxConnNum`（最大连接数，默认 50）、`minConnNum`（最小预热连接数，兼容 `maxIdleNum`，默认 `min(5, maxConnNum)`）、`connMaxLifetimeMin`（连接最大存活分钟，默认 30，PG 自动叠加 Jitter 防同秒重建惊群）、`connMaxIdleMin`（最大空闲分钟，默认 10）、`healthCheckSec`（PG 后台健康探活秒数，默认 60）、`connectTimeoutSec`（可选建连超时秒数）。最大连接数要比 PostgreSQL 的 `max_connections`（默认 100）留有余量，超过则新连接在池内排队而非触发数据库拒连。
+- PostgreSQL 专属高级选项（均为可选）：
+  - `statementTimeoutMs`：单条 SQL 超时毫秒数，不配置或 `<= 0` 时不限制，正整数写入 `statement_timeout`。
+  - `queryExecMode`：`""`（默认 `cache_statement`）/ `cache_describe` / `describe_exec` / `exec` / `simple_protocol`；接入 PgBouncer 事务连接池时设为 `"exec"` 即可。
+  - `searchPath`：可选默认 schema（写入运行时 `search_path`）。
+  - `slowQueryThresholdMs`：可选慢 SQL 告警阈值（毫秒）；`<= 0` 完全关闭（`Tracer == nil`，热路径零开销）；开启后仅记录 SQL 摘要与耗时，**绝不打印参数值**。
+- `db1` 是主库。请求上下文里 `pnctx.DB` 是 `db1`（`database.DB` 接口，生产环境恒为 `*pgxpool.Pool` 零包装），`pnctx.Pool()` 可直接取底层 `*pgxpool.Pool`，`pnctx.DB2` 是 `db2`（配置了才有），其余 PostgreSQL 池用 `pnctx.DBByName("库名")` 取，ClickHouse 连接池用 `pnctx.ClickHouseByName("库名")` 取。
 
-### 连接串
+### 连接串与查询原语
 
-连接串由 `database/database.go` 拼，用户名、口令这些值都做了转义，里面有空格、引号、反斜杠、`@`、`:`、`/` 都不会被解析错。
+连接串由 `core/database/config.go` 构造，用户名、口令均做安全转义，含空格、引号、反斜杠、`@`、`:`、`/` 都不会被解析错，且严禁打印到任何日志或错误信息中。
 
-ClickHouse（`clickhouseDSN()`）是 `clickhouse://用户:口令@主机:端口/库名`，用户名和口令按 URL 的规则转义。
+ClickHouse（`Config.ClickHouseDSN()`）使用 `clickhouse://用户:口令@主机:端口/库名`，由 `clickhouse-go/v2` 独立维护 `*sql.DB` 连接池。
 
-PostgreSQL（`postgresDSN()`）是 `host='…' port='…' …` 这种写法，每个值加单引号并转义，空值不写；配置文件里 `DBDriver` 仍写 `"postgres"`，底层通过 `pgx/v5/stdlib` 注册的 `"pgx"` 驱动建立连接（`sqlx` 原生支持 `$1` 占位符）。另外默认带以下参数（及可选的 `statement_timeout`、`sslrootcert`）：
+PostgreSQL（`Config.PostgresDSN()`）使用 `host='…' port='…' …` 键值写法，空值跳过；配置文件里 `DBDriver` 仍写 `"postgres"`，底层直接使用 **`github.com/jackc/pgx/v5/pgxpool`** 原生连接池（零 `database/sql` 桥接、无 `sqlx` 依赖）。默认附带参数如下：
 
 - `sslmode`：默认 `disable`（兼容本地无 TLS 开发库），支持经配置项 `DBSSLMode` 设为 `disable` / `require` / `verify-ca` / `verify-full` 及可选 `DBSSLRootCert`（CA 根证书路径）；连接非本机地址且未开启 TLS 时，启动期输出安全警告。ClickHouse 支持配置项 `DBTLS: true`（附带 `secure=true`）。
 - `application_name=PnWind`：在数据库那边（`pg_stat_activity`）认得出是谁的连接。
-- **数组与 JSONB 参数**：`pgx/v5` 原生使用扩展协议，不再配置 `binary_parameters=yes`，可直接安全处理 `[]byte` / `json.RawMessage`（`syscore/utils.JsonbParam` 仍保留用于空切片归一化为 SQL `NULL`）。PostgreSQL `text[]`/`bigint[]` 读写统一使用 `core/database` 提供的 `database.StringArray`、`database.Int64Array` 与 `database.Array(...)`（同时实现 `pgtype.ArrayGetter`、`driver.Valuer` 与 `sql.Scanner`）。
+- **查询与批处理原语（`core/database/query.go`）**：
+  - 统一接口：`Querier`（`Exec`/`Query`/`QueryRow`，由 `*pgxpool.Pool`、`*pgxpool.Conn`、`pgx.Tx` 原生实现）、`Batcher`（`SendBatch`）与 `DB`（由 `*pgxpool.Pool` 原生实现，便于单测零依赖注入内存桩）。
+  - 标准 CRUD 泛型助手：`database.Select[T]`（无数据时保证返回非 `nil` 空切片 `[]T{}`）、`database.Get[T]`、`database.GetScalar[T]`、`database.SelectScalar[T]`，支持位置参数（`$1`）与原生命名参数（`@name` + `pgx.NamedArgs`）。
+  - 事务与批处理：`database.Tx` / `database.ReadTx`（`REPEATABLE READ + READ ONLY` 快照只读事务）/ `database.TxOptions`（父 `ctx` 已取消时自动换短超时上下文可靠 `ROLLBACK`，不误毁池内健康连接）、`database.ExecBatch`（`pgx.Batch` 单 RTT 管道批处理）。
+  - 高并发热路径可直接通过 `pnctx.Pool()` 或 `pnctx.DB` 调用原生 `Query` + `Scan`、`SendBatch` 与 `CopyFrom`，零反射、零额外分配。
+- **数组、JSONB 与错误归类（`core/database/pgtypes.go`）**：
+  - `database.StringArray`、`database.Int64Array` 直接为原生 `[]string` / `[]int64` 类型别名，走 `pgx/v5` 原生二进制数组协议；`database.Array(...)` 将常见 Go 切片（含 typed `nil` 切片）归一化为非 `nil` 原生切片（写入 `'{}'` 防 `NOT NULL` 违约）；`syscore/utils.JsonbParam` 将空 `[]byte` 归一化为 SQL `NULL`。
+  - 错误归类助手：`database.IsNoRows(err)`（同时识别 `pgx.ErrNoRows` 与 `sql.ErrNoRows`）、`database.UniqueViolationConstraint(err)`（SQLSTATE `23505`）、`database.IsRetryable(err)`（并发冲突 `40001` / 死锁 `40P01`）。
 
-写 SQL 时还有一条：结果集要读到头（`for rows.Next()`）或者及时 `Close()`，再发下一条。没读完的结果集一直占着连接，一个请求就同时占了两个，连接池小的时候会自己等自己。
+写 SQL 时还有一条：若直接调用原生 `Query`，结果集务必及时 `rows.Close()` 并检查 `rows.Err()`，防止未关闭的结果集长期占着连接池槽位。
 
-PostgreSQL 的驱动 `pgx/v5` 会读进程环境里以 `PG` 开头的变量，连接串里没写的项以它们为准：`PGOPTIONS`、`PGHOSTADDR`、`PGSERVICE`、`PGCONNECT_TIMEOUT`、`PGCLIENTENCODING` 等，`DBPass` 是空的时候还有 `PGPASSWORD` 和口令文件。**正式运行的环境里不要留这些变量。** 测试时要让服务只看某个 schema，可以在启动它之前设 `PGOPTIONS=-c search_path=<schema>`，用完要清掉，不然同一个终端里再启动的服务读写的也是那个 schema。
+PostgreSQL 的驱动 `pgx/v5` 会读进程环境里以 `PG` 开头的变量，连接串里没写的项以它们为准：`PGOPTIONS`、`PGHOSTADDR`、`PGSERVICE`、`PGCONNECT_TIMEOUT`、`PGCLIENTENCODING` 等，`DBPass` 是空的时候还有 `PGPASSWORD` 和口令文件。**正式运行的环境里不要留这些变量。** 测试时要让服务只看某个 schema，可直接配置 `searchPath` 或在启动前设 `PGOPTIONS=-c search_path=<schema>`，用完要清掉。
 
 ### 获取连接
 
 ```go
-// 获取主库（db1）
-db, err := core.GConfig.GetMainDB()
+// 获取 PostgreSQL 主库（db1，返回 *pgxpool.Pool）
+pool, err := core.GConfig.GetMainDB()
 
-// 获取指定库
-db, err := core.GConfig.GetDBByName("db2")
+// 获取指定 PostgreSQL 库
+pool2, err := core.GConfig.GetDBByName("db2")
+
+// 获取指定 ClickHouse 库（返回 *sql.DB）
+ch, err := core.GConfig.GetClickHouseByName("ch1")
+
+// 健康检查与连接池指标快照（供监控或 /readyz 集成）
+_ = core.GConfig.DB.Ping(ctx)
+stats := core.GConfig.DB.Stats()
 ```
 
 ---
@@ -453,7 +470,7 @@ log.Println("连接数据库:", name)          // 带 ln：参数之间总有一
 log.Errorf("请求 %s 出错: %v", path, err) // 带 f：按格式串
 ```
 
-- 一共 21 个函数：`Print`、`Debug`、`Info`、`Warn`、`Error`、`Panic`、`Fatal` 各三个（不带后缀、带 `f`、带 `ln`）。`Print` 一组等同 `Info`；级别固定是 Info，`Debug` 一组不输出。
+- 一共 21 个函数：`Print`、`Debug`、`Info`、`Warn`、`Error`、`Panic`、`Fatal` 各三个（不带后缀、带 `f`、带 `ln`）。`Print` 一组等同 `Info`；底层使用 `zap.AtomicLevel` 支持运行期无锁动态调级（`SetLevel` / `SetLevelString` / `Level`）：默认 `Info` 级别，`Debug: true` 或配置 `LogLevel`（`PNWIND_LOG_LEVEL`，可选 `debug`/`info`/`warn`/`error`）即可动态激活 `Debug` 日志输出。
 - 不带后缀的（`log.Error(a, b)`）把参数直接拼在一起，只有相邻两个都不是字符串时才加空格；要空格就用带 `ln` 的，字符串末尾不用自己留空格。
 - `Panic` 一组写完日志后 panic。`Fatal` 一组写完日志后直接结束进程：不执行 `defer`，不等定时任务和常驻协程，绕过优雅退出，业务代码不要用。
 - 两路输出：控制台和日志文件（一行一条 JSON：`level`、`time`、`msg`）。控制台那一路只有标准输出是终端时级别才带颜色；被重定向到文件、接到管道、被 systemd 或 docker 收集时不带颜色码（docker 加了 `-t`、分配了终端的除外）。
@@ -474,7 +491,7 @@ log.Errorf("请求 %s 出错: %v", path, err) // 带 f：按格式串
 
 - **模块生命周期（`core/module.go`、`core/app.go`）**：业务模块实现极简 `Module` 接口（`Name() string`），并按需组合 `Initializer`、`RouteRegistrar`、`Starter`、`Stopper`、`MigrationProvider`，经 `app.Use(mods...)` 显式装配；`Boot` 按注册顺序执行 `Init` → `RegisterRoutes` → `Start`，优雅退出时在 `Tasks.Stop()` 之后按注册逆序无超时执行 `Stop`。
 - **类型安全扩展（`core/ext.go`）**：基于 `SysExtension` 提供泛型助手 `core.RegisterExt[T]`、`core.GetExt[T]`、`core.MustExt[T]`、`core.RangeExt[T]`，避免跨模块弱类型断言风险。
-- **最小键值缓存（`core/cache`）**：定义 `Store` 接口（`Get` / `Set` / `Delete` / `DeletePrefix`，`[]byte` 值语义）与泛型 `GetJSON`/`SetJSON`/`GetOrLoad` 助手；默认使用并发安全、有界（默认 10000 条）、惰性过期且不额外起协程的 `MemoryStore`，多活部署可经 `app.SetCache(redisStore)` 替换。
+- **高性能有界缓存（`core/cache`）**：定义 `Store` 接口（`Get` / `Set` / `Delete` / `DeletePrefix`，`[]byte` 值语义）、可选 `AtomicPopStore` 原子弹出接口（`GetAndDelete`，供 OIDC 一次性票据等防重放场景）、泛型 `GetJSON`/`SetJSON`/`GetOrLoad`（内置 `Singleflight` 防击穿）与零序列化只读泛型缓存 `TypedCache[K, V]`；默认采用 16 分片 FNV-1a 有界 O(1) 抽样淘汰、不额外起协程的 `MemoryStore`，多活部署可经 `app.SetCache(redisStore)` 替换为 Redis。
 - **命名空间 SQL 迁移（`core/pnmigrate`）**：底座与各业务模块通过 `embed.FS` 注册独立命名空间（如 `pnwind`、`demo_todo`），记录于 `db_sys_migrations`；`Up`/`Baseline` 持 PostgreSQL 咨询锁并执行 LF 归一化 SHA-256 校验和比对，提供 `Status`/`Up`/`Baseline` 三种操作与命令行入口 `PnWind migrate status|up|baseline`。
 
 ---

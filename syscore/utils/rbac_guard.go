@@ -4,17 +4,13 @@ package utils
 
 import (
 	"context"
-	"database/sql"
-	"errors"
 	"regexp"
 	"slices"
 	"strings"
 
 	"github.com/pony5551/PnWind/core/database"
 	"github.com/pony5551/PnWind/core/pncontext"
-	"github.com/pony5551/PnWind/sysmgr/models"
-
-	"github.com/jmoiron/sqlx"
+	"github.com/pony5551/PnWind/syscore/models"
 )
 
 const (
@@ -31,16 +27,8 @@ var (
 	avatarStaticPathPattern = regexp.MustCompile(`^/[a-zA-Z0-9._/-]+\.(png|jpe?g|webp|gif)$`)
 )
 
-// RbacQuerier 同时兼容 *sqlx.DB 与 *sqlx.Tx，供事务内外的 RBAC 守卫共用。
-type RbacQuerier interface {
-	GetContext(ctx context.Context, dest any, query string, args ...any) error
-	SelectContext(ctx context.Context, dest any, query string, args ...any) error
-}
-
-var (
-	_ RbacQuerier = (*sqlx.DB)(nil)
-	_ RbacQuerier = (*sqlx.Tx)(nil)
-)
+// RbacQuerier 复用 database.Querier，同时兼容 *pgxpool.Pool 与 pgx.Tx，供事务内外的 RBAC 守卫共用。
+type RbacQuerier = database.Querier
 
 // IsSuperAdmin 判断当前请求操作者是否为超级管理员（同时核验 user_type=1 管理员与 user_id=superadmin，防普通用户同名越权）。
 func IsSuperAdmin(pnctx *pncontext.PnContext) bool {
@@ -57,26 +45,32 @@ func CallerUserID(pnctx *pncontext.PnContext) string {
 	return pnctx.TokenList.GetUserId()
 }
 
-// CallerMenuSet 提取当前操作者令牌快照中的权限键集合。
+// CallerMenuSet 提取当前操作者令牌快照中的权限键集合（兼容 *session.Principal 与 *models.SysTokenList）。
 func CallerMenuSet(pnctx *pncontext.PnContext) map[string]bool {
 	res := map[string]bool{}
 	if pnctx == nil || pnctx.TokenList == nil {
 		return res
 	}
-	if tk, ok := pnctx.TokenList.(*models.SysTokenList); ok && tk != nil {
-		for _, k := range tk.UserMenuSet {
+	if pc, ok := pnctx.TokenList.(models.PermChecker); ok && pc != nil {
+		for _, k := range pc.MenuSetSlice() {
 			res[k] = true
 		}
 	}
 	return res
 }
 
-// CallerHasPerm 判断当前操作者是否具备指定权限键（superadmin 放行）。
+// CallerHasPerm 判断当前操作者是否具备指定权限键（superadmin 放行；Principal 热路径走 O(1) map 查找，零 map 分配）。
 func CallerHasPerm(pnctx *pncontext.PnContext, perm string) bool {
 	if IsSuperAdmin(pnctx) {
 		return true
 	}
-	return CallerMenuSet(pnctx)[perm]
+	if pnctx == nil || pnctx.TokenList == nil {
+		return false
+	}
+	if pc, ok := pnctx.TokenList.(models.PermChecker); ok && pc != nil {
+		return pc.HasPerm(perm)
+	}
+	return false
 }
 
 // ValidateAvatar 校验管理员头像字段（允许空串、<=200KB 位图 base64 Data URI 或安全站内图片路径），阻断 SVG/javascript 存储型 XSS。
@@ -106,8 +100,8 @@ func EnsureNotProtectedAdmin(ctx context.Context, q RbacQuerier, pnctx *pncontex
 		UserId string               `db:"user_id"`
 		Roles  database.StringArray `db:"roles"`
 	}
-	var targets []adminPermSnap
-	if err := q.SelectContext(ctx, &targets, "SELECT user_id, roles FROM db_sys_admin WHERE id = ANY($1)", database.Array(targetIDs)); err != nil {
+	targets, err := database.Select[adminPermSnap](ctx, q, "SELECT user_id, roles FROM db_sys_admin WHERE id = ANY($1)", database.Array(targetIDs))
+	if err != nil {
 		return err
 	}
 	callerUID := CallerUserID(pnctx)
@@ -143,8 +137,8 @@ func EnsureNotProtectedAdmin(ctx context.Context, q RbacQuerier, pnctx *pncontex
 	for rc := range checkRoleSet {
 		codes = append(codes, rc)
 	}
-	var menuSets []database.StringArray
-	if err := q.SelectContext(ctx, &menuSets, "SELECT menuset FROM db_sys_role WHERE code = ANY($1)", database.Array(codes)); err != nil {
+	menuSets, err := database.SelectScalar[database.StringArray](ctx, q, "SELECT menuset FROM db_sys_role WHERE code = ANY($1)", database.Array(codes))
+	if err != nil {
 		return err
 	}
 	myMenus := CallerMenuSet(pnctx)
@@ -169,9 +163,8 @@ func EnsureRolesAssignable(ctx context.Context, q RbacQuerier, pnctx *pncontext.
 	}
 	uid := CallerUserID(pnctx)
 	if targetAdminID > 0 {
-		var selfID int64
-		err := q.GetContext(ctx, &selfID, "SELECT id FROM db_sys_admin WHERE user_id = $1 AND deleted_at IS NULL", uid)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		selfID, err := database.GetScalar[int64](ctx, q, "SELECT id FROM db_sys_admin WHERE user_id = $1 AND deleted_at IS NULL", uid)
+		if err != nil && !database.IsNoRows(err) {
 			return err
 		}
 		if selfID == targetAdminID {
@@ -199,8 +192,8 @@ func EnsureRolesAssignable(ctx context.Context, q RbacQuerier, pnctx *pncontext.
 		Code    string               `db:"code"`
 		MenuSet database.StringArray `db:"menuset"`
 	}
-	var rows []roleRow
-	if err := q.SelectContext(ctx, &rows, "SELECT code, menuset FROM db_sys_role WHERE code = ANY($1) AND status = 1", database.Array(uniq)); err != nil {
+	rows, err := database.Select[roleRow](ctx, q, "SELECT code, menuset FROM db_sys_role WHERE code = ANY($1) AND status = 1", database.Array(uniq))
+	if err != nil {
 		return err
 	}
 	if len(rows) != len(uniq) {
@@ -228,8 +221,8 @@ func EnsureRoleEditable(ctx context.Context, q RbacQuerier, pnctx *pncontext.PnC
 		Code    string               `db:"code"`
 		MenuSet database.StringArray `db:"menuset"`
 	}
-	var rows []rolePermSnap
-	if err := q.SelectContext(ctx, &rows, "SELECT code, menuset FROM db_sys_role WHERE id = ANY($1)", database.Array(roleIDs)); err != nil {
+	rows, err := database.Select[rolePermSnap](ctx, q, "SELECT code, menuset FROM db_sys_role WHERE id = ANY($1)", database.Array(roleIDs))
+	if err != nil {
 		return err
 	}
 	var myRoles []string
@@ -270,8 +263,8 @@ func EnsureUserRolesValid(ctx context.Context, q RbacQuerier, roleCodes []string
 			uniq = append(uniq, code)
 		}
 	}
-	var validCodes []string
-	if err := q.SelectContext(ctx, &validCodes, "SELECT code FROM db_sys_role WHERE code = ANY($1) AND status = 1", database.Array(uniq)); err != nil {
+	validCodes, err := database.SelectScalar[string](ctx, q, "SELECT code FROM db_sys_role WHERE code = ANY($1) AND status = 1", database.Array(uniq))
+	if err != nil {
 		return err
 	}
 	if len(validCodes) != len(uniq) {
@@ -310,8 +303,8 @@ func EnsureRoleMenuAssignable(ctx context.Context, q RbacQuerier, pnctx *pnconte
 		}
 	}
 
-	var validNames []string
-	if err := q.SelectContext(ctx, &validNames, "SELECT name FROM db_sys_menus WHERE name = ANY($1)", database.Array(uniq)); err != nil {
+	validNames, err := database.SelectScalar[string](ctx, q, "SELECT name FROM db_sys_menus WHERE name = ANY($1)", database.Array(uniq))
+	if err != nil {
 		return err
 	}
 	if len(validNames) != len(uniq) {

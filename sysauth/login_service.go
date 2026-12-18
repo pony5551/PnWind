@@ -17,6 +17,6 @@ type LoginService struct {
 func (c *LoginService) Logined(pnctx *pncontext.PnContext, userId, ip string) error {
 	ctx, cancel := pnctx.DBContext()
 	defer cancel()
-	_, err := pnctx.DB.ExecContext(ctx, "update db_sys_users set last_login_ip=$1, last_login_at=now() where user_id=$2", ip, userId)
+	_, err := pnctx.DB.Exec(ctx, "update db_sys_users set last_login_ip=$1, last_login_at=now() where user_id=$2", ip, userId)
 	return err
 }

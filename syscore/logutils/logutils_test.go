@@ -1,6 +1,7 @@
 package logutils
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"sync"
@@ -8,9 +9,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pony5551/PnWind/core/database"
 	"github.com/pony5551/PnWind/core/pntask"
 
-	"github.com/jmoiron/sqlx"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // TestBodyRedaction 验证请求体 JSON 脱敏覆盖密码、密钥、令牌、API Key 与 Authorization 字段。
@@ -147,7 +149,7 @@ func TestAsyncLogWriterBatchAndGracefulDrain(t *testing.T) {
 
 	var totalInserted atomic.Int64
 	var batchCalls atomic.Int64
-	batchInsertFn = func(_ *sqlx.DB, items []SysOptLogItem) error {
+	batchInsertFn = func(_ database.DB, items []SysOptLogItem) error {
 		batchCalls.Add(1)
 		totalInserted.Add(int64(len(items)))
 		return nil
@@ -158,7 +160,7 @@ func TestAsyncLogWriterBatchAndGracefulDrain(t *testing.T) {
 		t.Fatalf("启动异步日志写入器失败: %v", err)
 	}
 
-	dummyDB := &sqlx.DB{}
+	dummyDB := &pgxpool.Pool{}
 	const totalItems = 150
 	var wg sync.WaitGroup
 	for i := range totalItems {
@@ -189,7 +191,7 @@ func TestAsyncLogWriterBatchAndGracefulDrain(t *testing.T) {
 	// 验证队列满时非阻塞降级丢弃，绝不阻塞调用方
 	blockCh := make(chan struct{})
 	firstEntered := make(chan struct{}, 1)
-	batchInsertFn = func(_ *sqlx.DB, _ []SysOptLogItem) error {
+	batchInsertFn = func(_ database.DB, _ []SysOptLogItem) error {
 		select {
 		case firstEntered <- struct{}{}:
 		default:
@@ -234,4 +236,32 @@ func TestAsyncLogWriterBatchAndGracefulDrain(t *testing.T) {
 	}
 	close(blockCh)
 	tasks2.Stop()
+}
+
+// TestAsyncLogFlushReadYourOwnWrites 验证 Flush 可在 200ms 定时窗口前将刚入队的日志立即刷盘，
+// 保障操作日志列表与个人中心安全日志的 Read-Your-Own-Writes 一致性。
+func TestAsyncLogFlushReadYourOwnWrites(t *testing.T) {
+	origFn := batchInsertFn
+	t.Cleanup(func() { batchInsertFn = origFn })
+
+	var written atomic.Int64
+	batchInsertFn = func(_ database.DB, items []SysOptLogItem) error {
+		written.Add(int64(len(items)))
+		return nil
+	}
+
+	tasks := pntask.NewManager()
+	if err := StartAsyncWriter(tasks); err != nil {
+		t.Fatalf("启动异步日志写入器失败: %v", err)
+	}
+	defer tasks.Stop()
+
+	dummyDB := &pgxpool.Pool{}
+	EnqueueLogOpt(dummyDB, &SysOptLogItem{UserId: "u1", Events: "list"})
+	EnqueueLogOpt(dummyDB, &SysOptLogItem{UserId: "u1", Events: "edit"})
+
+	Flush(context.Background())
+	if got := written.Load(); got != 2 {
+		t.Fatalf("Flush 返回后应立即落库 2 条，实际 %d 条", got)
+	}
 }

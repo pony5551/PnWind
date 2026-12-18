@@ -1,17 +1,15 @@
 package sysmgr
 
 import (
-	"database/sql"
-	"errors"
+	"strconv"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/pony5551/PnWind/core/database"
 	"github.com/pony5551/PnWind/core/pageservice"
 	"github.com/pony5551/PnWind/core/pncontext"
-	"github.com/pony5551/PnWind/core/util"
 	"github.com/pony5551/PnWind/syscore/utils"
 	"github.com/pony5551/PnWind/sysmgr/models"
-
-	"github.com/jmoiron/sqlx"
 )
 
 // SysDeptService 部门业务服务层
@@ -43,27 +41,25 @@ func (c *SysDeptService) ReadAll(pnctx *pncontext.PnContext, list *[]models.SysD
 
 	if params.Name != "" {
 		dbParams["name"] = utils.EscapeLikeParam(params.Name)
-		strWhere += ` AND name LIKE :name ESCAPE '\'`
+		strWhere += ` AND name LIKE @name ESCAPE '\'`
 	}
 	if params.Status != "" {
-		dbParams["status"] = params.Status
-		strWhere += " AND status=:status"
+		if sv, perr := strconv.Atoi(params.Status); perr == nil {
+			dbParams["status"] = sv
+		} else {
+			dbParams["status"] = params.Status
+		}
+		strWhere += " AND status=@status"
 	}
-	strSQL := "SELECT * FROM db_sys_dept" + strWhere + " ORDER BY sort ASC, id ASC LIMIT 10000"
+	strSQL := "SELECT id, parent_id, name, principal, phone, email, sort, status, remark, created_at FROM db_sys_dept" +
+		strWhere + " ORDER BY sort ASC, id ASC LIMIT 10000"
 
-	rows, err := pnctx.DB.NamedQueryContext(ctx, strSQL, dbParams)
+	rows, err := database.Select[models.SysDept](ctx, pnctx.DB, strSQL, pgx.NamedArgs(dbParams))
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var v models.SysDept
-		if err = rows.StructScan(&v); err != nil {
-			return err
-		}
-		*list = append(*list, v)
-	}
-	return rows.Err()
+	*list = append(*list, rows...)
+	return nil
 }
 
 // Insert 新增部门；校验上级部门处于当前操作者的 DataScope 内（非全局管理员不可在范围外或顶级 parent_id=0 下建部门）。
@@ -81,9 +77,12 @@ func (c *SysDeptService) Insert(pnctx *pncontext.PnContext, dataForm *models.Sys
 
 	sqlStr := `INSERT INTO db_sys_dept
 		(parent_id, name, principal, phone, email, sort, status, remark, created_at)
-		VALUES (:parent_id, :name, :principal, :phone, :email, :sort, :status, :remark, :created_at)`
-	dbParams := util.StructToMap(*dataForm, "db")
-	_, err = pnctx.DB.NamedExecContext(ctx, sqlStr, dbParams)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`
+	_, err = pnctx.DB.Exec(ctx, sqlStr,
+		dataForm.ParentId, dataForm.Name, dataForm.Principal,
+		dataForm.Phone, dataForm.Email, dataForm.Sort,
+		dataForm.Status, dataForm.Remark, dataForm.CreatedAt,
+	)
 	if err == nil {
 		utils.InvalidateDeptScopeCache(ctx)
 	}
@@ -113,7 +112,7 @@ func validateDeptUpdateScope(scope *utils.DataScope, targetID, curParentID, newP
 
 // Update 修改部门；在事务内行锁目标记录、校验 DataScope 边界与树环路，避免越权或破坏部门树结构。
 func (c *SysDeptService) Update(pnctx *pncontext.PnContext, dataForm *models.SysDeptForm) error {
-	err := pnctx.Tx(func(tx *sqlx.Tx) error {
+	err := pnctx.Tx(func(tx pgx.Tx) error {
 		ctx, cancel := pnctx.DBContext()
 		defer cancel()
 
@@ -121,9 +120,9 @@ func (c *SysDeptService) Update(pnctx *pncontext.PnContext, dataForm *models.Sys
 		if err != nil {
 			return err
 		}
-		var curParentID int64
-		if err := tx.GetContext(ctx, &curParentID, "SELECT parent_id FROM db_sys_dept WHERE id=$1 FOR UPDATE", dataForm.Id); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
+		curParentID, err := database.GetScalar[int64](ctx, tx, "SELECT parent_id FROM db_sys_dept WHERE id=$1 FOR UPDATE", dataForm.Id)
+		if err != nil {
+			if database.IsNoRows(err) {
 				return pncontext.NewError(utils.Resp_code_paramParsel20002, "部门不存在")
 			}
 			return err
@@ -135,11 +134,14 @@ func (c *SysDeptService) Update(pnctx *pncontext.PnContext, dataForm *models.Sys
 			return err
 		}
 		sqlStr := `UPDATE db_sys_dept SET
-			parent_id=:parent_id, name=:name, principal=:principal,
-			phone=:phone, email=:email, sort=:sort, status=:status, remark=:remark
-			WHERE id=:id`
-		dbParams := util.StructToMap(*dataForm, "db")
-		_, err = tx.NamedExecContext(ctx, sqlStr, dbParams)
+			parent_id=$1, name=$2, principal=$3,
+			phone=$4, email=$5, sort=$6, status=$7, remark=$8
+			WHERE id=$9`
+		_, err = tx.Exec(ctx, sqlStr,
+			dataForm.ParentId, dataForm.Name, dataForm.Principal,
+			dataForm.Phone, dataForm.Email, dataForm.Sort,
+			dataForm.Status, dataForm.Remark, dataForm.Id,
+		)
 		return c.dupErr(err)
 	})
 	if err == nil {
@@ -153,7 +155,7 @@ func (c *SysDeptService) Delete(pnctx *pncontext.PnContext, ids []int64) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	err := pnctx.Tx(func(tx *sqlx.Tx) error {
+	err := pnctx.Tx(func(tx pgx.Tx) error {
 		ctx, cancel := pnctx.DBContext()
 		defer cancel()
 
@@ -173,32 +175,31 @@ func (c *SysDeptService) Delete(pnctx *pncontext.PnContext, ids []int64) error {
 		}
 
 		// 先对目标部门加行锁，防止并发挂载子部门或管理员产生竞态孤儿
-		var lockedIDs []int64
-		if err := tx.SelectContext(ctx, &lockedIDs, "SELECT id FROM db_sys_dept WHERE id = ANY($1) FOR UPDATE", database.Array(ids)); err != nil {
+		if _, err := database.SelectScalar[int64](ctx, tx, "SELECT id FROM db_sys_dept WHERE id = ANY($1) FOR UPDATE", database.Array(ids)); err != nil {
 			return err
 		}
 
-		var hasChildren bool
-		if err := tx.GetContext(ctx, &hasChildren,
+		hasChildren, err := database.GetScalar[bool](ctx, tx,
 			"SELECT EXISTS(SELECT 1 FROM db_sys_dept WHERE parent_id = ANY($1) AND NOT (id = ANY($1)))",
-			database.Array(ids)); err != nil {
+			database.Array(ids))
+		if err != nil {
 			return err
 		}
 		if hasChildren {
 			return pncontext.NewError(utils.Resp_code_OptFail90002, "所选部门仍存在下级部门，请先删除或迁移下级部门")
 		}
 
-		var hasAdmins bool
-		if err := tx.GetContext(ctx, &hasAdmins,
+		hasAdmins, err := database.GetScalar[bool](ctx, tx,
 			"SELECT EXISTS(SELECT 1 FROM db_sys_admin WHERE deleted_at IS NULL AND dept_id = ANY($1))",
-			database.Array(ids)); err != nil {
+			database.Array(ids))
+		if err != nil {
 			return err
 		}
 		if hasAdmins {
 			return pncontext.NewError(utils.Resp_code_OptFail90002, "所选部门下仍存在管理员账号，请先调整其归属部门")
 		}
 
-		_, err = tx.ExecContext(ctx, "DELETE FROM db_sys_dept WHERE id = ANY($1)", database.Array(ids))
+		_, err = tx.Exec(ctx, "DELETE FROM db_sys_dept WHERE id = ANY($1)", database.Array(ids))
 		return err
 	})
 	if err == nil {

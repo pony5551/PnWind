@@ -1,9 +1,11 @@
-<!-- PnCrudPage：标准列表 CRUD 页面骨架原语（检索栏 + 批量条 + PureTableBar + 分页表格） -->
+<!-- PnCrudPage：标准列表 CRUD 页面骨架原语（检索栏 + 批量条 + PureTableBar + 分页/树形表格） -->
 <script setup lang="ts">
-import { ref } from "vue";
+import { provide, ref } from "vue";
 import type { PaginationProps } from "@pureadmin/table";
+import { getAuths } from "@/router/utils";
 import { PureTableBar } from "@/components/RePureTableBar";
 import PnFilterBar from "@/components/PnFilterBar/index.vue";
+import { PN_PAGE_AUTHS_KEY } from "@/components/PnAuthBtn/index.vue";
 
 defineOptions({
   name: "PnCrudPage"
@@ -19,6 +21,12 @@ withDefaults(
     rowKey?: string;
     pagination?: PaginationProps;
     selectedNum?: number;
+    /** 是否允许展示多选批量操作栏（常绑定删除等批量权限，避免无权时出现空工具条） */
+    showBatchBar?: boolean;
+    /** 表格是否带竖向边框（树形列表可设为 false） */
+    border?: boolean;
+    /** 树形表格是否默认全部展开 */
+    defaultExpandAll?: boolean;
     syncQuery?: boolean;
     queryKeys?: string[];
     offsetBottom?: number;
@@ -27,6 +35,9 @@ withDefaults(
     loading: false,
     rowKey: "id",
     selectedNum: 0,
+    showBatchBar: true,
+    border: true,
+    defaultExpandAll: false,
     syncQuery: false,
     offsetBottom: 60
   }
@@ -42,12 +53,19 @@ const emit = defineEmits<{
   (e: "page-current-change", page: number): void;
 }>();
 
+// 页面挂载时一次性固化当前路由的按钮权限列表，向下注入给 PnAuthBtn，防止 KeepAlive 切页后行内异步按钮读错路由
+const routeAuths = getAuths();
+provide(PN_PAGE_AUTHS_KEY, Array.isArray(routeAuths) ? [...routeAuths] : []);
+
 const tableRef = ref();
 const filterRef = ref();
 
 defineExpose({
   tableRef,
-  filterRef
+  filterRef,
+  getTableRef: () => tableRef.value?.getTableRef(),
+  getFormRef: () => filterRef.value?.formRef,
+  setAdaptive: () => tableRef.value?.setAdaptive()
 });
 </script>
 
@@ -74,6 +92,7 @@ defineExpose({
       :columns="columns"
       :tableRef="tableRef?.getTableRef()"
       @refresh="emit('refresh')"
+      @fullscreen="tableRef?.setAdaptive()"
     >
       <template v-if="$slots.buttons" #buttons>
         <slot name="buttons" />
@@ -81,7 +100,7 @@ defineExpose({
 
       <template v-slot="{ size, dynamicColumns }">
         <div
-          v-if="selectedNum > 0 && $slots['batch-actions']"
+          v-if="showBatchBar && selectedNum > 0 && $slots['batch-actions']"
           v-motion-fade
           class="w-full mb-2 px-4 py-2 flex items-center gap-x-3 gap-y-2 flex-wrap bg-(--el-fill-color-light) border-b-2 border-(--el-color-primary-light-7)"
         >
@@ -105,7 +124,8 @@ defineExpose({
         <pure-table
           ref="tableRef"
           :row-key="rowKey"
-          border
+          :border="border"
+          :default-expand-all="defaultExpandAll"
           align-whole="center"
           showOverflowTooltip
           table-layout="auto"

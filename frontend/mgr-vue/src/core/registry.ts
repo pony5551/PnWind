@@ -5,6 +5,8 @@
  *   - 工作台插件卡片（registerDashboardWidget）
  *   - 全局 Ctrl+K 命令面板动作（registerCommand）
  *   - 系统基础设置扩展标签页（registerSettingTab）
+ *   - 个人中心安全设置扩展项（registerSecurityAction，如绑定/换绑邮箱、硬件密钥、资金密码等）
+ *   - 免登录公开确认页路径白名单（registerPublicRoute，如邮箱链接确认页）
  * 底座页面会自动发现并按 order 升序渲染，无需修改底座源码。
  */
 import { shallowRef, type Component } from "vue";
@@ -38,9 +40,20 @@ export interface SettingTabExt {
   order?: number;
 }
 
+export interface SecurityActionExt {
+  id: string;
+  component: Component;
+  /** 排序权重（越小越靠前，默认 100） */
+  order?: number;
+  /** 目标通道：admin / user / all（默认 all） */
+  channel?: "admin" | "user" | "all";
+}
+
 const dashboardWidgets = shallowRef<DashboardWidget[]>([]);
 const customCommands = shallowRef<CommandAction[]>([]);
 const settingTabs = shallowRef<SettingTabExt[]>([]);
+const securityActions = shallowRef<SecurityActionExt[]>([]);
+const publicRouteSet = new Set<string>();
 
 function upsertById<T extends { id: string; order?: number }>(
   list: T[],
@@ -85,4 +98,29 @@ export function registerSettingTab(tab: SettingTabExt) {
 /** 获取全部基础设置扩展标签页 */
 export function getSettingTabs(): SettingTabExt[] {
   return settingTabs.value;
+}
+
+/** 注册个人中心安全设置扩展项（组件接收 profile prop 与 updated 事件） */
+export function registerSecurityAction(action: SecurityActionExt) {
+  securityActions.value = upsertById(securityActions.value, action);
+}
+
+/** 获取指定通道的个人中心安全设置扩展项列表（响应式） */
+export function getSecurityActions(channel: "admin" | "user") {
+  return securityActions.value.filter(
+    a => (a.channel ?? "all") === "all" || (a.channel ?? "all") === channel
+  );
+}
+
+/** 注册免登录公开访问路由路径（如邮箱验证确认页、公开注册页） */
+export function registerPublicRoute(path: string) {
+  const norm = path.trim();
+  if (norm) {
+    publicRouteSet.add(norm);
+  }
+}
+
+/** 判断目标路径是否为已注册的免登录公开路由 */
+export function isPublicRoute(path: string): boolean {
+  return publicRouteSet.has(path);
 }

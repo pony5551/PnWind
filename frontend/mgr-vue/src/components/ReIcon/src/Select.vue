@@ -1,6 +1,31 @@
+<!-- IconSelect：图标选择器，按需动态懒加载 data.ts 图标索引，避免将 3,800+ 行图标表打入首屏/菜单主包 -->
+<script lang="ts">
+type IconDataMap = Record<string, string[]>;
+
+// 模块级单次懒加载缓存：所有 IconSelect 实例共享同一份索引数据，首次点击弹窗时才异步拉取独立 chunk
+let iconDataCache: IconDataMap | null = null;
+let iconDataPromise: Promise<IconDataMap> | null = null;
+
+function loadIconData(): Promise<IconDataMap> {
+  if (iconDataCache) return Promise.resolve(iconDataCache);
+  if (!iconDataPromise) {
+    iconDataPromise = import("@/components/ReIcon/data")
+      .then(mod => {
+        iconDataCache = mod.IconJson as IconDataMap;
+        return iconDataCache;
+      })
+      .catch(err => {
+        // 加载失败时清空失败态 Promise，允许下次展开弹窗重试
+        iconDataPromise = null;
+        throw err;
+      });
+  }
+  return iconDataPromise;
+}
+</script>
+
 <script setup lang="ts">
-import { IconJson } from "@/components/ReIcon/data";
-import { cloneDeep, isAllEmpty } from "@pureadmin/utils";
+import { isAllEmpty } from "@pureadmin/utils";
 import { ref, computed, CSSProperties, watch } from "vue";
 import Search from "~icons/ri/search-eye-line";
 
@@ -12,12 +37,16 @@ defineOptions({
 
 const inputValue = defineModel({ type: String });
 
-const iconList = ref(IconJson);
+const emptyIconList: IconDataMap = {
+  "ep:": [],
+  "ri:": [],
+  "fa-solid:": []
+};
+
+const iconList = ref<IconDataMap>(iconDataCache ?? emptyIconList);
+const iconLoading = ref(false);
 const icon = ref();
 const currentActiveType = ref("ep:");
-// 深拷贝图标数据，前端做搜索
-const copyIconList = cloneDeep(iconList.value);
-const totalPage = ref(0);
 // 每页显示35个图标
 const pageSize = ref(35);
 const currentPage = ref(1);
@@ -40,13 +69,18 @@ const tabsList = [
   }
 ];
 
+const filteredList = computed(() => {
+  const list = iconList.value[currentActiveType.value] ?? [];
+  return filterValue.value ? list.filter(i => i.includes(filterValue.value)) : list;
+});
+
+const totalPage = computed(() => filteredList.value.length);
+
 const pageList = computed(() =>
-  copyIconList[currentActiveType.value]
-    .filter(i => i.includes(filterValue.value))
-    .slice(
-      (currentPage.value - 1) * pageSize.value,
-      currentPage.value * pageSize.value
-    )
+  filteredList.value.slice(
+    (currentPage.value - 1) * pageSize.value,
+    currentPage.value * pageSize.value
+  )
 );
 
 const iconItemStyle = computed((): ParameterCSSProperties => {
@@ -61,21 +95,40 @@ const iconItemStyle = computed((): ParameterCSSProperties => {
 });
 
 function setVal() {
-  currentActiveType.value = inputValue.value.substring(
-    0,
-    inputValue.value.indexOf(":") + 1
-  );
-  icon.value = inputValue.value.substring(inputValue.value.indexOf(":") + 1);
+  if (!inputValue.value) return;
+  const sep = inputValue.value.indexOf(":");
+  if (sep === -1) {
+    icon.value = inputValue.value;
+    return;
+  }
+  currentActiveType.value = inputValue.value.substring(0, sep + 1);
+  icon.value = inputValue.value.substring(sep + 1);
 }
 
-function onBeforeEnter() {
+async function ensureIconData() {
+  if (iconDataCache) {
+    iconList.value = iconDataCache;
+    return;
+  }
+  iconLoading.value = true;
+  try {
+    iconList.value = await loadIconData();
+  } catch {
+    // 异步 chunk 拉取失败时保持空态，下次打开弹窗可再次重试
+  } finally {
+    iconLoading.value = false;
+  }
+}
+
+async function onBeforeEnter() {
+  await ensureIconData();
   if (isAllEmpty(icon.value)) return;
   setVal();
-  // 寻找当前图标在第几页
-  const curIconIndex = copyIconList[currentActiveType.value].findIndex(
-    i => i === icon.value
-  );
-  currentPage.value = Math.ceil((curIconIndex + 1) / pageSize.value);
+  // 寻找当前图标在第几页；未命中内置列表时回退到第 1 页
+  const list = iconList.value[currentActiveType.value] ?? [];
+  const curIconIndex = list.findIndex(i => i === icon.value);
+  currentPage.value =
+    curIconIndex >= 0 ? Math.ceil((curIconIndex + 1) / pageSize.value) : 1;
 }
 
 function onAfterLeave() {
@@ -101,14 +154,6 @@ function onClear() {
   inputValue.value = "";
 }
 
-watch(
-  () => pageList.value,
-  () =>
-    (totalPage.value = copyIconList[currentActiveType.value].filter(i =>
-      i.includes(filterValue.value)
-    ).length),
-  { immediate: true }
-);
 watch(
   () => inputValue.value,
   val => val && setVal(),
@@ -155,7 +200,7 @@ watch(
               :label="pane.label"
               :name="pane.name"
             >
-              <el-scrollbar height="220px">
+              <el-scrollbar v-loading="iconLoading" height="220px">
                 <ul class="flex flex-wrap px-2! ml-2!">
                   <li
                     v-for="(item, key) in pageList"
@@ -173,7 +218,7 @@ watch(
                   </li>
                 </ul>
                 <el-empty
-                  v-show="pageList.length === 0"
+                  v-show="!iconLoading && pageList.length === 0"
                   :description="`${filterValue} 图标不存在`"
                   :image-size="60"
                 />

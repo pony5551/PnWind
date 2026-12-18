@@ -1,23 +1,20 @@
-﻿<script setup lang="ts">
+﻿<!-- 操作日志管理页：基于 PnCrudPage + PnAuthBtn 骨架原语构建 -->
+<script setup lang="ts">
 import { ref } from "vue";
 import { useLogOpt } from "./utils/hook";
 import { hasAuth } from "@/router/utils";
-import { PureTableBar } from "@/components/RePureTableBar";
+import PnCrudPage from "@/components/PnCrudPage/index.vue";
+import PnAuthBtn from "@/components/PnAuthBtn/index.vue";
 import { useRenderIcon } from "@/components/ReIcon/src/hooks";
 import Delete from "~icons/ep/delete";
-import Refresh from "~icons/ep/refresh";
 
 defineOptions({
   name: "m_syslogopt"
 });
 
-const auth = {
-  del: hasAuth("m_syslogopt:del"),
-  clear: hasAuth("m_syslogopt:clear")
-};
-
-const formRef = ref();
-const tableRef = ref();
+// 页面初始化期捕获删除权限，用于控制批量操作条显隐（KeepAlive 安全）
+const canDel = hasAuth("m_syslogopt:del");
+const crudRef = ref();
 
 const {
   form,
@@ -26,7 +23,6 @@ const {
   dataList,
   pagination,
   selectedNum,
-  isSuperAdmin,
   userTypeOptions,
   optTypeOptions,
   dateShortcuts,
@@ -38,18 +34,29 @@ const {
   onSelectionCancel,
   onbatchDel,
   onClear
-} = useLogOpt(tableRef);
+} = useLogOpt(crudRef);
 </script>
 
 <template>
-  <div class="main">
-    <el-form
-      ref="formRef"
-      :inline="true"
-      :model="form"
-      class="search-form bg-bg_color w-full pl-8 pt-3 overflow-auto"
-      @submit.prevent="onSearch"
-    >
+  <PnCrudPage
+    ref="crudRef"
+    title="操作日志"
+    :model="form"
+    :columns="columns"
+    :data="dataList"
+    :loading="loading"
+    :pagination="pagination"
+    :selected-num="selectedNum"
+    :show-batch-bar="canDel"
+    @search="onSearch"
+    @reset="resetForm(crudRef?.getFormRef())"
+    @refresh="onSearch"
+    @selection-change="handleSelectionChange"
+    @selection-cancel="onSelectionCancel"
+    @page-size-change="handleSizeChange"
+    @page-current-change="handleCurrentChange"
+  >
+    <template #filters>
       <el-form-item label="用户：" prop="user_id">
         <el-input
           v-model="form.user_id"
@@ -119,107 +126,31 @@ const {
           class="w-100!"
         />
       </el-form-item>
-      <el-form-item>
-        <el-button
-          type="primary"
-          native-type="submit"
-          :icon="useRenderIcon('ri/search-line')"
-          :loading="loading"
-        >
-          搜索
-        </el-button>
-        <el-button :icon="useRenderIcon(Refresh)" @click="resetForm(formRef)">
-          重置
-        </el-button>
-      </el-form-item>
-    </el-form>
+    </template>
 
-    <PureTableBar
-      title="操作日志"
-      :columns="columns"
-      :tableRef="tableRef?.getTableRef()"
-      @refresh="onSearch"
-    >
-      <template #buttons>
-        <el-button
-          v-if="auth.clear"
-          type="danger"
-          plain
-          :icon="useRenderIcon(Delete)"
-          @click="onClear"
-        >
-          清空日志
-        </el-button>
-      </template>
-      <template v-slot="{ size, dynamicColumns }">
-        <!-- 多选操作栏：具备删除权限时展示 -->
-        <div
-          v-if="auth.del && selectedNum > 0"
-          v-motion-fade
-          class="w-full mb-2 px-4 py-2 flex items-center gap-x-3 gap-y-2 flex-wrap bg-(--el-fill-color-light) border-b-2 border-(--el-color-primary-light-7)"
-        >
-          <div class="flex items-center gap-1.5 shrink-0">
-            <el-tag type="primary" size="small" effect="dark" round>
-              已选 {{ selectedNum }} 项
-            </el-tag>
-            <el-button
-              type="primary"
-              link
-              size="small"
-              @click="onSelectionCancel"
-            >
-              取消选择
-            </el-button>
-          </div>
+    <template #buttons>
+      <PnAuthBtn
+        perm="m_syslogopt:clear"
+        type="danger"
+        plain
+        :icon="useRenderIcon(Delete)"
+        @click="onClear"
+      >
+        清空日志
+      </PnAuthBtn>
+    </template>
 
-          <el-divider direction="vertical" class="h-5! mx-0" />
-
-          <el-popconfirm title="是否确认批量删除?" @confirm="onbatchDel">
-            <template #reference>
-              <el-button type="danger" size="small" plain>批量删除</el-button>
-            </template>
-          </el-popconfirm>
-        </div>
-
-        <pure-table
-          ref="tableRef"
-          row-key="id"
-          border
-          align-whole="center"
-          showOverflowTooltip
-          table-layout="auto"
-          :loading="loading"
-          :size="size"
-          adaptive
-          :adaptiveConfig="{ offsetBottom: 60 }"
-          :data="dataList"
-          :columns="dynamicColumns"
-          :pagination="{ ...pagination, size }"
-          :header-cell-style="{
-            background: 'var(--el-fill-color-light)',
-            color: 'var(--el-text-color-primary)'
-          }"
-          @selection-change="handleSelectionChange"
-          @page-size-change="handleSizeChange"
-          @page-current-change="handleCurrentChange"
-        />
-      </template>
-    </PureTableBar>
-  </div>
+    <template #batch-actions>
+      <PnAuthBtn
+        perm="m_syslogopt:del"
+        type="danger"
+        size="small"
+        plain
+        confirm="是否确认批量删除?"
+        @confirm="onbatchDel"
+      >
+        批量删除
+      </PnAuthBtn>
+    </template>
+  </PnCrudPage>
 </template>
-
-<style lang="scss" scoped>
-.main-content {
-  margin: 12px 24px 0 !important;
-}
-
-:deep(.el-table__inner-wrapper::before) {
-  height: 0;
-}
-
-.search-form {
-  :deep(.el-form-item) {
-    margin-bottom: 12px;
-  }
-}
-</style>

@@ -2,7 +2,6 @@ package sysmgr
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,13 +12,15 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/pony5551/PnWind/core/database"
 	"github.com/pony5551/PnWind/core/pncontext"
 	log "github.com/pony5551/PnWind/core/pnlogrus"
 	"github.com/pony5551/PnWind/syscore/utils"
 	"github.com/pony5551/PnWind/sysmgr/models"
 
 	"github.com/gofiber/fiber/v3"
-	"github.com/jmoiron/sqlx"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // TestReadLevelMenuMemCycleAndDepthSafety 验证构造自环、二元环与超深树（20 层）数据时，
@@ -184,7 +185,7 @@ func TestPageGetMainMenuSuperAdminSecurityNotice(t *testing.T) {
 		Data    []map[string]any `json:"data"`
 	}
 
-	call := func(t *testing.T, db *sqlx.DB, token *models.SysTokenList) mainMenuResp {
+	call := func(t *testing.T, db database.DB, token *models.SysTokenList) mainMenuResp {
 		t.Helper()
 		cont := &SysMenusCont{}
 		app := fiber.New()
@@ -229,7 +230,7 @@ func TestPageGetMainMenuSuperAdminSecurityNotice(t *testing.T) {
 		if got.Message != superAdminDefaultPwdNotice {
 			t.Fatalf("期望安全警告 %q，实际 %q", superAdminDefaultPwdNotice, got.Message)
 		}
-		if st.adminNoticeQueries != 1 || len(st.adminNoticeArgs) != 1 || len(st.adminNoticeArgs[0]) != 1 || st.adminNoticeArgs[0][0].Value != utils.SuperAdminUserID {
+		if st.adminNoticeQueries != 1 || len(st.adminNoticeArgs) != 1 || len(st.adminNoticeArgs[0]) != 1 || st.adminNoticeArgs[0][0] != utils.SuperAdminUserID {
 			t.Fatalf("期望精确查询 1 次 superadmin 状态，实际 count=%d args=%+v", st.adminNoticeQueries, st.adminNoticeArgs)
 		}
 	})
@@ -462,7 +463,11 @@ type mockMenuStructQuerier struct {
 	hasSubMenu map[int64]bool
 }
 
-func (m *mockMenuStructQuerier) GetContext(_ context.Context, dest any, query string, args ...any) error {
+func (m *mockMenuStructQuerier) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
+	return pgconn.CommandTag{}, nil
+}
+
+func (m *mockMenuStructQuerier) Query(_ context.Context, query string, args ...any) (pgx.Rows, error) {
 	switch {
 	case strings.Contains(query, "SELECT menu_type FROM db_sys_menus"):
 		var id int64
@@ -474,17 +479,23 @@ func (m *mockMenuStructQuerier) GetContext(_ context.Context, dest any, query st
 		}
 		mt, ok := m.types[id]
 		if !ok {
-			return sql.ErrNoRows
+			return newMockRows([]string{"menu_type"}), nil
 		}
-		*(dest.(*int16)) = mt
-		return nil
+		return newMockRows([]string{"menu_type"}, []any{mt}), nil
 	case strings.Contains(query, "SELECT EXISTS (SELECT 1 FROM db_sys_menus WHERE parent_id=$1"):
 		id := args[0].(int64)
-		*(dest.(*bool)) = m.hasSubMenu[id]
-		return nil
+		return newMockRows([]string{"exists"}, []any{m.hasSubMenu[id]}), nil
 	default:
-		return fmt.Errorf("未预期的查询: %s", query)
+		return nil, fmt.Errorf("未预期的查询: %s", query)
 	}
+}
+
+func (m *mockMenuStructQuerier) QueryRow(ctx context.Context, query string, args ...any) pgx.Row {
+	rows, err := m.Query(ctx, query, args...)
+	if err != nil {
+		return mockPgxErrRow{err: err}
+	}
+	return &mockPgxSingleRow{rows: rows}
 }
 
 // TestValidateTabMenuStructure 验证 Tab菜单（MenuType=4）增改结构校验的各类合法与拦截分支。

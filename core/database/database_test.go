@@ -1,15 +1,18 @@
 package database
 
 import (
+	"context"
 	"database/sql"
 	"net/url"
 	"os"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // clearPGEnv 测试期间把进程里以 PG 开头的环境变量去掉，结束时恢复。
@@ -32,13 +35,13 @@ var passwords = []string{"abc123", "pa ss", `pa\ss`, "'abc", "abc'def", `p' w\d`
 func TestPostgresDSNRoundTrip(t *testing.T) {
 	clearPGEnv(t)
 	for _, pass := range passwords {
-		c := DBConfig{DBHost: "10.0.0.8", DBPort: "5432", DBUser: "u ser", DBPass: pass, DBName: "my db"}
-		cfg, err := pgx.ParseConfig(c.postgresDSN())
+		c := Config{Host: "10.0.0.8", Port: "5432", User: "u ser", Pass: pass, Name: "my db"}
+		cfg, err := pgx.ParseConfig(c.PostgresDSN())
 		if err != nil {
 			t.Errorf("口令 %q：连接串解析出错: %v", pass, err)
 			continue
 		}
-		if cfg.Host != c.DBHost || cfg.Port != 5432 || cfg.User != c.DBUser || cfg.Database != c.DBName {
+		if cfg.Host != c.Host || cfg.Port != 5432 || cfg.User != c.User || cfg.Database != c.Name {
 			t.Errorf("口令 %q：解析出来 host=%q port=%d user=%q dbname=%q", pass, cfg.Host, cfg.Port, cfg.User, cfg.Database)
 		}
 		if pass != "" && cfg.Password != pass { // 空口令不写进连接串，pgx 会另外去找（口令文件），这里不比
@@ -55,51 +58,83 @@ func TestPostgresDSNRoundTrip(t *testing.T) {
 
 // 空值不写进连接串：口令是空的时候，尤其不能把后面的项吃掉。
 func TestPostgresDSNSkipsEmpty(t *testing.T) {
-	got := DBConfig{DBHost: "h", DBName: "db"}.postgresDSN()
+	got := Config{Host: "h", Name: "db"}.PostgresDSN()
 	want := `host='h' dbname='db' sslmode='disable' application_name='PnWind'`
 	if got != want {
 		t.Errorf("连接串是 %s\n期望 %s", got, want)
 	}
 }
 
-// 配置了 StatementTimeoutMs 时写入 statement_timeout 运行时参数，能被 pgx 正确解析。
-func TestPostgresDSNStatementTimeout(t *testing.T) {
+// 验证 StatementTimeoutMs、SearchPath、QueryExecMode、SlowQueryThresholdMs 与连接池调优参数解析。
+func TestPostgresPoolConfigOptions(t *testing.T) {
 	clearPGEnv(t)
-	c := DBConfig{DBHost: "127.0.0.1", DBPort: "5432", DBUser: "u", DBName: "db", StatementTimeoutMs: 30000}
-	cfg, err := pgx.ParseConfig(c.postgresDSN())
-	if err != nil {
-		t.Fatalf("连接串解析失败: %v", err)
+	c := Config{
+		Tag:                  "db1",
+		Driver:               "postgres",
+		Host:                 "127.0.0.1",
+		Port:                 "5432",
+		User:                 "u",
+		Name:                 "db",
+		MaxConns:             40,
+		MinConns:             4,
+		StatementTimeoutMs:   30000,
+		SearchPath:           "tenant_a,public",
+		QueryExecMode:        "exec",
+		SlowQueryThresholdMs: 250,
 	}
-	if got := cfg.RuntimeParams["statement_timeout"]; got != "30000" {
+	poolCfg, err := c.BuildPGXPoolConfig()
+	if err != nil {
+		t.Fatalf("BuildPGXPoolConfig 失败: %v", err)
+	}
+	if got := poolCfg.ConnConfig.RuntimeParams["statement_timeout"]; got != "30000" {
 		t.Errorf("statement_timeout = %q，期望 30000", got)
+	}
+	if got := poolCfg.ConnConfig.RuntimeParams["search_path"]; got != "tenant_a,public" {
+		t.Errorf("search_path = %q，期望 tenant_a,public", got)
+	}
+	if poolCfg.ConnConfig.DefaultQueryExecMode != pgx.QueryExecModeExec {
+		t.Errorf("DefaultQueryExecMode = %v，期望 QueryExecModeExec", poolCfg.ConnConfig.DefaultQueryExecMode)
+	}
+	if poolCfg.MaxConns != 40 || poolCfg.MinConns != 4 {
+		t.Errorf("连接数配置不符: max=%d min=%d", poolCfg.MaxConns, poolCfg.MinConns)
+	}
+	if poolCfg.ConnConfig.Tracer == nil {
+		t.Error("配置 SlowQueryThresholdMs > 0 时应挂载慢查询 Tracer")
+	}
+
+	// 非法 QueryExecMode 必须被拒绝
+	badMode := c
+	badMode.QueryExecMode = "invalid_mode"
+	if _, err := badMode.BuildPGXPoolConfig(); err == nil || !strings.Contains(err.Error(), "QueryExecMode") {
+		t.Fatalf("非法 QueryExecMode 应当报错，实际: %v", err)
 	}
 }
 
-// 验证 PostgreSQL SSLMode/SSLRootCert、ClickHouse DBTLS 以及环回主机判定逻辑。
+// 验证 PostgreSQL SSLMode/SSLRootCert、ClickHouse TLS 以及环回主机判定逻辑。
 func TestDatabaseTLSAndLoopback(t *testing.T) {
 	clearPGEnv(t)
-	pgTLS := DBConfig{
-		DBHost:        "10.0.0.8",
-		DBPort:        "5432",
-		DBUser:        "u",
-		DBName:        "db",
-		DBSSLMode:     "verify-full",
-		DBSSLRootCert: "/etc/ssl/certs/pg-ca.crt",
+	pgTLS := Config{
+		Host:        "10.0.0.8",
+		Port:        "5432",
+		User:        "u",
+		Name:        "db",
+		SSLMode:     "verify-full",
+		SSLRootCert: "/etc/ssl/certs/pg-ca.crt",
 	}
-	dsn := pgTLS.postgresDSN()
+	dsn := pgTLS.PostgresDSN()
 	if !strings.Contains(dsn, "sslmode='verify-full'") || !strings.Contains(dsn, "sslrootcert='/etc/ssl/certs/pg-ca.crt'") {
 		t.Fatalf("PostgreSQL TLS 连接串缺少 sslmode 或 sslrootcert: %s", dsn)
 	}
 	// 非法 DBSSLMode 必须在连接前被拒绝
-	bad := DBConn{DBConf: DBConfig{DBTag: "db1", DBDriver: "postgres", DBSSLMode: "allow-anything"}}
-	if _, err := bad.DBOpen(); err == nil || !strings.Contains(err.Error(), "DBSSLMode") {
+	bad := Config{Tag: "db1", Driver: "postgres", Host: "127.0.0.1", Port: "5432", User: "u", Name: "db", SSLMode: "allow-anything"}
+	if _, err := OpenPG(context.Background(), bad); err == nil || !strings.Contains(err.Error(), "DBSSLMode") {
 		t.Fatalf("非法 DBSSLMode 应当报错，实际: %v", err)
 	}
 
-	// ClickHouse 开启 DBTLS 附带 secure=true
-	chTLS := DBConfig{DBHost: "10.0.0.9", DBPort: "9440", DBUser: "default", DBName: "analytics", DBTLS: true}
-	if got := chTLS.clickhouseDSN(); !strings.Contains(got, "secure=true") {
-		t.Fatalf("ClickHouse 开启 DBTLS 后应包含 secure=true，实际: %s", got)
+	// ClickHouse 开启 TLS 附带 secure=true
+	chTLS := Config{Host: "10.0.0.9", Port: "9440", User: "default", Name: "analytics", TLS: true}
+	if got := chTLS.ClickHouseDSN(); !strings.Contains(got, "secure=true") {
+		t.Fatalf("ClickHouse 开启 TLS 后应包含 secure=true，实际: %s", got)
 	}
 
 	// 环回主机识别
@@ -118,114 +153,149 @@ func TestDatabaseTLSAndLoopback(t *testing.T) {
 // ClickHouse 的连接串交给它的驱动解析，每一项都要原样读得回来。
 func TestClickhouseDSNRoundTrip(t *testing.T) {
 	for _, pass := range passwords {
-		c := DBConfig{DBHost: "10.0.0.8", DBPort: "9000", DBUser: "us@er", DBPass: pass, DBName: "my_db"}
-		opt, err := clickhouse.ParseDSN(c.clickhouseDSN())
+		c := Config{Host: "10.0.0.8", Port: "9000", User: "us@er", Pass: pass, Name: "my_db"}
+		opt, err := clickhouse.ParseDSN(c.ClickHouseDSN())
 		if err != nil {
 			t.Errorf("口令 %q：连接串解析出错", pass) // 错误里可能带着连接串，不打印
 			continue
 		}
-		if len(opt.Addr) != 1 || opt.Addr[0] != "10.0.0.8:9000" || opt.Auth.Username != c.DBUser || opt.Auth.Password != pass || opt.Auth.Database != c.DBName {
+		if len(opt.Addr) != 1 || opt.Addr[0] != "10.0.0.8:9000" || opt.Auth.Username != c.User || opt.Auth.Password != pass || opt.Auth.Database != c.Name {
 			t.Errorf("口令 %q：解析出来 addr=%v user=%q password=%q database=%q", pass, opt.Addr, opt.Auth.Username, opt.Auth.Password, opt.Auth.Database)
 		}
 	}
 	// 主机是 IPv6 地址时要带方括号
-	if got := (DBConfig{DBHost: "::1", DBPort: "9000", DBUser: "default", DBName: "default"}).clickhouseDSN(); got != "clickhouse://default:@[::1]:9000/default" {
+	if got := (Config{Host: "::1", Port: "9000", User: "default", Name: "default"}).ClickHouseDSN(); got != "clickhouse://default:@[::1]:9000/default" {
 		t.Errorf("IPv6 的连接串是 %s", got)
 	}
 }
 
-// 两种驱动都编进来了；别的驱动在连接之前就被拒绝，错误里指出是哪个库。
-func TestDrivers(t *testing.T) {
-	for _, name := range []string{"pgx", "clickhouse"} {
-		if !slices.Contains(sql.Drivers(), name) {
-			t.Errorf("驱动 %s 没有注册", name)
-		}
+// 验证 ClickHouse 驱动已编入且不支持的驱动在 Manager.Open 阶段被立即拒绝。
+func TestDriversAndManagerBasics(t *testing.T) {
+	if !slices.Contains(sql.Drivers(), "clickhouse") {
+		t.Errorf("驱动 clickhouse 没有注册")
 	}
-	con := DBConn{DBConf: DBConfig{DBTag: "db9", DBDriver: "sqlserver"}}
-	_, err := con.DBOpen()
+	m := NewManager()
+	err := m.Open(context.Background(), Config{Tag: "db9", Driver: "sqlserver"})
 	if err == nil || !strings.Contains(err.Error(), "db9") || !strings.Contains(err.Error(), "postgres、clickhouse") {
-		t.Errorf("应当拒绝别的驱动并指出是哪个库，得到 %v", err)
+		t.Errorf("应当拒绝不支持的驱动并指出库标签，得到 %v", err)
+	}
+
+	// 测试桩注入与注销（同时校验无锁原子快照 MainPool / LookupPG）
+	stub := &pgxpool.Pool{}
+	m.RegisterPG("db1", stub)
+	got, err := m.Main()
+	if err != nil || got != stub {
+		t.Fatalf("RegisterPG 后 Main 应返回已注入池: got=%v err=%v", got, err)
+	}
+	if m.MainPool() != stub {
+		t.Fatal("MainPool 应无锁返回已注入的主连接池")
+	}
+	if p, ok := m.LookupPG("db1"); !ok || p != stub {
+		t.Fatalf("LookupPG(db1) 期望命中注入池，实际 ok=%v p=%v", ok, p)
+	}
+	if p, ok := m.LookupPG("db2"); ok || p != nil {
+		t.Fatalf("未注册的 db2 不应命中，实际 ok=%v p=%v", ok, p)
+	}
+	m.UnregisterPG("db1")
+	if _, err := m.Main(); err == nil {
+		t.Fatal("UnregisterPG 后 Main 应返回未连接错误")
+	}
+	if m.MainPool() != nil {
+		t.Fatal("UnregisterPG 后 MainPool 应返回 nil")
+	}
+	// 空 Manager 关闭安全无错误
+	if err := m.Close(); err != nil {
+		t.Errorf("空 Manager 关闭不应报错: %v", err)
 	}
 }
 
-func TestDBCloseWithoutOpen(t *testing.T) {
-	if err := (&DBConn{}).DBClose(); err != nil {
-		t.Errorf("没打开过的连接，关闭应当没有错误，得到 %v", err)
-	}
-}
-
-// 连真实的 PostgreSQL，只做只读的查询（select、查 pg_stat_activity），另外用错的口令连一次。
+// 连真实的 PostgreSQL，只做只读查询、只读事务与批量查询验证，另外用错的口令连一次。
 // 连接串取自环境变量 PNWIND_TEST_DSN（URL 形式），没有设置就跳过。
 func TestDBOpenReal(t *testing.T) {
 	conf, ok := testConfig(t)
 	if !ok {
 		t.Skip("没有设置 PNWIND_TEST_DSN，跳过连库测试")
 	}
-	open := func(c DBConfig) *DBConn {
-		con := &DBConn{DBConf: c}
-		db, err := con.DBOpen()
-		if err != nil {
-			t.Fatal("连不上数据库（错误内容不输出）")
-		}
-		con.DB = db
-		return con
-	}
 
-	con := open(conf)
-	var n int
-	if err := con.DB.Get(&n, "select $1::int", 1); err != nil || n != 1 {
-		t.Errorf("select 得到 %d，%v", n, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	pool, err := OpenPG(ctx, conf)
+	if err != nil {
+		t.Fatal("连不上数据库（错误内容不输出）")
 	}
-	var app string
-	if err := con.DB.Get(&app, "select application_name from pg_stat_activity where pid = pg_backend_pid()"); err != nil || app != "PnWind" {
+	n, err := GetScalar[int](ctx, pool, "select $1::int", 1)
+	if err != nil || n != 1 {
+		t.Errorf("GetScalar 得到 %d，%v", n, err)
+	}
+	app, err := GetScalar[string](ctx, pool, "select application_name from pg_stat_activity where pid = pg_backend_pid()")
+	if err != nil || app != "PnWind" {
 		t.Errorf("连接在数据库那边的名字是 %q，%v", app, err)
 	}
-	if got := con.DB.Stats().MaxOpenConnections; got != defaultMaxConnNum {
-		t.Errorf("没有配置时最大连接数是 %d，期望 %d", got, defaultMaxConnNum)
-	}
-	if err := con.DBClose(); err != nil {
-		t.Error(err)
+	if got := pool.Config().MaxConns; got != defaultMaxConns {
+		t.Errorf("没有配置时最大连接数是 %d，期望 %d", got, defaultMaxConns)
 	}
 
-	conf.MaxConnNum = 7
-	con = open(conf)
-	if got := con.DB.Stats().MaxOpenConnections; got != 7 {
-		t.Errorf("MaxConnNum 没有生效：%d", got)
+	// 验证 ReadTx 与 ExecBatch
+	if err := ReadTx(ctx, pool, func(tx pgx.Tx) error {
+		v, err := GetScalar[int](ctx, tx, "select 42")
+		if err != nil || v != 42 {
+			t.Errorf("ReadTx 查询得到 %d, %v", v, err)
+		}
+		return nil
+	}); err != nil {
+		t.Errorf("ReadTx 失败: %v", err)
 	}
-	_ = con.DBClose()
+	var batch pgx.Batch
+	batch.Queue("SELECT 1")
+	batch.Queue("SELECT 2")
+	if err := ExecBatch(ctx, pool, &batch); err != nil {
+		t.Errorf("ExecBatch 失败: %v", err)
+	}
+	pool.Close()
+
+	conf.MaxConns = 7
+	pool2, err := OpenPG(ctx, conf)
+	if err != nil {
+		t.Fatal("带 MaxConns=7 连不上数据库（错误内容不输出）")
+	}
+	if got := pool2.Config().MaxConns; got != 7 {
+		t.Errorf("MaxConns 没有生效：%d", got)
+	}
+	pool2.Close()
 
 	// 口令不对：返回错误，错误里要有库的标签，不能带口令。
 	bad := conf
-	bad.DBPass = "wrong password'for\\test"
-	db, err := (&DBConn{DBConf: bad}).DBOpen()
+	bad.Pass = "wrong password'for\\test"
+	badPool, err := OpenPG(ctx, bad)
 	switch {
 	case err == nil: // 这个库对本机不验口令（trust 认证），这一项测不了
-		_ = db.Close()
+		badPool.Close()
 		t.Log("用错的口令也连上了：这个库不验口令，跳过口令不对的检查")
 	case !strings.Contains(err.Error(), "[db1]") || strings.Contains(err.Error(), "wrong") || strings.Contains(err.Error(), `\test`):
 		t.Error("口令不对时的错误应当带库的标签，而且不能带出口令（错误内容不输出）")
 	}
 }
 
-// testConfig 把 PNWIND_TEST_DSN 拆成 DBConfig。
-func testConfig(t *testing.T) (DBConfig, bool) {
+// testConfig 把 PNWIND_TEST_DSN 拆成 Config。
+func testConfig(t *testing.T) (Config, bool) {
 	t.Helper()
 	raw := os.Getenv("PNWIND_TEST_DSN")
 	if raw == "" {
-		return DBConfig{}, false
+		return Config{}, false
 	}
 	u, err := url.Parse(raw)
 	if err != nil || u.User == nil {
 		t.Fatal("PNWIND_TEST_DSN 不是合法的连接串，应当形如 postgres://用户:口令@主机:端口/库名")
 	}
 	pass, _ := u.User.Password()
-	return DBConfig{
-		DBTag:    "db1",
-		DBDriver: "postgres",
-		DBHost:   u.Hostname(),
-		DBPort:   u.Port(),
-		DBUser:   u.User.Username(),
-		DBPass:   pass,
-		DBName:   strings.TrimPrefix(u.Path, "/"),
+	return Config{
+		Tag:    "db1",
+		Driver: "postgres",
+		Host:   u.Hostname(),
+		Port:   u.Port(),
+		User:   u.User.Username(),
+		Pass:   pass,
+		Name:   strings.TrimPrefix(u.Path, "/"),
 	}, true
 }

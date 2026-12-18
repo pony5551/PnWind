@@ -2,10 +2,13 @@ package core
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -37,6 +40,50 @@ func TestNewSysConfigDefaults(t *testing.T) {
 	}
 	if cfg.Fiber.ServerHeader != "" {
 		t.Fatalf("默认 ServerHeader 应为空以隐藏服务指纹，实际为 %q", cfg.Fiber.ServerHeader)
+	}
+	if cfg.ServerVersion != BuildVersion || cfg.ServerVersion == "1.0.0" {
+		t.Fatalf("默认 ServerVersion 应与 BuildVersion (%q) 一致，实际为 %q", BuildVersion, cfg.ServerVersion)
+	}
+}
+
+// TestReadyzProbe 验证 /readyz 在数据库健康时返回 200、数据库不可用时返回 503 db_unavailable，
+// 且 2 秒探活缓存会合并高频连续探针请求，避免压垮数据库。
+func TestReadyzProbe(t *testing.T) {
+	var calls atomic.Int32
+	appOK := fiber.New()
+	appOK.Get("/readyz", newReadyzHandler(func(_ context.Context) error {
+		calls.Add(1)
+		return nil
+	}))
+	for range 3 {
+		req, _ := http.NewRequest(http.MethodGet, "/readyz", nil)
+		resp, err := appOK.Test(req)
+		if err != nil {
+			t.Fatalf("请求 /readyz 失败: %v", err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != fiber.StatusOK || string(body) != "ok" {
+			t.Fatalf("健康状态期望 200 ok，实际 %d %q", resp.StatusCode, string(body))
+		}
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("2 秒缓存窗口内 3 次探针应仅执行 1 次 DB Ping，实际 %d 次", got)
+	}
+
+	appFail := fiber.New()
+	appFail.Get("/readyz", newReadyzHandler(func(_ context.Context) error {
+		return errors.New("connection refused")
+	}))
+	req, _ := http.NewRequest(http.MethodGet, "/readyz", nil)
+	resp, err := appFail.Test(req)
+	if err != nil {
+		t.Fatalf("请求故障 /readyz 失败: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != fiber.StatusServiceUnavailable || string(body) != "db_unavailable" {
+		t.Fatalf("数据库故障期望 503 db_unavailable，实际 %d %q", resp.StatusCode, string(body))
 	}
 }
 

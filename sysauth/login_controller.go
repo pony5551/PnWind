@@ -114,7 +114,7 @@ func (c *LoginCont) signIn(pnctx *pncontext.PnContext, user *models.SysUser, men
 		"userid":       user.UserId,
 		"username":     user.Name, // 用户没有登录名：页面右上角显示的是他的名称
 		"nickname":     user.Name,
-		"roles":        util.RemoveRepeatElement(append([]string(user.Roles), userRoleMark...)),
+		"roles":        util.RemoveRepeatElement(append(user.Roles, userRoleMark...)),
 		"permissions":  []string{"*:*:*"},
 		"accessToken":  token,
 		"refreshToken": token,

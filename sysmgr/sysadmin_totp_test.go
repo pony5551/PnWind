@@ -5,8 +5,6 @@ package sysmgr
 import (
 	"bytes"
 	"context"
-	"database/sql"
-	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,7 +26,9 @@ import (
 	"github.com/pony5551/PnWind/sysmgr/models"
 
 	"github.com/gofiber/fiber/v3"
-	"github.com/jmoiron/sqlx"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // -------------------------------------------------------------------------
@@ -77,7 +77,7 @@ type totpSQLState struct {
 	tokenDeleteErr   error
 	kickedUserIDs    []string
 
-	// 执行轨迹记录（覆盖 QueryContext 与 ExecContext 两侧）
+	// 执行轨迹记录（覆盖 Query 与 Exec 两侧）
 	ops          []string // 所有 SQL 按执行先后记录
 	writes       []string // 所有 UPDATE / DELETE 语句（含 DELETE ... RETURNING）
 	listQueries  []string
@@ -86,216 +86,146 @@ type totpSQLState struct {
 	txRolledBack int
 }
 
-type totpSQLConnector struct {
-	state *totpSQLState
-}
-
-func (c *totpSQLConnector) Connect(context.Context) (driver.Conn, error) {
-	return &totpSQLConn{state: c.state}, nil
-}
-
-func (c *totpSQLConnector) Driver() driver.Driver { return totpSQLDriver{} }
-
-type totpSQLDriver struct{}
-
-func (totpSQLDriver) Open(string) (driver.Conn, error) {
-	return nil, errors.New("unused: use sql.OpenDB with totpSQLConnector")
-}
-
-type totpSQLConn struct {
-	state *totpSQLState
-}
-
-func (c *totpSQLConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unused") }
-func (c *totpSQLConn) Close() error                        { return nil }
-
-func (c *totpSQLConn) Begin() (driver.Tx, error) {
-	return c.BeginTx(context.Background(), driver.TxOptions{})
-}
-
-func (c *totpSQLConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
-	c.state.mu.Lock()
-	c.state.txBegun++
-	c.state.mu.Unlock()
-	return &totpSQLTx{state: c.state}, nil
-}
-
-func (c *totpSQLConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
-	c.state.mu.Lock()
-	c.state.ops = append(c.state.ops, query)
-	upper := strings.ToUpper(strings.TrimSpace(query))
-	if strings.HasPrefix(upper, "UPDATE ") || strings.HasPrefix(upper, "DELETE ") {
-		c.state.writes = append(c.state.writes, query)
-	}
-	trustedErr := c.state.trustedDeleteErr
-	c.state.mu.Unlock()
-
-	if strings.Contains(query, "DELETE FROM db_sys_trusted") && trustedErr != nil {
-		return nil, trustedErr
-	}
-	return driver.RowsAffected(1), nil
-}
-
-func (c *totpSQLConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
-	c.state.mu.Lock()
-	c.state.ops = append(c.state.ops, query)
-	upper := strings.ToUpper(strings.TrimSpace(query))
-	if strings.HasPrefix(upper, "UPDATE ") || strings.HasPrefix(upper, "DELETE ") {
-		c.state.writes = append(c.state.writes, query)
-	}
-	noRows := c.state.targetNoRows
-	target := c.state.target
-	callerDeptID := c.state.callerDeptID
-	allowedDepts := append([]int64(nil), c.state.allowedDepts...)
-	roleMenus := make(map[string]string, len(c.state.roleMenus))
-	for k, v := range c.state.roleMenus {
-		roleMenus[k] = v
-	}
-	listRows := append([]totpListRow(nil), c.state.listRows...)
-	tokenErr := c.state.tokenDeleteErr
-	kicked := append([]string(nil), c.state.kickedUserIDs...)
-	if strings.Contains(query, "AS totp_on") {
-		c.state.listQueries = append(c.state.listQueries, query)
-	}
-	c.state.mu.Unlock()
-
-	switch {
-	case strings.Contains(query, "SELECT user_id, dept_id, auth_src, totp_secret, deleted_at FROM db_sys_admin"):
-		cols := []string{"user_id", "dept_id", "auth_src", "totp_secret", "deleted_at"}
-		if noRows {
-			return &totpSQLRows{cols: cols}, nil
-		}
-		var delVal driver.Value
-		if target.DeletedAt != nil {
-			delVal = *target.DeletedAt
-		}
-		return &totpSQLRows{
-			cols: cols,
-			data: [][]driver.Value{{target.UserId, target.DeptId, target.AuthSrc, target.TotpSecret, delVal}},
-		}, nil
-
-	case strings.Contains(query, "SELECT user_id, roles FROM db_sys_admin"):
-		cols := []string{"user_id", "roles"}
-		if noRows {
-			return &totpSQLRows{cols: cols}, nil
-		}
-		roles := target.Roles
-		if roles == "" {
-			roles = "{}"
-		}
-		return &totpSQLRows{
-			cols: cols,
-			data: [][]driver.Value{{target.UserId, roles}},
-		}, nil
-
-	case strings.Contains(query, "SELECT menuset FROM db_sys_role"):
-		data := make([][]driver.Value, 0, len(roleMenus))
-		for _, ms := range roleMenus {
-			data = append(data, []driver.Value{ms})
-		}
-		return &totpSQLRows{cols: []string{"menuset"}, data: data}, nil
-
-	case strings.Contains(query, "SELECT dept_id FROM db_sys_admin"):
-		return &totpSQLRows{cols: []string{"dept_id"}, data: [][]driver.Value{{callerDeptID}}}, nil
-
-	case strings.Contains(query, "WITH RECURSIVE sub"):
-		data := make([][]driver.Value, 0, len(allowedDepts))
-		for _, d := range allowedDepts {
-			data = append(data, []driver.Value{d})
-		}
-		return &totpSQLRows{cols: []string{"id"}, data: data}, nil
-
-	case strings.Contains(query, "DELETE FROM db_sys_tokenlist"):
-		if tokenErr != nil {
-			return nil, tokenErr
-		}
-		data := make([][]driver.Value, 0, len(kicked))
-		for _, uid := range kicked {
-			data = append(data, []driver.Value{uid})
-		}
-		return &totpSQLRows{cols: []string{"user_id"}, data: data}, nil
-
-	case strings.Contains(query, "SELECT COUNT(*) FROM db_sys_admin"):
-		return &totpSQLRows{cols: []string{"count"}, data: [][]driver.Value{{int64(len(listRows))}}}, nil
-
-	case strings.Contains(query, "AS totp_on"):
-		cols := []string{
-			"id", "user_id", "username", "real_name", "gender", "avatar", "dept_id",
-			"roles", "phone", "email", "status", "remark", "auth_src",
-			"totp_on", "created_at", "deleted_at",
-		}
-		data := make([][]driver.Value, 0, len(listRows))
-		for _, r := range listRows {
-			var delVal driver.Value
-			if r.DeletedAt != nil {
-				delVal = *r.DeletedAt
-			}
-			roles := r.Roles
-			if roles == "" {
-				roles = "{}"
-			}
-			data = append(data, []driver.Value{
-				r.Id, r.UserId, r.Username, r.RealName, int64(r.Gender), r.Avatar, r.DeptId,
-				roles, r.Phone, r.Email, r.Status, r.Remark, r.AuthSrc,
-				r.TotpOn, r.CreatedAt, delVal,
-			})
-		}
-		return &totpSQLRows{cols: cols, data: data}, nil
-
-	default:
-		return &totpSQLRows{cols: []string{"v"}}, nil
-	}
-}
-
-type totpSQLTx struct {
-	state *totpSQLState
-}
-
-func (t *totpSQLTx) Commit() error {
-	t.state.mu.Lock()
-	t.state.txCommitted++
-	t.state.mu.Unlock()
-	return nil
-}
-
-func (t *totpSQLTx) Rollback() error {
-	t.state.mu.Lock()
-	t.state.txRolledBack++
-	t.state.mu.Unlock()
-	return nil
-}
-
-type totpSQLRows struct {
-	cols []string
-	data [][]driver.Value
-	idx  int
-}
-
-func (r *totpSQLRows) Columns() []string { return r.cols }
-func (r *totpSQLRows) Close() error      { return nil }
-func (r *totpSQLRows) Next(dest []driver.Value) error {
-	if r.idx >= len(r.data) {
-		return io.EOF
-	}
-	copy(dest, r.data[r.idx])
-	r.idx++
-	return nil
-}
-
-func openTotpTestDB(t *testing.T, st *totpSQLState) (*sqlx.DB, *totpSQLState) {
+func openTotpTestDB(t *testing.T, st *totpSQLState) (database.DB, *totpSQLState) {
 	t.Helper()
 	if st == nil {
 		st = &totpSQLState{}
 	}
-	rawDB := sql.OpenDB(&totpSQLConnector{state: st})
-	t.Cleanup(func() { _ = rawDB.Close() })
-	return sqlx.NewDb(rawDB, "postgres"), st
+	db := &mockPgxDB{
+		onBegin: func() {
+			st.mu.Lock()
+			st.txBegun++
+			st.mu.Unlock()
+		},
+		onCommit: func() {
+			st.mu.Lock()
+			st.txCommitted++
+			st.mu.Unlock()
+		},
+		onRollback: func() {
+			st.mu.Lock()
+			st.txRolledBack++
+			st.mu.Unlock()
+		},
+		execFn: func(_ context.Context, query string, _ ...any) (pgconn.CommandTag, error) {
+			st.mu.Lock()
+			st.ops = append(st.ops, query)
+			upper := strings.ToUpper(strings.TrimSpace(query))
+			if strings.HasPrefix(upper, "UPDATE ") || strings.HasPrefix(upper, "DELETE ") {
+				st.writes = append(st.writes, query)
+			}
+			trustedErr := st.trustedDeleteErr
+			st.mu.Unlock()
+
+			if strings.Contains(query, "DELETE FROM db_sys_trusted") && trustedErr != nil {
+				return pgconn.CommandTag{}, trustedErr
+			}
+			return pgconn.NewCommandTag("OK 1"), nil
+		},
+		queryFn: func(_ context.Context, query string, _ ...any) (pgx.Rows, error) {
+			st.mu.Lock()
+			st.ops = append(st.ops, query)
+			upper := strings.ToUpper(strings.TrimSpace(query))
+			if strings.HasPrefix(upper, "UPDATE ") || strings.HasPrefix(upper, "DELETE ") {
+				st.writes = append(st.writes, query)
+			}
+			noRows := st.targetNoRows
+			target := st.target
+			callerDeptID := st.callerDeptID
+			allowedDepts := append([]int64(nil), st.allowedDepts...)
+			roleMenus := make(map[string]string, len(st.roleMenus))
+			for k, v := range st.roleMenus {
+				roleMenus[k] = v
+			}
+			listRows := append([]totpListRow(nil), st.listRows...)
+			tokenErr := st.tokenDeleteErr
+			kicked := append([]string(nil), st.kickedUserIDs...)
+			if strings.Contains(query, "AS totp_on") {
+				st.listQueries = append(st.listQueries, query)
+			}
+			st.mu.Unlock()
+
+			switch {
+			case strings.Contains(query, "SELECT user_id, dept_id, auth_src, totp_secret, deleted_at FROM db_sys_admin"):
+				cols := []string{"user_id", "dept_id", "auth_src", "totp_secret", "deleted_at"}
+				if noRows {
+					return newMockRows(cols), nil
+				}
+				return newMockRows(cols, []any{target.UserId, target.DeptId, target.AuthSrc, target.TotpSecret, target.DeletedAt}), nil
+
+			case strings.Contains(query, "SELECT user_id, roles FROM db_sys_admin"):
+				cols := []string{"user_id", "roles"}
+				if noRows {
+					return newMockRows(cols), nil
+				}
+				roles := target.Roles
+				if roles == "" {
+					roles = "{}"
+				}
+				return newMockRows(cols, []any{target.UserId, roles}), nil
+
+			case strings.Contains(query, "SELECT menuset FROM db_sys_role"):
+				data := make([][]any, 0, len(roleMenus))
+				for _, ms := range roleMenus {
+					data = append(data, []any{ms})
+				}
+				return newMockRows([]string{"menuset"}, data...), nil
+
+			case strings.Contains(query, "SELECT dept_id FROM db_sys_admin"):
+				return newMockRows([]string{"dept_id"}, []any{callerDeptID}), nil
+
+			case strings.Contains(query, "WITH RECURSIVE sub"):
+				data := make([][]any, 0, len(allowedDepts))
+				for _, d := range allowedDepts {
+					data = append(data, []any{d})
+				}
+				return newMockRows([]string{"id"}, data...), nil
+
+			case strings.Contains(query, "DELETE FROM db_sys_tokenlist"):
+				if tokenErr != nil {
+					return nil, tokenErr
+				}
+				data := make([][]any, 0, len(kicked))
+				for _, uid := range kicked {
+					data = append(data, []any{uid})
+				}
+				return newMockRows([]string{"user_id"}, data...), nil
+
+			case strings.Contains(query, "SELECT COUNT(*) FROM db_sys_admin"):
+				return newMockRows([]string{"count"}, []any{int64(len(listRows))}), nil
+
+			case strings.Contains(query, "AS totp_on"):
+				cols := []string{
+					"id", "user_id", "username", "real_name", "gender", "avatar", "dept_id",
+					"roles", "phone", "email", "status", "remark", "auth_src",
+					"totp_on", "created_at", "deleted_at",
+				}
+				data := make([][]any, 0, len(listRows))
+				for _, r := range listRows {
+					roles := r.Roles
+					if roles == "" {
+						roles = "{}"
+					}
+					data = append(data, []any{
+						r.Id, r.UserId, r.Username, r.RealName, r.Gender, r.Avatar, r.DeptId,
+						roles, r.Phone, r.Email, r.Status, r.Remark, r.AuthSrc,
+						r.TotpOn, r.CreatedAt, r.DeletedAt,
+					})
+				}
+				return newMockRows(cols, data...), nil
+
+			default:
+				return newMockRows([]string{"v"}), nil
+			}
+		},
+	}
+	return db, st
 }
 
 // callSysAdminAct 通过真实 Fiber 路由与 utils.ErrorHandler 调用 SysAdminCont 的指定方法，返回解析后的响应与原始 JSON 字节。
 func callSysAdminAct(
 	t *testing.T,
-	db *sqlx.DB,
+	db database.DB,
 	tok pncontext.TokenInfo,
 	fn func(*SysAdminCont, *pncontext.PnContext) error,
 	body string,
@@ -345,7 +275,7 @@ func subAdminToken(userId string, menus ...string) *models.SysTokenList {
 		UserType:    models.UserTypeAdmin,
 		UserId:      userId,
 		Roles:       database.StringArray{"r_SubMgr"},
-		UserMenuSet: database.StringArray(menus),
+		UserMenuSet: menus,
 	}
 }
 
@@ -796,22 +726,23 @@ func TestSeedDataImportAndResetTotpPG(t *testing.T) {
 	q.Set("search_path", schema)
 	u.RawQuery = q.Encode()
 
-	db, err := sqlx.Open("pgx", u.String())
+	ctx := context.Background()
+	db, err := pgxpool.New(ctx, u.String())
 	if err != nil {
-		t.Fatal("打开数据库连接失败（连接串不输出）")
+		t.Fatal("打开数据库连接池失败（连接串不输出）")
 	}
-	t.Cleanup(func() { _ = db.Close() })
-	if err := db.Ping(); err != nil {
+	t.Cleanup(func() { db.Close() })
+	if err := db.Ping(ctx); err != nil {
 		t.Fatal("连接测试数据库失败（连接串不输出）")
 	}
 
-	if _, err := db.Exec("DROP SCHEMA IF EXISTS " + schema + " CASCADE"); err != nil {
+	if _, err := db.Exec(ctx, "DROP SCHEMA IF EXISTS "+schema+" CASCADE"); err != nil {
 		t.Fatalf("清理临时 schema 失败: %v", err)
 	}
-	if _, err := db.Exec("CREATE SCHEMA " + schema); err != nil {
+	if _, err := db.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
 		t.Fatalf("创建临时 schema 失败: %v", err)
 	}
-	t.Cleanup(func() { _, _ = db.Exec("DROP SCHEMA IF EXISTS " + schema + " CASCADE") })
+	t.Cleanup(func() { _, _ = db.Exec(context.Background(), "DROP SCHEMA IF EXISTS "+schema+" CASCADE") })
 
 	// 1. 空库顺序导入 0001_create_tables.sql 与 0002_seed_data.sql
 	for _, rel := range []string{"0001_create_tables.sql", "0002_seed_data.sql"} {
@@ -819,13 +750,13 @@ func TestSeedDataImportAndResetTotpPG(t *testing.T) {
 		if err != nil {
 			t.Fatalf("读取 sql/%s 失败: %v", rel, err)
 		}
-		if _, err := db.Exec(string(sqlBytes)); err != nil {
+		if _, err := db.Exec(ctx, string(sqlBytes)); err != nil {
 			t.Fatalf("在临时空 schema 导入 sql/%s 失败: %v", rel, err)
 		}
 	}
 
 	// 2. 核验 m_sysadmin:resettotp 按钮行
-	var menuRow struct {
+	type menuSeedRow struct {
 		Id        int64  `db:"id"`
 		MenuClass int16  `db:"menu_class"`
 		MenuType  int16  `db:"menu_type"`
@@ -833,10 +764,11 @@ func TestSeedDataImportAndResetTotpPG(t *testing.T) {
 		Auths     string `db:"auths"`
 		Loged     bool   `db:"loged"`
 	}
-	if err := db.Get(&menuRow, `
+	menuRow, err := database.Get[menuSeedRow](ctx, db, `
 		SELECT id, menu_class, menu_type, parent_id, auths::text AS auths, loged
 		FROM db_sys_menus
-		WHERE name = 'm_sysadmin:resettotp'`); err != nil {
+		WHERE name = 'm_sysadmin:resettotp'`)
+	if err != nil {
 		t.Fatalf("查询 m_sysadmin:resettotp 种子行失败: %v", err)
 	}
 	if menuRow.Id != 56 || menuRow.ParentId != 19 || menuRow.MenuClass != 0 || menuRow.MenuType != 3 || !menuRow.Loged {
@@ -847,17 +779,18 @@ func TestSeedDataImportAndResetTotpPG(t *testing.T) {
 	}
 
 	// 3. 核验角色权限归属：仅 r_AdminSuper / r_AdminSystem 拥有，用户角色（parent_id = 2）绝不混入
-	var roleRows []struct {
+	type roleSeedRow struct {
 		Code     string               `db:"code"`
 		ParentId int64                `db:"parent_id"`
 		MenuSet  database.StringArray `db:"menuset"`
 	}
-	if err := db.Select(&roleRows, "SELECT code, parent_id, menuset FROM db_sys_role"); err != nil {
+	roleRows, err := database.Select[roleSeedRow](ctx, db, "SELECT code, parent_id, menuset FROM db_sys_role")
+	if err != nil {
 		t.Fatalf("查询 db_sys_role 失败: %v", err)
 	}
 	hasRole := map[string]bool{}
 	for _, r := range roleRows {
-		hasPerm := slices.Contains([]string(r.MenuSet), "m_sysadmin:resettotp")
+		hasPerm := slices.Contains(r.MenuSet, "m_sysadmin:resettotp")
 		if r.Code == "r_AdminSuper" || r.Code == "r_AdminSystem" {
 			hasRole[r.Code] = hasPerm
 		}
@@ -871,19 +804,19 @@ func TestSeedDataImportAndResetTotpPG(t *testing.T) {
 
 	// 4. 在真实 PostgreSQL 上端到端验证 Page_list（totp_on/auth_src/无明文）与 Page_resettotp 原子清理
 	targetSecret := authservice.NewTotpSecret()
-	var targetID int64
-	if err := db.Get(&targetID, `
+	targetID, err := database.GetScalar[int64](ctx, db, `
 		INSERT INTO db_sys_admin (user_id, username, password, real_name, gender, dept_id, roles, status, created_ip, totp_secret, auth_src)
 		VALUES ('u_pg_totp', 'pg_totp_user', 'hash', '测试管理员', 0, 1, '{r_AdminSystem}', 1, '127.0.0.1', $1, '')
-		RETURNING id`, targetSecret); err != nil {
+		RETURNING id`, targetSecret)
+	if err != nil {
 		t.Fatalf("插入测试管理员失败: %v", err)
 	}
-	if _, err := db.Exec(`
+	if _, err := db.Exec(ctx, `
 		INSERT INTO db_sys_trusted (user_id, token_hash, name, ip, expires_at)
 		VALUES ('u_pg_totp', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'Chrome', '127.0.0.1', CURRENT_TIMESTAMP + INTERVAL '30 days')`); err != nil {
 		t.Fatalf("插入测试受信浏览器失败: %v", err)
 	}
-	if _, err := db.Exec(`
+	if _, err := db.Exec(ctx, `
 		INSERT INTO db_sys_tokenlist (token_id, user_type, user_id, roles, menuset, ip)
 		VALUES ('tok_pg_totp', 1, 'u_pg_totp', '{r_AdminSystem}', '{m_sysadmin:list}', '127.0.0.1')`); err != nil {
 		t.Fatalf("插入测试令牌失败: %v", err)
@@ -914,15 +847,16 @@ func TestSeedDataImportAndResetTotpPG(t *testing.T) {
 		t.Fatalf("PG Page_resettotp 失败: code=%d msg=%q", resetRes.Code, resetRes.Message)
 	}
 
-	var leftSecret string
-	var leftTrusted, leftTokens int
-	if err := db.Get(&leftSecret, "SELECT totp_secret FROM db_sys_admin WHERE id = $1", targetID); err != nil {
+	leftSecret, err := database.GetScalar[string](ctx, db, "SELECT totp_secret FROM db_sys_admin WHERE id = $1", targetID)
+	if err != nil {
 		t.Fatalf("查询重置后 totp_secret 失败: %v", err)
 	}
-	if err := db.Get(&leftTrusted, "SELECT COUNT(*) FROM db_sys_trusted WHERE user_id = 'u_pg_totp'"); err != nil {
+	leftTrusted, err := database.GetScalar[int](ctx, db, "SELECT COUNT(*) FROM db_sys_trusted WHERE user_id = 'u_pg_totp'")
+	if err != nil {
 		t.Fatalf("查询重置后 db_sys_trusted 失败: %v", err)
 	}
-	if err := db.Get(&leftTokens, "SELECT COUNT(*) FROM db_sys_tokenlist WHERE user_type = 1 AND user_id = 'u_pg_totp'"); err != nil {
+	leftTokens, err := database.GetScalar[int](ctx, db, "SELECT COUNT(*) FROM db_sys_tokenlist WHERE user_type = 1 AND user_id = 'u_pg_totp'")
+	if err != nil {
 		t.Fatalf("查询重置后 db_sys_tokenlist 失败: %v", err)
 	}
 	if leftSecret != "" || leftTrusted != 0 || leftTokens != 0 {
@@ -938,27 +872,27 @@ func TestSeedDataImportAndResetTotpPG(t *testing.T) {
 	// 5. 若仓库存在存量升级脚本，在临时 schema 模拟升级前状态并连跑两次验证幂等性
 	upgradePath := filepath.Join("..", "sql", "upgrade_20261214_admin_reset_totp.sql")
 	if upBytes, err := os.ReadFile(upgradePath); err == nil {
-		if _, err := db.Exec("DELETE FROM db_sys_menus WHERE name = 'm_sysadmin:resettotp'"); err != nil {
+		if _, err := db.Exec(ctx, "DELETE FROM db_sys_menus WHERE name = 'm_sysadmin:resettotp'"); err != nil {
 			t.Fatalf("模拟升级前删除按钮失败: %v", err)
 		}
-		if _, err := db.Exec("UPDATE db_sys_role SET menuset = array_remove(menuset, 'm_sysadmin:resettotp')"); err != nil {
+		if _, err := db.Exec(ctx, "UPDATE db_sys_role SET menuset = array_remove(menuset, 'm_sysadmin:resettotp')"); err != nil {
 			t.Fatalf("模拟升级前清理角色权限失败: %v", err)
 		}
 		for round := 1; round <= 2; round++ {
-			if _, err := db.Exec(string(upBytes)); err != nil {
+			if _, err := db.Exec(ctx, string(upBytes)); err != nil {
 				t.Fatalf("第 %d 次执行升级脚本失败: %v", round, err)
 			}
 		}
-		var upMenuCount int
-		if err := db.Get(&upMenuCount, "SELECT COUNT(*) FROM db_sys_menus WHERE name = 'm_sysadmin:resettotp' AND parent_id = 19 AND menu_class = 0 AND menu_type = 3 AND loged = true"); err != nil || upMenuCount != 1 {
+		upMenuCount, err := database.GetScalar[int](ctx, db, "SELECT COUNT(*) FROM db_sys_menus WHERE name = 'm_sysadmin:resettotp' AND parent_id = 19 AND menu_class = 0 AND menu_type = 3 AND loged = true")
+		if err != nil || upMenuCount != 1 {
 			t.Fatalf("升级脚本执行后按钮行异常: count=%d err=%v", upMenuCount, err)
 		}
-		var upRoleCount int
-		if err := db.Get(&upRoleCount, "SELECT COUNT(*) FROM db_sys_role WHERE parent_id = 1 AND code IN ('r_AdminSuper','r_AdminSystem') AND 'm_sysadmin:resettotp' = ANY(menuset)"); err != nil || upRoleCount != 2 {
+		upRoleCount, err := database.GetScalar[int](ctx, db, "SELECT COUNT(*) FROM db_sys_role WHERE parent_id = 1 AND code IN ('r_AdminSuper','r_AdminSystem') AND 'm_sysadmin:resettotp' = ANY(menuset)")
+		if err != nil || upRoleCount != 2 {
 			t.Fatalf("升级脚本执行后管理角色权限异常: count=%d err=%v", upRoleCount, err)
 		}
-		var badUserRoleCount int
-		if err := db.Get(&badUserRoleCount, "SELECT COUNT(*) FROM db_sys_role WHERE parent_id = 2 AND 'm_sysadmin:resettotp' = ANY(menuset)"); err != nil || badUserRoleCount != 0 {
+		badUserRoleCount, err := database.GetScalar[int](ctx, db, "SELECT COUNT(*) FROM db_sys_role WHERE parent_id = 2 AND 'm_sysadmin:resettotp' = ANY(menuset)")
+		if err != nil || badUserRoleCount != 0 {
 			t.Fatalf("升级脚本误污染用户角色权限: count=%d err=%v", badUserRoleCount, err)
 		}
 	}

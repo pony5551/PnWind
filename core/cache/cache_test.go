@@ -119,7 +119,7 @@ func TestJSONHelpersAndGetOrLoad(t *testing.T) {
 	}
 }
 
-func TestMemoryStoreConcurrent(t *testing.T) {
+func TestMemoryStoreConcurrent(_ *testing.T) {
 	ctx := context.Background()
 	s := NewMemoryStore(128)
 	var wg sync.WaitGroup
@@ -138,4 +138,74 @@ func TestMemoryStoreConcurrent(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
+}
+
+func TestMemoryStoreAtomicGetAndDelete(t *testing.T) {
+	ctx := context.Background()
+	s := NewMemoryStore(16)
+	s.Set(ctx, "ticket:1", []byte("payload"), time.Minute)
+
+	// 并发 16 个协程同时消费同一一次性票据，严格仅允许 1 个成功命中
+	var hits atomic.Int32
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if v, ok := GetAndDelete(ctx, s, "ticket:1"); ok && string(v) == "payload" {
+				hits.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("原子 GetAndDelete 并发消费期望恰好命中 1 次，实际 %d 次", got)
+	}
+}
+
+func TestGetOrLoadSingleflightAndTypedCache(t *testing.T) {
+	ctx := context.Background()
+	s := NewMemoryStore(32)
+	var loads atomic.Int32
+	gate := make(chan struct{})
+
+	var wg sync.WaitGroup
+	for range 12 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-gate
+			v, err := GetOrLoad(ctx, s, "sf:key", time.Minute, func(_ context.Context) (int, error) {
+				loads.Add(1)
+				time.Sleep(15 * time.Millisecond)
+				return 42, nil
+			})
+			if err != nil || v != 42 {
+				t.Errorf("GetOrLoad 期望 42，实际 v=%d err=%v", v, err)
+			}
+		}()
+	}
+	close(gate)
+	wg.Wait()
+	if got := loads.Load(); got != 1 {
+		t.Fatalf("Singleflight 并发未命中期望仅回源 1 次，实际 %d 次", got)
+	}
+
+	// 验证 TypedCache 读写、按条件删除与有界淘汰
+	tc := NewStringTypedCache[int](4)
+	var tcLoads atomic.Int32
+	v, err := tc.GetOrLoad(ctx, "a", time.Minute, func(_ context.Context) (int, error) {
+		tcLoads.Add(1)
+		return 100, nil
+	})
+	if err != nil || v != 100 || tcLoads.Load() != 1 {
+		t.Fatalf("TypedCache GetOrLoad 失败: v=%d err=%v loads=%d", v, err, tcLoads.Load())
+	}
+	tc.Set("b", 200, time.Minute)
+	if removed := tc.DeleteFunc(func(_ string, val int) bool { return val == 200 }); removed != 1 {
+		t.Fatalf("DeleteFunc 期望删除 1 条，实际 %d", removed)
+	}
+	if _, ok := tc.Get("b"); ok {
+		t.Fatal("DeleteFunc 后 b 不应命中")
+	}
 }

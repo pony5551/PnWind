@@ -1,15 +1,17 @@
 package database
 
 import (
+	"database/sql"
 	"fmt"
 	"slices"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-func TestStringArrayValueScanAndPgxEncode(t *testing.T) {
+func TestStringArrayPgxRoundTrip(t *testing.T) {
 	cases := []struct {
 		name string
 		in   StringArray
@@ -24,23 +26,6 @@ func TestStringArrayValueScanAndPgxEncode(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			val, err := tc.in.Value()
-			if err != nil {
-				t.Fatalf("Value() 失败: %v", err)
-			}
-			var scanned StringArray
-			if err := scanned.Scan(val); err != nil {
-				t.Fatalf("Scan(%v) 失败: %v", val, err)
-			}
-			if tc.in == nil {
-				if scanned != nil {
-					t.Fatalf("nil 扫描结果期望 nil，实际 %#v", scanned)
-				}
-			} else if !slices.Equal(tc.in, scanned) {
-				t.Fatalf("往返不一致: got=%#v want=%#v", scanned, tc.in)
-			}
-
-			// 验证 pgx 原生 BinaryFormatCode 与 TextFormatCode 均可正常编码
 			for _, fmtCode := range []int16{pgtype.BinaryFormatCode, pgtype.TextFormatCode} {
 				buf, err := m.Encode(pgtype.TextArrayOID, fmtCode, tc.in, nil)
 				if err != nil {
@@ -52,32 +37,37 @@ func TestStringArrayValueScanAndPgxEncode(t *testing.T) {
 				if tc.in != nil && buf == nil {
 					t.Fatalf("非 nil 数组编码不应为 nil")
 				}
+				var scanned StringArray
+				if err := m.Scan(pgtype.TextArrayOID, fmtCode, buf, &scanned); err != nil {
+					t.Fatalf("pgx Scan(format=%d) 失败: %v", fmtCode, err)
+				}
+				if tc.in == nil {
+					if scanned != nil {
+						t.Fatalf("nil 扫描结果期望 nil，实际 %#v", scanned)
+					}
+				} else if !slices.Equal(tc.in, scanned) {
+					t.Fatalf("往返不一致(format=%d): got=%#v want=%#v", fmtCode, scanned, tc.in)
+				}
 			}
 		})
 	}
 }
 
-func TestInt64ArrayValueScanAndPgxEncode(t *testing.T) {
+func TestInt64ArrayPgxRoundTrip(t *testing.T) {
 	in := Int64Array{1, 42, -7, 9007199254740993}
-	val, err := in.Value()
-	if err != nil {
-		t.Fatalf("Value() 失败: %v", err)
-	}
-	if val != "{1,42,-7,9007199254740993}" {
-		t.Fatalf("意外字面量: %v", val)
-	}
-	var out Int64Array
-	if err := out.Scan(val); err != nil {
-		t.Fatalf("Scan 失败: %v", err)
-	}
-	if !slices.Equal(in, out) {
-		t.Fatalf("Int64Array 往返不一致: got=%v want=%v", out, in)
-	}
-
 	m := pgtype.NewMap()
+
 	for _, fmtCode := range []int16{pgtype.BinaryFormatCode, pgtype.TextFormatCode} {
-		if _, err := m.Encode(pgtype.Int8ArrayOID, fmtCode, in, nil); err != nil {
+		buf, err := m.Encode(pgtype.Int8ArrayOID, fmtCode, in, nil)
+		if err != nil {
 			t.Fatalf("pgx Encode(Int8ArrayOID, format=%d) 失败: %v", fmtCode, err)
+		}
+		var out Int64Array
+		if err := m.Scan(pgtype.Int8ArrayOID, fmtCode, buf, &out); err != nil {
+			t.Fatalf("pgx Scan(Int8ArrayOID, format=%d) 失败: %v", fmtCode, err)
+		}
+		if !slices.Equal(in, out) {
+			t.Fatalf("Int64Array 往返不一致(format=%d): got=%v want=%v", fmtCode, out, in)
 		}
 		if _, err := m.Encode(pgtype.Int8ArrayOID, fmtCode, Int64Array{}, nil); err != nil {
 			t.Fatalf("pgx Encode(empty Int64Array, format=%d) 失败: %v", fmtCode, err)
@@ -86,11 +76,17 @@ func TestInt64ArrayValueScanAndPgxEncode(t *testing.T) {
 }
 
 func TestArrayDispatcherAndHelpers(t *testing.T) {
-	if _, ok := Array([]string{"a"}).(StringArray); !ok {
-		t.Fatal("Array([]string) 应返回 StringArray")
+	if got, ok := Array([]string{"a"}).(StringArray); !ok || !slices.Equal(got, []string{"a"}) {
+		t.Fatalf("Array([]string) 结果异常: %#v", got)
 	}
-	if _, ok := Array([]int64{1, 2}).(Int64Array); !ok {
-		t.Fatal("Array([]int64) 应返回 Int64Array")
+	if got, ok := Array([]string(nil)).([]string); !ok || got == nil || len(got) != 0 {
+		t.Fatalf("Array(nil []string) 应归一化为非 nil 空切片，实际: %#v", got)
+	}
+	if got, ok := Array([]int64{1, 2}).(Int64Array); !ok || !slices.Equal(got, []int64{1, 2}) {
+		t.Fatalf("Array([]int64) 结果异常: %#v", got)
+	}
+	if got, ok := Array([]int{3, 4}).([]int64); !ok || !slices.Equal(got, []int64{3, 4}) {
+		t.Fatalf("Array([]int) 应转为 []int64，实际: %#v", got)
 	}
 	if got := QuoteIdentifier(`dept"name`); got != `"dept""name"` {
 		t.Fatalf("QuoteIdentifier 结果异常: %q", got)
@@ -102,6 +98,10 @@ func TestArrayDispatcherAndHelpers(t *testing.T) {
 		t.Fatalf("QuoteLiteral 反斜杠转义异常: %q", got)
 	}
 
+	if !IsNoRows(pgx.ErrNoRows) || !IsNoRows(sql.ErrNoRows) || !IsNoRows(fmt.Errorf("wrap: %w", pgx.ErrNoRows)) {
+		t.Fatal("IsNoRows 应同时识别 pgx.ErrNoRows 与 sql.ErrNoRows")
+	}
+
 	wrapped := fmt.Errorf("wrap: %w", &pgconn.PgError{Code: "23505", ConstraintName: "db_sys_dept_name_key"})
 	if name, ok := UniqueViolationConstraint(wrapped); !ok || name != "db_sys_dept_name_key" {
 		t.Fatalf("UniqueViolationConstraint 未正确识别: name=%q ok=%v", name, ok)
@@ -109,5 +109,11 @@ func TestArrayDispatcherAndHelpers(t *testing.T) {
 	other := &pgconn.PgError{Code: "23503", ConstraintName: "fk_other"}
 	if _, ok := UniqueViolationConstraint(other); ok {
 		t.Fatal("非 23505 错误不应被误判为唯一冲突")
+	}
+	if !IsRetryable(&pgconn.PgError{Code: "40001"}) || !IsRetryable(&pgconn.PgError{Code: "40P01"}) {
+		t.Fatal("IsRetryable 应识别 40001 与 40P01")
+	}
+	if IsRetryable(other) {
+		t.Fatal("非并发冲突 SQLSTATE 不应判定为可重试")
 	}
 }

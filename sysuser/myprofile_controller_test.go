@@ -5,34 +5,36 @@ package sysuser
 import (
 	"bytes"
 	"context"
-	"database/sql"
-	"database/sql/driver"
 	"encoding/json"
 	"errors"
-	"io"
+	"fmt"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/pony5551/PnWind/core/database"
 	"github.com/pony5551/PnWind/core/pncontext"
 	"github.com/pony5551/PnWind/syscore/service/authservice"
 	"github.com/pony5551/PnWind/syscore/utils"
 	sysmodels "github.com/pony5551/PnWind/sysmgr/models"
 
 	"github.com/gofiber/fiber/v3"
-	"github.com/jmoiron/sqlx"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 type myProfileExecRecord struct {
 	query string
-	args  []driver.NamedValue
+	args  []any
 }
 
 type myProfileQueryRecord struct {
 	query string
-	args  []driver.NamedValue
+	args  []any
 }
 
 type myProfileSQLState struct {
@@ -43,81 +45,121 @@ type myProfileSQLState struct {
 	queries            []myProfileQueryRecord
 }
 
-type myProfileConnector struct{ state *myProfileSQLState }
+type myProfileMockDB struct{ state *myProfileSQLState }
 
-func (c *myProfileConnector) Connect(context.Context) (driver.Conn, error) {
-	return &myProfileConn{state: c.state}, nil
+func (db *myProfileMockDB) Begin(context.Context) (pgx.Tx, error) { return nil, errors.New("unused") }
+func (db *myProfileMockDB) BeginTx(context.Context, pgx.TxOptions) (pgx.Tx, error) {
+	return nil, errors.New("unused")
 }
-func (c *myProfileConnector) Driver() driver.Driver { return myProfileDriver{} }
+func (db *myProfileMockDB) SendBatch(context.Context, *pgx.Batch) pgx.BatchResults { return nil }
+func (db *myProfileMockDB) CopyFrom(context.Context, pgx.Identifier, []string, pgx.CopyFromSource) (int64, error) {
+	return 0, errors.New("unused")
+}
 
-type myProfileDriver struct{}
-
-func (myProfileDriver) Open(string) (driver.Conn, error) { return nil, errors.New("unused") }
-
-type myProfileConn struct{ state *myProfileSQLState }
-
-func (c *myProfileConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unused") }
-func (c *myProfileConn) Close() error                        { return nil }
-func (c *myProfileConn) Begin() (driver.Tx, error)           { return nil, errors.New("unused") }
-
-func (c *myProfileConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
-	c.state.mu.Lock()
-	c.state.queries = append(c.state.queries, myProfileQueryRecord{
+func (db *myProfileMockDB) Query(_ context.Context, query string, args ...any) (pgx.Rows, error) {
+	db.state.mu.Lock()
+	db.state.queries = append(db.state.queries, myProfileQueryRecord{
 		query: query,
-		args:  append([]driver.NamedValue(nil), args...),
+		args:  append([]any(nil), args...),
 	})
-	c.state.mu.Unlock()
+	lp := db.state.storedLoginPwd
+	db.state.mu.Unlock()
 
 	if strings.Contains(query, "select password from db_sys_users") {
-		c.state.mu.Lock()
-		lp := c.state.storedLoginPwd
-		c.state.mu.Unlock()
 		return &myProfileRows{
 			cols: []string{"password"},
-			data: [][]driver.Value{{lp}},
+			data: [][]any{{lp}},
+			idx:  -1,
 		}, nil
 	}
 	if strings.Contains(query, "FROM db_sys_logopt") {
 		if strings.Contains(query, "COUNT(*)") {
-			return &myProfileRows{cols: []string{"count"}, data: [][]driver.Value{{int64(1)}}}, nil
+			return &myProfileRows{cols: []string{"count"}, data: [][]any{{int64(1)}}, idx: -1}, nil
 		}
 		return &myProfileRows{
 			cols: []string{"id", "type", "events", "details", "ip", "created_at"},
-			data: [][]driver.Value{{int64(202), "认证安全", "login", "用户登录[成功]", "127.0.0.1", time.Unix(1_800_000_000, 0)}},
+			data: [][]any{{int64(202), "认证安全", "login", "用户登录[成功]", "127.0.0.1", time.Unix(1_800_000_000, 0)}},
+			idx:  -1,
 		}, nil
 	}
-	return &myProfileRows{cols: []string{"v"}}, nil
+	return &myProfileRows{cols: []string{"v"}, idx: -1}, nil
 }
 
-func (c *myProfileConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
-	c.state.mu.Lock()
-	c.state.execs = append(c.state.execs, myProfileExecRecord{
+func (db *myProfileMockDB) QueryRow(ctx context.Context, query string, args ...any) pgx.Row {
+	rows, err := db.Query(ctx, query, args...)
+	if err != nil {
+		return myProfileErrRow{err: err}
+	}
+	return &myProfileSingleRow{rows: rows}
+}
+
+func (db *myProfileMockDB) Exec(_ context.Context, query string, args ...any) (pgconn.CommandTag, error) {
+	db.state.mu.Lock()
+	db.state.execs = append(db.state.execs, myProfileExecRecord{
 		query: query,
-		args:  append([]driver.NamedValue(nil), args...),
+		args:  append([]any(nil), args...),
 	})
-	affected := c.state.updateRowsAffected
-	c.state.mu.Unlock()
-	return driver.RowsAffected(affected), nil
+	affected := db.state.updateRowsAffected
+	db.state.mu.Unlock()
+	return pgconn.NewCommandTag(fmt.Sprintf("UPDATE %d", affected)), nil
+}
+
+type myProfileErrRow struct{ err error }
+
+func (r myProfileErrRow) Scan(...any) error { return r.err }
+
+type myProfileSingleRow struct{ rows pgx.Rows }
+
+func (r *myProfileSingleRow) Scan(dest ...any) error {
+	defer r.rows.Close()
+	if !r.rows.Next() {
+		return pgx.ErrNoRows
+	}
+	return r.rows.Scan(dest...)
 }
 
 type myProfileRows struct {
 	cols []string
-	data [][]driver.Value
+	data [][]any
 	idx  int
 }
 
-func (r *myProfileRows) Columns() []string { return r.cols }
-func (r *myProfileRows) Close() error      { return nil }
-func (r *myProfileRows) Next(dest []driver.Value) error {
-	if r.idx >= len(r.data) {
-		return io.EOF
+func (r *myProfileRows) Close()                        {}
+func (r *myProfileRows) Err() error                    { return nil }
+func (r *myProfileRows) CommandTag() pgconn.CommandTag { return pgconn.CommandTag{} }
+func (r *myProfileRows) Conn() *pgx.Conn               { return nil }
+func (r *myProfileRows) TypeMap() *pgtype.Map          { return nil }
+func (r *myProfileRows) RawValues() [][]byte           { return nil }
+func (r *myProfileRows) FieldDescriptions() []pgconn.FieldDescription {
+	fds := make([]pgconn.FieldDescription, len(r.cols))
+	for i, c := range r.cols {
+		fds[i] = pgconn.FieldDescription{Name: c}
 	}
-	copy(dest, r.data[r.idx])
+	return fds
+}
+func (r *myProfileRows) Next() bool {
 	r.idx++
+	return r.idx < len(r.data)
+}
+func (r *myProfileRows) Scan(dest ...any) error {
+	row := r.data[r.idx]
+	for i, d := range dest {
+		if i >= len(row) || row[i] == nil {
+			continue
+		}
+		rv := reflect.ValueOf(d).Elem()
+		vv := reflect.ValueOf(row[i])
+		if vv.Type().AssignableTo(rv.Type()) {
+			rv.Set(vv)
+		} else if vv.Type().ConvertibleTo(rv.Type()) {
+			rv.Set(vv.Convert(rv.Type()))
+		}
+	}
 	return nil
 }
+func (r *myProfileRows) Values() ([]any, error) { return r.data[r.idx], nil }
 
-func callMyProfileAct(t *testing.T, db *sqlx.DB, tok pncontext.TokenInfo, fn func(*MyProfileCont, *pncontext.PnContext) error, body string) pncontext.Resp {
+func callMyProfileAct(t *testing.T, db database.DB, tok pncontext.TokenInfo, fn func(*MyProfileCont, *pncontext.PnContext) error, body string) pncontext.Resp {
 	t.Helper()
 	cont := &MyProfileCont{}
 	app := fiber.New(fiber.Config{ErrorHandler: utils.ErrorHandler})
@@ -149,9 +191,7 @@ func callMyProfileAct(t *testing.T, db *sqlx.DB, tok pncontext.TokenInfo, fn fun
 // 拒绝管理员令牌与空令牌、拒绝 SVG XSS 头像、仅更新 db_sys_users 的 name/remark/avatar、日志严格限定 user_type=2。
 func TestMyProfileEditAvatarAndLogs(t *testing.T) {
 	st := &myProfileSQLState{updateRowsAffected: 1}
-	rawDB := sql.OpenDB(&myProfileConnector{state: st})
-	t.Cleanup(func() { _ = rawDB.Close() })
-	db := sqlx.NewDb(rawDB, "postgres")
+	db := &myProfileMockDB{state: st}
 
 	adminTok := &sysmodels.SysTokenList{UserType: sysmodels.UserTypeAdmin, UserId: "superadmin"}
 	userTok := &sysmodels.SysTokenList{UserType: sysmodels.UserTypeUser, UserId: "10001"}
@@ -180,7 +220,7 @@ func TestMyProfileEditAvatarAndLogs(t *testing.T) {
 	if len(st.execs) != 1 || !strings.Contains(st.execs[0].query, "UPDATE db_sys_users SET name=$1, remark=$2") {
 		t.Fatalf("用户 edit SQL 异常: %v", st.execs)
 	}
-	if args := st.execs[0].args; len(args) != 3 || args[0].Value != "李四" || args[1].Value != "企业客户联系人" || args[2].Value != "10001" {
+	if args := st.execs[0].args; len(args) != 3 || args[0] != "李四" || args[1] != "企业客户联系人" || args[2] != "10001" {
 		t.Fatalf("用户 edit SQL 参数异常: %#v", args)
 	}
 
@@ -202,7 +242,7 @@ func TestMyProfileEditAvatarAndLogs(t *testing.T) {
 		t.Fatalf("期望执行 COUNT 与列表查询，实际 %d 次", len(st.queries))
 	}
 	for _, q := range st.queries {
-		if len(q.args) < 2 || q.args[0].Value != int64(sysmodels.UserTypeUser) || q.args[1].Value != "10001" {
+		if len(q.args) < 2 || q.args[0] != sysmodels.UserTypeUser || q.args[1] != "10001" {
 			t.Fatalf("用户日志查询未正确限定 user_type=2 与 user_id=10001: args=%#v", q.args)
 		}
 	}
@@ -232,9 +272,7 @@ func TestMyProfilePassword(t *testing.T) {
 		storedLoginPwd:     oldHash,
 		updateRowsAffected: 1,
 	}
-	rawDB := sql.OpenDB(&myProfileConnector{state: st})
-	t.Cleanup(func() { _ = rawDB.Close() })
-	db := sqlx.NewDb(rawDB, "postgres")
+	db := &myProfileMockDB{state: st}
 
 	adminTok := &sysmodels.SysTokenList{UserType: sysmodels.UserTypeAdmin, UserId: "superadmin"}
 	okTok := &sysmodels.SysTokenList{UserType: sysmodels.UserTypeUser, UserId: userIDOk}
@@ -253,7 +291,7 @@ func TestMyProfilePassword(t *testing.T) {
 	if len(st.execs) != 1 || !strings.Contains(st.execs[0].query, "update db_sys_users set password=$1") {
 		t.Fatalf("修改登录密码 SQL 异常: %#v", st.execs)
 	}
-	savedHash, _ := st.execs[0].args[0].Value.(string)
+	savedHash, _ := st.execs[0].args[0].(string)
 	if ok, _ := utils.VerifyPassword(savedHash, newMD5); !ok {
 		t.Fatal("入库登录密码 bcrypt 与提交摘要不匹配")
 	}

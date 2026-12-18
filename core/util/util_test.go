@@ -51,21 +51,6 @@ func TestUnGZipBytesSafety(t *testing.T) {
 	}
 }
 
-func TestParseParamSquareBracketsBoundary(t *testing.T) {
-	cases := []string{"", "[", "a[", "a[b", "a[b][c]", "a[]"}
-	for _, tc := range cases {
-		// 重点验证所有边界输入不触发越界 panic
-		_, _ = ParseParamSquareBrackets(tc)
-	}
-	got, err := ParseParamSquareBrackets("user[profile][name]")
-	if err != nil {
-		t.Fatalf("正常解析失败: %v", err)
-	}
-	if got != "user.profile.name" {
-		t.Fatalf("正常解析结果不符: got %q, want %q", got, "user.profile.name")
-	}
-}
-
 func TestUnsafeString(t *testing.T) {
 	if s := UnsafeString(nil); s != "" {
 		t.Fatalf("nil 切片应返回空串，实际 %q", s)

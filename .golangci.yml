@@ -41,13 +41,10 @@ linters:
     presets:
       - std-error-handling
       - common-false-positives
-    # 下面几处不检查、也不格式化：
-    #   core/pnlibs/                  项目自带的通用库，保持它自己的写法
-    #   core/util/、syscore/utils/    存量工具集，待后续按计划分批整理
+    # 下面一处不检查、也不格式化：
+    #   core/pnlibs/    项目自带的通用库，保持它自己的写法
     paths:
       - core/pnlibs/
-      - core/util/
-      - syscore/utils/
 
 # 格式以 gofmt 为准
 formatters:
@@ -56,5 +53,3 @@ formatters:
   exclusions:
     paths:
       - core/pnlibs/
-      - core/util/
-      - syscore/utils/

@@ -1,17 +1,11 @@
 package models
 
-import "database/sql"
+import (
+	coremodels "github.com/pony5551/PnWind/syscore/models"
+)
 
-// SysConfig DB 扫描结构（处理可空字段）
-type SysConfig struct {
-	ConfigId  int64          `db:"config_id"`
-	Sort      string         `db:"sort"`
-	Key       string         `db:"key"`
-	Value     sql.NullString `db:"value"`
-	Remark    sql.NullString `db:"remark"`
-	Patrn     sql.NullString `db:"patrn"`
-	Expansion sql.NullString `db:"expansion"`
-}
+// SysConfig DB 扫描结构（类型别名指向 syscore/models.SysConfig，保持完全兼容）
+type SysConfig = coremodels.SysConfig
 
 // SysConfigItem JSON 输出结构
 type SysConfigItem struct {

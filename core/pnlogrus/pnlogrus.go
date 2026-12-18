@@ -36,6 +36,8 @@ var (
 	fileOnly atomic.Bool
 	// cleaning 防止跨日频繁写日志时重复并发触发 removeExpired
 	cleaning atomic.Bool
+	// atomicLevel 全局动态日志级别（默认 InfoLevel；InitZapLog(true) 切至 DebugLevel，也可由 SetLevel 运行期热调整）
+	atomicLevel = zap.NewAtomicLevelAt(zapcore.InfoLevel)
 	// sugar 全局日志，使用 atomic.Pointer 保证并发安全；InitZapLog 之前只写控制台，之后加上日志文件
 	sugar atomic.Pointer[zap.SugaredLogger]
 )
@@ -52,13 +54,42 @@ func logger() *zap.SugaredLogger {
 }
 
 // InitZapLog 建立全局日志（控制台加日志文件）。并发安全，通常在 core 包的 init 里调用一次。
-// isdebug 为真时每条日志带调用位置，Error 以上带调用栈。
+// isdebug 为真时切换日志级别至 DebugLevel，且每条日志带调用位置，Error 以上带调用栈；为假时为 InfoLevel。
 // 若此前已调用过 Close()，会在锁内复位 closed 标志恢复文件写入，以支持单测等场景重新启用日志。
 func InitZapLog(isdebug bool) {
+	if isdebug {
+		atomicLevel.SetLevel(zapcore.DebugLevel)
+	} else {
+		atomicLevel.SetLevel(zapcore.InfoLevel)
+	}
 	logFile.mu.Lock()
 	logFile.closed = false
 	logFile.mu.Unlock()
 	sugar.Store(newSugar(isdebug, logFile))
+}
+
+// SetLevel 运行期动态调整全局日志输出级别（并发安全，无需重建 Logger）。
+func SetLevel(lvl zapcore.Level) {
+	atomicLevel.SetLevel(lvl)
+}
+
+// SetLevelString 按文本级别名（debug/info/warn/error，不区分大小写）动态调整全局日志级别。
+func SetLevelString(name string) error {
+	s := strings.ToLower(strings.TrimSpace(name))
+	if s == "" {
+		return nil
+	}
+	var lvl zapcore.Level
+	if err := lvl.UnmarshalText([]byte(s)); err != nil {
+		return fmt.Errorf("无效日志级别 %q（支持 debug/info/warn/error）: %w", name, err)
+	}
+	atomicLevel.SetLevel(lvl)
+	return nil
+}
+
+// Level 返回当前生效的全局日志级别。
+func Level() zapcore.Level {
+	return atomicLevel.Level()
 }
 
 // Close 关闭当前打开的日志文件句柄并置位 closed 标志，阻止优雅退出尾声晚到协程重开磁盘文件句柄。
@@ -149,11 +180,11 @@ func newSugar(isdebug bool, file zapcore.WriteSyncer) *zap.SugaredLogger {
 		consoleConf.EncodeLevel = zapcore.CapitalColorLevelEncoder
 	}
 
-	// 控制台这一路能关：SetFileOnly 之后它不再输出，连这一路的编码都省了
-	console := zap.LevelEnablerFunc(func(l zapcore.Level) bool { return l >= zapcore.InfoLevel && !fileOnly.Load() })
+	// 控制台这一路能关：SetFileOnly 之后它不再输出，连这一路的编码都省了；级别统一受 atomicLevel 动态控制
+	console := zap.LevelEnablerFunc(func(l zapcore.Level) bool { return atomicLevel.Enabled(l) && !fileOnly.Load() })
 	cores := []zapcore.Core{zapcore.NewCore(zapcore.NewConsoleEncoder(consoleConf), os.Stdout, console)}
 	if file != nil {
-		cores = append(cores, zapcore.NewCore(zapcore.NewJSONEncoder(fileConf), file, zapcore.InfoLevel))
+		cores = append(cores, zapcore.NewCore(zapcore.NewJSONEncoder(fileConf), file, atomicLevel))
 	}
 	opts := []zap.Option{zap.AddCallerSkip(1)} // 调用位置要跳过本包这一层函数
 	if isdebug {
@@ -298,7 +329,7 @@ func defaultDir() string {
 // 带 ln 的（Infoln）：参数之间总是加一个空格（fmt.Sprintln 的规则），字符串末尾不用自己留空格。
 // 带 f 的（Infof）：按格式串。
 //
-// Print 一组等同 Info；Debug 一组现在不输出（级别固定是 Info）。
+// Print 一组等同 Info；Debug 一组在默认 InfoLevel 下静默，开启 Debug 模式或 SetLevel(DebugLevel) 后输出。
 // Panic 一组写完日志后 panic。
 // Fatal 一组写完日志后直接结束进程：不执行 defer，不等后台任务，任何时候调用都绕过优雅退出。
 // -------------------------------------------------------------------------

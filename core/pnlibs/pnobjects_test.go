@@ -49,37 +49,6 @@ func TestPnObjectsClearConcurrentStoreAndReentrancy(t *testing.T) {
 	}
 }
 
-// TestPnObjectsExNilSafety 验证 PnObjectsEx 存入 nil 值后 Load/Range/Clear 不发生类型断言 panic。
-func TestPnObjectsExNilSafety(t *testing.T) {
-	m := NewPnObjectsEx[string, *int]()
-	m.Store("nil-key", nil)
-
-	v, ok := m.Load("nil-key")
-	if !ok || v != nil {
-		t.Fatalf("Load nil 值期望 (nil, true)，实际 (%v, %v)", v, ok)
-	}
-
-	count := 0
-	m.Range(func(k string, val *int) bool {
-		if k == "nil-key" && val == nil {
-			count++
-		}
-		return true
-	})
-	if count != 1 {
-		t.Fatalf("Range 应遍历到 1 个元素，实际 %d", count)
-	}
-
-	cleared := 0
-	m.Clear(func(_ *int) error {
-		cleared++
-		return nil
-	})
-	if cleared != 1 {
-		t.Fatalf("Clear 回调应执行 1 次，实际 %d", cleared)
-	}
-}
-
 // TestPnObjectsRangeReentrancyNoDeadlock 验证 Range 释放分片读锁后再执行回调：
 // 回调内对同一 PnObjects（含同一分片）执行 Store / Delete / LoadOrStore 绝不死锁，
 // 提前返回 false 立即停止，且并发场景下 Size() 计数保持精确（MCH-39 回归）。

@@ -5,14 +5,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/pony5551/PnWind/core"
+	"github.com/pony5551/PnWind/core/database"
 	"github.com/pony5551/PnWind/core/pncontext"
 	"github.com/pony5551/PnWind/syscore/middleware"
 	"github.com/pony5551/PnWind/syscore/routers"
 	"github.com/pony5551/PnWind/syscore/utils"
 	"github.com/pony5551/PnWind/sysmgr/models"
-
-	"github.com/jmoiron/sqlx"
 )
 
 // MenuSyncMissingPage 表示后端已注册但 db_sys_menus 尚未建页面行的控制器（需人工在菜单树中安排挂点）。
@@ -99,8 +100,8 @@ func (c *SysMenusService) SyncPreview(pnctx *pncontext.PnContext, poolName strin
 		MenuType  int16  `db:"menu_type"`
 		MenuClass int16  `db:"menu_class"`
 	}
-	var rows []menuBrief
-	if err := pnctx.DB.SelectContext(ctx, &rows, `SELECT id, name, menu_type, menu_class FROM db_sys_menus`); err != nil {
+	rows, err := database.Select[menuBrief](ctx, pnctx.DB, `SELECT id, name, menu_type, menu_class FROM db_sys_menus`)
+	if err != nil {
 		return nil, err
 	}
 
@@ -181,13 +182,13 @@ func (c *SysMenusService) SyncApply(pnctx *pncontext.PnContext, poolName string)
 		return out, nil
 	}
 
-	err = pnctx.Tx(func(tx *sqlx.Tx) error {
+	err = pnctx.Tx(func(tx pgx.Tx) error {
 		ctx, cancel := pnctx.DBContext()
 		defer cancel()
 		now := time.Now()
 		for i, btn := range preview.MissingButtons {
-			var exists bool
-			if err := tx.GetContext(ctx, &exists, `SELECT EXISTS(SELECT 1 FROM db_sys_menus WHERE menu_type = 3 AND name = $1)`, btn.PermKey); err != nil {
+			exists, err := database.GetScalar[bool](ctx, tx, `SELECT EXISTS(SELECT 1 FROM db_sys_menus WHERE menu_type = 3 AND name = $1)`, btn.PermKey)
+			if err != nil {
 				return err
 			}
 			if exists {
@@ -198,7 +199,7 @@ func (c *SysMenusService) SyncApply(pnctx *pncontext.PnContext, poolName string)
 				return err
 			}
 			// 每一列都显式给非 NULL 默认值，避免出现 NULL 导致菜单全量扫描失败
-			_, err = tx.ExecContext(ctx, `
+			_, err = tx.Exec(ctx, `
 INSERT INTO db_sys_menus (
 	menu_class, menu_type, parent_id, title, name, path, component, rank,
 	redirect, icon, extra_icon, enter_transition, leave_transition, active_path,

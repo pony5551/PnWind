@@ -22,10 +22,11 @@ import (
 	"unicode"
 
 	"github.com/pony5551/PnWind/core"
+	"github.com/pony5551/PnWind/core/database"
 	log "github.com/pony5551/PnWind/core/pnlogrus"
 	"github.com/pony5551/PnWind/core/pntask"
 
-	"github.com/jmoiron/sqlx"
+	"github.com/jackc/pgx/v5"
 )
 
 const (
@@ -306,16 +307,18 @@ func Query(raw string) string {
 
 // DbInsertLogOpt 同步写一条操作日志，记录时间由表上的默认值填。写失败时在这里记一条错误日志。
 // 认证安全类关键审计（登录/失败/锁定/顶号/退出）直接调用本函数确保同步落库。
-func DbInsertLogOpt(db *sqlx.DB, LogItem *SysOptLogItem) error {
+func DbInsertLogOpt(db database.Querier, LogItem *SysOptLogItem) error {
 	if db == nil || LogItem == nil {
 		return fmt.Errorf("写操作日志参数为空")
 	}
 	prepareLogItem(LogItem)
 	ctx, cancel := context.WithTimeout(context.Background(), optLogWriteTimeout)
 	defer cancel()
-	_, err := db.NamedExecContext(ctx, `INSERT INTO db_sys_logopt
+	_, err := db.Exec(ctx, `INSERT INTO db_sys_logopt
 		(device_id, user_type, user_id, type, events, details, page_path, page_query, page_form, ip)
-		VALUES (:device_id, :user_type, :user_id, :type, :events, :details, :page_path, :page_query, :page_form, :ip)`, LogItem)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+		LogItem.DeviceId, LogItem.UserType, LogItem.UserId, LogItem.Type, LogItem.Events,
+		LogItem.Details, LogItem.PagePath, LogItem.PageQuery, LogItem.PageForm, LogItem.Ip)
 	if err != nil {
 		log.Errorln("写操作日志失败:", err)
 	}
@@ -339,16 +342,49 @@ func cleanText(s string) string {
 // -------------------------------------------------------------------------
 
 type asyncLogEntry struct {
-	db   *sqlx.DB
+	db   database.DB
 	item SysOptLogItem
+}
+
+// AsyncStats 异步操作日志队列的实时运行态观测指标。
+type AsyncStats struct {
+	Running  bool  `json:"running"`
+	QueueLen int   `json:"queue_len"`
+	QueueCap int   `json:"queue_cap"`
+	Written  int64 `json:"written"`
+	Dropped  int64 `json:"dropped"`
 }
 
 type asyncLogWriter struct {
 	mu           sync.RWMutex
 	running      bool
 	ch           chan asyncLogEntry
+	flushCh      chan chan struct{}
+	stopped      chan struct{}
+	written      atomic.Int64
 	dropped      atomic.Int64
 	lastDropWarn atomic.Int64 // UnixNano，控制队列满丢弃告警频率
+}
+
+// Stats 返回异步审计日志写入器的当前水位、累计写入与累计丢弃快照（零阻塞，供工作台监控展示）。
+func Stats() AsyncStats {
+	w := &defaultAsyncWriter
+	w.mu.RLock()
+	running := w.running
+	qLen := 0
+	qCap := asyncLogBufSize
+	if w.ch != nil {
+		qLen = len(w.ch)
+		qCap = cap(w.ch)
+	}
+	w.mu.RUnlock()
+	return AsyncStats{
+		Running:  running,
+		QueueLen: qLen,
+		QueueCap: qCap,
+		Written:  w.written.Load(),
+		Dropped:  w.dropped.Load(),
+	}
 }
 
 var (
@@ -371,21 +407,59 @@ func StartAsyncWriter(tasks *pntask.Manager) error {
 		return nil
 	}
 	ch := make(chan asyncLogEntry, asyncLogBufSize)
+	flushCh := make(chan chan struct{}, 16)
+	stopped := make(chan struct{})
 	if err := tasks.Go("optlog-async-writer", func(_ context.Context) error {
-		w.run(ch, tasks.Quit())
+		w.run(ch, flushCh, stopped, tasks.Quit())
 		return nil
 	}); err != nil {
 		return err
 	}
 	w.ch = ch
+	w.flushCh = flushCh
+	w.stopped = stopped
 	w.running = true
 	return nil
+}
+
+// Flush 在查询操作日志前触发一次即时刷盘，确保调用方刚刚提交的异步操作日志立即可见（Read-Your-Own-Writes）。
+// 若异步写入器未运行或正在优雅停机则立即返回；受调用方 ctx 或 2 秒保护超时约束，绝不无限阻塞读接口。
+func Flush(ctx context.Context) {
+	w := &defaultAsyncWriter
+	w.mu.RLock()
+	if !w.running || w.flushCh == nil {
+		w.mu.RUnlock()
+		return
+	}
+	fch := w.flushCh
+	stopped := w.stopped
+	w.mu.RUnlock()
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	done := make(chan struct{})
+	select {
+	case fch <- done:
+	case <-stopped:
+		return
+	case <-waitCtx.Done():
+		return
+	}
+	select {
+	case <-done:
+	case <-stopped:
+	case <-waitCtx.Done():
+	}
 }
 
 // EnqueueLogOpt 将一条常规业务操作日志以非阻塞方式投递至有界异步批量队列：
 //   - 若异步写入器尚未启动或已进入优雅停机收尾阶段，自动回退为同步 DbInsertLogOpt 写库（保障停机在途尾部请求不丢日志）；
 //   - 若有界队列（4096）已满，立即降级丢弃并限频输出警告日志，严禁阻塞请求或导致内存无限堆积。
-func EnqueueLogOpt(db *sqlx.DB, logItem *SysOptLogItem) {
+func EnqueueLogOpt(db database.DB, logItem *SysOptLogItem) {
 	if db == nil || logItem == nil {
 		return
 	}
@@ -413,7 +487,8 @@ func EnqueueLogOpt(db *sqlx.DB, logItem *SysOptLogItem) {
 	}
 }
 
-func (w *asyncLogWriter) run(ch chan asyncLogEntry, quit <-chan struct{}) {
+func (w *asyncLogWriter) run(ch chan asyncLogEntry, flushCh <-chan chan struct{}, stopped chan struct{}, quit <-chan struct{}) {
+	defer close(stopped)
 	ticker := time.NewTicker(asyncLogFlushInterval)
 	defer ticker.Stop()
 
@@ -430,11 +505,12 @@ func (w *asyncLogWriter) run(ch chan asyncLogEntry, quit <-chan struct{}) {
 		select {
 		case <-quit:
 			// 优雅停机：先持写锁关闭入队开关并关闭通道（此时所有 EnqueueLogOpt 读锁已退出且后续自动走同步回退），
-			// 再无超时排空通道内全部剩余缓冲日志后返回。
+			// 再无超时排空通道内全部剩余缓冲日志后返回；flushCh 不关闭，由 defer close(stopped) 唤醒所有 Flush 等待方。
 			w.mu.Lock()
 			if w.ch == ch {
 				w.running = false
 				w.ch = nil
+				w.flushCh = nil
 			}
 			close(ch)
 			w.mu.Unlock()
@@ -448,6 +524,23 @@ func (w *asyncLogWriter) run(ch chan asyncLogEntry, quit <-chan struct{}) {
 			flush()
 			return
 
+		case done := <-flushCh:
+			// 捞尽当前通道中所有已入队日志并一次性刷盘，保障调用 Flush 前的异步审计记录立即可查。
+		drainLoop:
+			for {
+				select {
+				case entry := <-ch:
+					batch = append(batch, entry)
+					if len(batch) >= asyncLogBatchSize {
+						flush()
+					}
+				default:
+					break drainLoop
+				}
+			}
+			flush()
+			close(done)
+
 		case entry := <-ch:
 			batch = append(batch, entry)
 			if len(batch) >= asyncLogBatchSize {
@@ -460,12 +553,12 @@ func (w *asyncLogWriter) run(ch chan asyncLogEntry, quit <-chan struct{}) {
 	}
 }
 
-// flushLogEntries 按 *sqlx.DB 分组后执行多行批量入库（生产中绝大多数场景全批共享同一主库，仅 1 次往返）。
+// flushLogEntries 按 *pgxpool.Pool 分组后执行管道批量入库（生产中绝大多数场景全批共享同一主库，仅 1 次 TCP 往返）。
 func flushLogEntries(entries []asyncLogEntry) {
 	if len(entries) == 0 {
 		return
 	}
-	// 快速路径：整批指向同一数据库连接（99.9% 场景零额外 map 分配）
+	// 快速路径：整批指向同一数据库连接池（99.9% 场景零额外 map 分配）
 	firstDB := entries[0].db
 	sameDB := true
 	for i := 1; i < len(entries); i++ {
@@ -481,43 +574,41 @@ func flushLogEntries(entries []asyncLogEntry) {
 		}
 		if err := batchInsertFn(firstDB, items); err != nil {
 			log.Errorf("批量写操作日志失败（%d 条）: %v", len(items), err)
+		} else {
+			defaultAsyncWriter.written.Add(int64(len(items)))
 		}
 		return
 	}
 
-	byDB := make(map[*sqlx.DB][]SysOptLogItem)
+	byDB := make(map[database.DB][]SysOptLogItem)
 	for _, e := range entries {
 		byDB[e.db] = append(byDB[e.db], e.item)
 	}
 	for db, items := range byDB {
 		if err := batchInsertFn(db, items); err != nil {
 			log.Errorf("批量写操作日志失败（%d 条）: %v", len(items), err)
+		} else {
+			defaultAsyncWriter.written.Add(int64(len(items)))
 		}
 	}
 }
 
-// dbInsertLogOptBatch 以单条多值参数化 INSERT 批量写入操作日志，大幅降低高频请求对 PostgreSQL 的 IOPS 压力。
-func dbInsertLogOptBatch(db *sqlx.DB, items []SysOptLogItem) error {
+// dbInsertLogOptBatch 使用原生 pgx.Batch 管道在单次网络 RTT 内批量写入操作日志，大幅降低高频请求对 PostgreSQL 的往返延迟与 IOPS 压力。
+func dbInsertLogOptBatch(db database.DB, items []SysOptLogItem) error {
 	if db == nil || len(items) == 0 {
 		return nil
 	}
-	var sb strings.Builder
-	sb.WriteString(`INSERT INTO db_sys_logopt (device_id, user_type, user_id, type, events, details, page_path, page_query, page_form, ip) VALUES `)
-	args := make([]any, 0, len(items)*10)
-	for i, it := range items {
-		if i > 0 {
-			sb.WriteByte(',')
-		}
-		base := i * 10
-		fmt.Fprintf(&sb, "($%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d)",
-			base+1, base+2, base+3, base+4, base+5, base+6, base+7, base+8, base+9, base+10)
-		args = append(args,
+	const insertSQL = `INSERT INTO db_sys_logopt
+		(device_id, user_type, user_id, type, events, details, page_path, page_query, page_form, ip)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`
+	batch := &pgx.Batch{}
+	for _, it := range items {
+		batch.Queue(insertSQL,
 			it.DeviceId, it.UserType, it.UserId, it.Type, it.Events,
 			it.Details, it.PagePath, it.PageQuery, it.PageForm, it.Ip,
 		)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), optLogWriteTimeout)
 	defer cancel()
-	_, err := db.ExecContext(ctx, sb.String(), args...)
-	return err
+	return database.ExecBatch(ctx, db, batch)
 }

@@ -1,10 +1,12 @@
 package core
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
 	"runtime/debug"
+	"sync"
 	"time"
 
 	"github.com/pony5551/PnWind/core/pnlibs"
@@ -57,7 +59,7 @@ func validRequestID(id string) bool {
 	}
 	for i := 0; i < len(id); i++ {
 		c := id[i]
-		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c == '-') {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && c != '_' && c != '-' {
 			return false
 		}
 	}
@@ -116,16 +118,66 @@ func recoverPanic(ctx fiber.Ctx) (err error) {
 // 健康检查（Boot 把它们注册在基础中间件的前面：不经过鉴权，不记访问日志，也不生成请求编号）
 //
 //   /livez   进程在就返回 200，给容器、守护进程探活用
-//   /readyz  正常时返回 200；收到退出信号之后返回 503，负载均衡据此不再转发新请求
+//   /readyz  收到退出信号立即返回 503 stopping；配置了主库时额外执行带 2 秒缓存的 DB 探活（1 秒超时），
+//            数据库不可达或连接池不可用时返回 503 db_unavailable，防止负载均衡持续转发流量至故障节点
 // -------------------------------------------------------------------------
+
+const (
+	readyzPingTimeout = time.Second
+	readyzProbeTTL    = 2 * time.Second
+)
 
 func livez(ctx fiber.Ctx) error {
 	return ctx.SendString("ok")
 }
 
-func readyz(ctx fiber.Ctx) error {
-	if pnlibs.GetProcessQuitReady() {
-		return ctx.Status(fiber.StatusServiceUnavailable).SendString("stopping")
+// readyzHandler 构造绑定到应用容器 c 的就绪探针处理函数（内置 2 秒探活缓存避免高频探针打爆数据库）。
+func (c *SysConfig) readyzHandler() fiber.Handler {
+	return newReadyzHandler(func(ctx context.Context) error {
+		pool := c.MainPool()
+		if pool == nil {
+			return nil
+		}
+		return pool.Ping(ctx)
+	})
+}
+
+// newReadyzHandler 按给定的依赖探活函数构造带 2 秒结果缓存的 /readyz 处理器，便于内核与单测复用。
+func newReadyzHandler(pingFn func(context.Context) error) fiber.Handler {
+	var (
+		mu        sync.Mutex
+		checkedAt time.Time
+		lastErr   error
+	)
+	return func(ctx fiber.Ctx) error {
+		// 停机标记优先级最高且不走缓存，收到退出信号后立即摘除流量
+		if pnlibs.GetProcessQuitReady() {
+			return ctx.Status(fiber.StatusServiceUnavailable).SendString("stopping")
+		}
+		if pingFn == nil {
+			return ctx.SendString("ok")
+		}
+		now := time.Now()
+		mu.Lock()
+		if !checkedAt.IsZero() && now.Sub(checkedAt) < readyzProbeTTL {
+			err := lastErr
+			mu.Unlock()
+			if err != nil {
+				return ctx.Status(fiber.StatusServiceUnavailable).SendString("db_unavailable")
+			}
+			return ctx.SendString("ok")
+		}
+		// 持锁单飞探活：1s 超时上限，避免高频探针并发穿透数据库
+		pingCtx, cancel := context.WithTimeout(ctx.Context(), readyzPingTimeout)
+		err := pingFn(pingCtx)
+		cancel()
+		checkedAt = time.Now()
+		lastErr = err
+		mu.Unlock()
+
+		if err != nil {
+			return ctx.Status(fiber.StatusServiceUnavailable).SendString("db_unavailable")
+		}
+		return ctx.SendString("ok")
 	}
-	return ctx.SendString("ok")
 }

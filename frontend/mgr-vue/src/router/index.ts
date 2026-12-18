@@ -4,6 +4,7 @@ import { getConfig } from "@/config";
 import NProgress from "@/utils/progress";
 import { transformI18n } from "@/plugins/i18n";
 import { buildHierarchyTree } from "@/utils/tree";
+import { isPublicRoute } from "@/core/registry";
 import remainingRouter from "./modules/remaining";
 import { useMultiTagsStoreHook } from "@/store/modules/multiTags";
 import { usePermissionStoreHook } from "@/store/modules/permission";
@@ -123,8 +124,6 @@ export function resetRouter() {
 
 /** 路由白名单（已登录时不允许回到这些页面） */
 const whiteList = ["/login"];
-/** 公开确认页（无论是否登录均可直接访问，如新邮箱链接验证页） */
-const publicRoutes = ["/sysauth/verify-email", "/sysuser/verify-email"];
 
 const { VITE_HIDE_HOME } = import.meta.env;
 
@@ -221,7 +220,7 @@ router.beforeEach((to: ToRouteType, _from) => {
     }
   } else {
     if (to.path !== "/login") {
-      if (whiteList.indexOf(to.path) !== -1 || publicRoutes.includes(to.path)) {
+      if (whiteList.indexOf(to.path) !== -1 || isPublicRoute(to.path)) {
         return true;
       } else {
         removeToken();

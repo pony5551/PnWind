@@ -22,9 +22,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pony5551/PnWind/core/database"
 	log "github.com/pony5551/PnWind/core/pnlogrus"
 
-	"github.com/jmoiron/sqlx"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 const (
@@ -77,15 +79,44 @@ type appliedRow struct {
 	AppliedAt time.Time `db:"applied_at"`
 }
 
-// Runner 负责对指定 PostgreSQL 连接执行迁移检查、升级与基线登记。
+// dbSession / dbBackend 为内部最小数据库抽象，生产环境固定由 *pgxpool.Pool 适配实现，
+// 仅用于使单测可在无真实 PostgreSQL 环境下离线覆盖 Up / Baseline / Status / 校验和阻断链路。
+type dbSession interface {
+	database.Querier
+	Begin(ctx context.Context) (pgx.Tx, error)
+	Release()
+}
+
+type dbBackend interface {
+	database.Querier
+	Acquire(ctx context.Context) (dbSession, error)
+}
+
+type pgxPoolBackend struct {
+	*pgxpool.Pool
+}
+
+func (b pgxPoolBackend) Acquire(ctx context.Context) (dbSession, error) {
+	return b.Pool.Acquire(ctx)
+}
+
+// Runner 负责对指定 PostgreSQL 连接池执行迁移检查、升级与基线登记。
 type Runner struct {
-	db          *sqlx.DB
+	db          dbBackend
 	sources     []Source
 	LockTimeout time.Duration // 单条迁移事务的 lock_timeout，默认 10s
 }
 
 // NewRunner 创建迁移执行器。sources 可后续通过 AddSource 继续追加。
-func NewRunner(db *sqlx.DB, sources ...Source) *Runner {
+func NewRunner(db *pgxpool.Pool, sources ...Source) *Runner {
+	var backend dbBackend
+	if db != nil {
+		backend = pgxPoolBackend{Pool: db}
+	}
+	return newRunnerWithBackend(backend, sources...)
+}
+
+func newRunnerWithBackend(db dbBackend, sources ...Source) *Runner {
 	r := &Runner{
 		db:          db,
 		LockTimeout: defaultLockTimeout,
@@ -219,7 +250,7 @@ func (r *Runner) Up(ctx context.Context) ([]Migration, error) {
 	}
 
 	var executed []Migration
-	err = r.withAdvisoryLock(ctx, func(conn *sqlx.Conn) error {
+	err = r.withAdvisoryLock(ctx, func(conn dbSession) error {
 		if err := ensureTable(ctx, conn); err != nil {
 			return err
 		}
@@ -267,7 +298,7 @@ func (r *Runner) Baseline(ctx context.Context) ([]Migration, error) {
 	}
 
 	var recorded []Migration
-	err = r.withAdvisoryLock(ctx, func(conn *sqlx.Conn) error {
+	err = r.withAdvisoryLock(ctx, func(conn dbSession) error {
 		if err := ensureTable(ctx, conn); err != nil {
 			return err
 		}
@@ -275,27 +306,27 @@ func (r *Runner) Baseline(ctx context.Context) ([]Migration, error) {
 		if err != nil {
 			return err
 		}
-		tx, err := conn.BeginTxx(ctx, nil)
+		tx, err := conn.Begin(ctx)
 		if err != nil {
 			return fmt.Errorf("pnmigrate: 开启基线事务失败: %w", err)
 		}
 		defer func() {
 			if tx != nil {
-				_ = tx.Rollback()
+				_ = tx.Rollback(context.Background())
 			}
 		}()
 		for _, m := range migrations {
 			if _, ok := applied[migrationKey(m.Namespace, m.Version)]; ok {
 				continue
 			}
-			if _, err := tx.ExecContext(ctx,
+			if _, err := tx.Exec(ctx,
 				`INSERT INTO db_sys_migrations (namespace, version, name, checksum) VALUES ($1, $2, $3, $4)`,
 				m.Namespace, m.Version, m.Name, m.Checksum); err != nil {
 				return fmt.Errorf("pnmigrate: 登记基线 %s/%s 失败: %w", m.Namespace, m.Version, err)
 			}
 			recorded = append(recorded, m)
 		}
-		if err := tx.Commit(); err != nil {
+		if err := tx.Commit(ctx); err != nil {
 			return fmt.Errorf("pnmigrate: 提交基线事务失败: %w", err)
 		}
 		tx = nil
@@ -304,13 +335,13 @@ func (r *Runner) Baseline(ctx context.Context) ([]Migration, error) {
 	return recorded, err
 }
 
-func (r *Runner) applyOne(ctx context.Context, conn *sqlx.Conn, m Migration) error {
-	lockMs := int64(r.lockTimeout().Milliseconds())
+func (r *Runner) applyOne(ctx context.Context, conn dbSession, m Migration) error {
+	lockMs := r.lockTimeout().Milliseconds()
 	if m.NoTx {
-		if _, err := conn.ExecContext(ctx, m.SQL); err != nil {
+		if _, err := conn.Exec(ctx, m.SQL); err != nil {
 			return fmt.Errorf("pnmigrate: 执行无事务迁移 %s/%s_%s 失败: %w", m.Namespace, m.Version, m.Name, err)
 		}
-		if _, err := conn.ExecContext(ctx,
+		if _, err := conn.Exec(ctx,
 			`INSERT INTO db_sys_migrations (namespace, version, name, checksum) VALUES ($1, $2, $3, $4)`,
 			m.Namespace, m.Version, m.Name, m.Checksum); err != nil {
 			return fmt.Errorf("pnmigrate: 记录无事务迁移 %s/%s_%s 失败: %w", m.Namespace, m.Version, m.Name, err)
@@ -318,30 +349,31 @@ func (r *Runner) applyOne(ctx context.Context, conn *sqlx.Conn, m Migration) err
 		return nil
 	}
 
-	tx, err := conn.BeginTxx(ctx, nil)
+	tx, err := conn.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("pnmigrate: 开启迁移事务 %s/%s_%s 失败: %w", m.Namespace, m.Version, m.Name, err)
 	}
 	defer func() {
 		if tx != nil {
-			_ = tx.Rollback()
+			_ = tx.Rollback(context.Background())
 		}
 	}()
 
 	if lockMs > 0 {
-		if _, err := tx.ExecContext(ctx, fmt.Sprintf("SET LOCAL lock_timeout = '%dms'", lockMs)); err != nil {
+		if _, err := tx.Exec(ctx, fmt.Sprintf("SET LOCAL lock_timeout = '%dms'", lockMs)); err != nil {
 			return fmt.Errorf("pnmigrate: 设置 lock_timeout 失败: %w", err)
 		}
 	}
-	if _, err := tx.ExecContext(ctx, m.SQL); err != nil {
+	// 无参数调用 tx.Exec 自动走 pgx Simple Query Protocol，原生支持多语句迁移脚本
+	if _, err := tx.Exec(ctx, m.SQL); err != nil {
 		return fmt.Errorf("pnmigrate: 执行迁移 %s/%s_%s 失败: %w", m.Namespace, m.Version, m.Name, err)
 	}
-	if _, err := tx.ExecContext(ctx,
+	if _, err := tx.Exec(ctx,
 		`INSERT INTO db_sys_migrations (namespace, version, name, checksum) VALUES ($1, $2, $3, $4)`,
 		m.Namespace, m.Version, m.Name, m.Checksum); err != nil {
 		return fmt.Errorf("pnmigrate: 记录迁移 %s/%s_%s 失败: %w", m.Namespace, m.Version, m.Name, err)
 	}
-	if err := tx.Commit(); err != nil {
+	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("pnmigrate: 提交迁移 %s/%s_%s 失败: %w", m.Namespace, m.Version, m.Name, err)
 	}
 	tx = nil
@@ -356,26 +388,26 @@ func (r *Runner) lockTimeout() time.Duration {
 }
 
 // withAdvisoryLock 在同一物理连接上获取并释放 PostgreSQL 会话级咨询锁，确保 unlock 命中同一后端会话。
-func (r *Runner) withAdvisoryLock(ctx context.Context, fn func(conn *sqlx.Conn) error) error {
-	conn, err := r.db.Connx(ctx)
+func (r *Runner) withAdvisoryLock(ctx context.Context, fn func(conn dbSession) error) error {
+	conn, err := r.db.Acquire(ctx)
 	if err != nil {
 		return fmt.Errorf("pnmigrate: 获取数据库连接失败: %w", err)
 	}
-	defer func() { _ = conn.Close() }()
+	defer conn.Release()
 
-	if _, err := conn.ExecContext(ctx, "SELECT pg_advisory_lock($1)", advisoryLockID); err != nil {
+	if _, err := conn.Exec(ctx, "SELECT pg_advisory_lock($1)", advisoryLockID); err != nil {
 		return fmt.Errorf("pnmigrate: 获取迁移咨询锁失败: %w", err)
 	}
 	defer func() {
 		unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_, _ = conn.ExecContext(unlockCtx, "SELECT pg_advisory_unlock($1)", advisoryLockID)
+		_, _ = conn.Exec(unlockCtx, "SELECT pg_advisory_unlock($1)", advisoryLockID)
 	}()
 	return fn(conn)
 }
 
-func ensureTable(ctx context.Context, q sqlx.ExecerContext) error {
-	_, err := q.ExecContext(ctx, `
+func ensureTable(ctx context.Context, q database.Querier) error {
+	_, err := q.Exec(ctx, `
 CREATE TABLE IF NOT EXISTS db_sys_migrations (
 	namespace  varchar(64)  NOT NULL,
 	version    varchar(64)  NOT NULL,
@@ -390,23 +422,14 @@ CREATE TABLE IF NOT EXISTS db_sys_migrations (
 	return nil
 }
 
-func loadApplied(ctx context.Context, q sqlx.QueryerContext) (map[string]appliedRow, error) {
-	rows, err := q.QueryxContext(ctx, `SELECT namespace, version, name, checksum, applied_at FROM db_sys_migrations ORDER BY namespace, version`)
+func loadApplied(ctx context.Context, q database.Querier) (map[string]appliedRow, error) {
+	rows, err := database.Select[appliedRow](ctx, q, `SELECT namespace, version, name, checksum, applied_at FROM db_sys_migrations ORDER BY namespace, version`)
 	if err != nil {
 		return nil, fmt.Errorf("pnmigrate: 读取已应用迁移列表失败: %w", err)
 	}
-	defer func() { _ = rows.Close() }()
-
-	out := make(map[string]appliedRow)
-	for rows.Next() {
-		var row appliedRow
-		if err := rows.StructScan(&row); err != nil {
-			return nil, fmt.Errorf("pnmigrate: 扫描迁移记录失败: %w", err)
-		}
+	out := make(map[string]appliedRow, len(rows))
+	for _, row := range rows {
 		out[migrationKey(row.Namespace, row.Version)] = row
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("pnmigrate: 读取迁移记录集失败: %w", err)
 	}
 	return out, nil
 }

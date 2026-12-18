@@ -7,18 +7,16 @@
 //     writePump 独占写操作并定时发送 Ping 与带超时的写帧，满足底层 websocket.Conn 单读单写并发契约。
 //   - 进程优雅退出时，Tasks.Stop() 关闭 Quit 通道，Hub 停止接收新连接、关闭所有在线客户端发送通道并等待
 //     全部读写协程收尾完毕后返回，确保被 Fiber Hijack 的 WebSocket 连接无协程/句柄泄漏。
+//
+// 文件职责（hub.go）：PnChatCenter 事件主循环、在线客户端表、慢消费者延迟踢出与广播分发（登录通知至多 2 次 JSON 序列化）。
 package PnWebSocket
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"maps"
-	"net"
-	"net/url"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -27,12 +25,8 @@ import (
 	log "github.com/pony5551/PnWind/core/pnlogrus"
 	"github.com/pony5551/PnWind/core/pntask"
 	"github.com/pony5551/PnWind/core/util"
-	"github.com/pony5551/PnWind/syscore/middleware"
-	"github.com/pony5551/PnWind/syscore/utils"
-	"github.com/pony5551/PnWind/sysmgr/models"
 
 	"github.com/gofiber/contrib/v3/websocket"
-	"github.com/gofiber/fiber/v3"
 )
 
 const (
@@ -50,125 +44,6 @@ const (
 	// 前端收到该关闭码可即时提示并跳转登录，不再盲目重连。
 	WsCloseSessionRevoked = 4001
 )
-
-// client 表示一条已通过鉴权的 WebSocket 连接。
-// Send 通道仅允许由 Hub 协程写入与关闭（via closeSend），writePump 仅消费该通道。
-// sendClosed 标记 Send 通道是否已被 Hub 关闭，用于在同轮快照遍历及延迟踢出队列中
-// 彻底杜绝向已关闭 Send 通道投递引发的 `panic: send on closed channel`。
-type client struct {
-	Key    string
-	UserId string
-	Roles  []string
-	Conn   *websocket.Conn
-	Send   chan []byte
-
-	sendCloseOnce sync.Once
-	connCloseOnce sync.Once
-	closedOnce    sync.Once
-	sendClosed    atomic.Bool
-	connClosed    atomic.Bool
-	closeCode     atomic.Int32 // 0 使用 CloseGoingAway(1001)；WsCloseSessionRevoked(4001) 表示主动吊销会话
-	closed        chan struct{}
-}
-
-func newClient(sKey, userID string, roles []string, conn *websocket.Conn, bufSize int) *client {
-	if bufSize <= 0 {
-		bufSize = wsSendBufferSize
-	}
-	return &client{
-		Key:    sKey,
-		UserId: userID,
-		Roles:  slices.Clone(roles),
-		Conn:   conn,
-		Send:   make(chan []byte, bufSize),
-		closed: make(chan struct{}),
-	}
-}
-
-// signalClosed 幂等关闭 cli.closed 通知通道，允许任意协程安全唤醒 readPump 与 writePump 立即退出，
-// 同时不破坏“仅 Hub 协程可关闭 cli.Send”的并发契约。
-func (cli *client) signalClosed() {
-	cli.closedOnce.Do(func() {
-		close(cli.closed)
-	})
-}
-
-// closeFrame 按客户端关闭原因构造标准 WebSocket Close 控制帧载荷。
-func (cli *client) closeFrame() []byte {
-	if cli.closeCode.Load() == WsCloseSessionRevoked {
-		return websocket.FormatCloseMessage(WsCloseSessionRevoked, "session_revoked")
-	}
-	return websocket.FormatCloseMessage(websocket.CloseGoingAway, "")
-}
-
-// closeSend 关闭客户端的发送队列与关闭信号，仅允许由 Hub 协程调用。
-// 必须在 close(cli.Send) 之前原子置位 sendClosed，确保同一协程内后续快照迭代或队列清理
-// 在任何 select 投递前都能识别该连接已关闭，杜绝 send on closed channel panic。
-func (cli *client) closeSend() {
-	cli.sendCloseOnce.Do(func() {
-		cli.sendClosed.Store(true)
-		cli.signalClosed()
-		close(cli.Send)
-	})
-}
-
-// closeConn 幂等关闭底层网络连接并触发 cli.closed，立即打断阻塞的 ReadMessage 与 writePump 等待，
-// 防止 UnReg 回退路径或异常断开后写协程滞留至下一轮 pingPeriod。
-func (cli *client) closeConn() {
-	cli.connCloseOnce.Do(func() {
-		cli.connClosed.Store(true)
-		cli.signalClosed()
-		if cli.Conn != nil {
-			_ = cli.Conn.Close()
-		}
-	})
-}
-
-// wsInboundMsg 客户端上行消息的强类型定义，彻底消除 map[string]any 裸类型断言 panic。
-type wsInboundMsg struct {
-	MsgType  string `json:"msgtype"`
-	MsgEvent string `json:"msgevent"`
-	Sender   string `json:"sender"`
-	Target   string `json:"target"`
-	MsgData  string `json:"msgdata"`
-}
-
-// wsOutboundMsg 服务端下发给客户端的标准消息信封，保持与既有协议 JSON 字段完全一致。
-type wsOutboundMsg struct {
-	MsgType  string `json:"msgtype"`
-	MsgEvent string `json:"msgevent"`
-	MsgData  any    `json:"msgdata"`
-	Sender   string `json:"sender"`
-	Target   string `json:"target"`
-}
-
-// wsLoginNotice 系统登录通知负载；保留 self 字段确保前端协议兼容。
-type wsLoginNotice struct {
-	UserSid string   `json:"usersid"`
-	UserId  string   `json:"UserId"`
-	Roles   []string `json:"Roles"`
-	Self    bool     `json:"self"`
-}
-
-// wsLogoutNotice 系统登出通知负载。
-type wsLogoutNotice struct {
-	UserSid string   `json:"usersid"`
-	UserId  string   `json:"UserId"`
-	Roles   []string `json:"Roles"`
-}
-
-type wsBroadcastItem struct {
-	from *client
-	raw  []byte
-}
-
-type hubSendReq struct {
-	msgType  string
-	msgEvent string
-	sender   string
-	target   string
-	msgData  any
-}
 
 // PnChatCenter 维护所有 WebSocket 在线客户端与事件转发中心。
 type PnChatCenter struct {
@@ -566,25 +441,53 @@ func (c *PnChatCenter) snapshotClients() []*client {
 	return list
 }
 
+// broadcastLoginNotice 广播新上线通知：最多预先序列化 2 份只读 JSON 载荷（self=true 与 self=false），
+// 将原有 O(N) 次重复 JSON 序列化降至 O(1) 常数开销。
 func (c *PnChatCenter) broadcastLoginNotice(joined *client) {
-	for _, cli := range c.snapshotClients() {
-		payload, err := util.ToJSON(wsOutboundMsg{
+	clients := c.snapshotClients()
+	if len(clients) == 0 {
+		return
+	}
+	var selfPayload, otherPayload []byte
+	marshalNotice := func(isSelf bool) ([]byte, error) {
+		raw, err := util.ToJSON(wsOutboundMsg{
 			MsgType:  "sysnotice",
 			MsgEvent: "login",
 			MsgData: wsLoginNotice{
 				UserSid: joined.Key,
 				UserId:  joined.UserId,
 				Roles:   joined.Roles,
-				Self:    cli.Key == joined.Key,
+				Self:    isSelf,
 			},
 			Sender: "system",
 			Target: "all",
 		})
 		if err != nil {
-			log.Errorf("websocket 序列化登录通知失败: %v", err)
+			return nil, err
+		}
+		return []byte(raw), nil
+	}
+
+	for _, cli := range clients {
+		if cli.Key == joined.Key {
+			if selfPayload == nil {
+				var err error
+				if selfPayload, err = marshalNotice(true); err != nil {
+					log.Errorf("websocket 序列化登录通知失败: %v", err)
+					continue
+				}
+			}
+			c.enqueue(cli, selfPayload)
 			continue
 		}
-		c.enqueue(cli, []byte(payload))
+		if otherPayload == nil {
+			var err error
+			if otherPayload, err = marshalNotice(false); err != nil {
+				log.Errorf("websocket 序列化登录通知失败: %v", err)
+				continue
+			}
+		}
+		c.enqueue(cli, otherPayload)
 	}
 	c.drainPendingKicks()
 }
@@ -611,32 +514,50 @@ func (c *PnChatCenter) handleClientFrame(item wsBroadcastItem) {
 }
 
 func (c *PnChatCenter) dispatchMsg(msgtype, msgevent, sender, target string, msgData any) {
-	if target == "all" {
+	if target == "all" && msgevent == "login" {
 		// 兼容外部直接调 WsSendMsg("sysnotice", "login", ...) 且 msgData 为 map[string]any 的旧调用，
-		// 每接收者克隆一份 map，避免原地修改入参或对非 map 值做危险断言。
-		if msgevent == "login" {
-			if srcMap, ok := msgData.(map[string]any); ok {
-				usersid, hasSid := srcMap["usersid"].(string)
-				if hasSid {
-					for _, cli := range c.snapshotClients() {
-						cloned := maps.Clone(srcMap)
-						cloned["self"] = cli.Key == usersid
-						payload, err := util.ToJSON(wsOutboundMsg{
-							MsgType:  msgtype,
-							MsgEvent: msgevent,
-							MsgData:  cloned,
-							Sender:   sender,
-							Target:   target,
-						})
-						if err != nil {
+		// 仅克隆并序列化 self=true / self=false 至多 2 次，避免原地修改入参与 O(N) 重复编码。
+		if srcMap, ok := msgData.(map[string]any); ok {
+			if usersid, hasSid := srcMap["usersid"].(string); hasSid {
+				var selfPayload, otherPayload []byte
+				marshalCompat := func(isSelf bool) ([]byte, error) {
+					cloned := maps.Clone(srcMap)
+					cloned["self"] = isSelf
+					raw, err := util.ToJSON(wsOutboundMsg{
+						MsgType:  msgtype,
+						MsgEvent: msgevent,
+						MsgData:  cloned,
+						Sender:   sender,
+						Target:   target,
+					})
+					if err != nil {
+						return nil, err
+					}
+					return []byte(raw), nil
+				}
+				for _, cli := range c.snapshotClients() {
+					if cli.Key == usersid {
+						if selfPayload == nil {
+							var err error
+							if selfPayload, err = marshalCompat(true); err != nil {
+								log.Errorf("websocket 序列化消息失败: %v", err)
+								continue
+							}
+						}
+						c.enqueue(cli, selfPayload)
+						continue
+					}
+					if otherPayload == nil {
+						var err error
+						if otherPayload, err = marshalCompat(false); err != nil {
 							log.Errorf("websocket 序列化消息失败: %v", err)
 							continue
 						}
-						c.enqueue(cli, []byte(payload))
 					}
-					c.drainPendingKicks()
-					return
+					c.enqueue(cli, otherPayload)
 				}
+				c.drainPendingKicks()
+				return
 			}
 		}
 	}
@@ -679,277 +600,4 @@ func (c *PnChatCenter) dispatchPlainMsg(msgtype, msgevent, sender, target string
 		c.enqueue(senderCli, payload)
 	}
 	c.drainPendingKicks()
-}
-
-func (c *PnChatCenter) serveConn(con *websocket.Conn) {
-	defer func() {
-		if r := recover(); r != nil {
-			log.Errorf("websocket 连接处理异常恢复: %v", r)
-		}
-	}()
-
-	tokenList, ok := con.Locals("tokenList").(models.SysTokenList)
-	if !ok {
-		_ = con.Close()
-		return
-	}
-	if !c.enterConn() {
-		_ = con.Close()
-		return
-	}
-	defer c.pumpWG.Done()
-
-	// 使用 ":" 分隔 UserId 与纯数字 tokenList.Id，彻底杜绝 ("u1", 23) 与 ("u12", 3) 拼接成同串引发跨用户踢线。
-	sKey := fmt.Sprintf("%s:%d", tokenList.UserId, tokenList.Id)
-	cli := newClient(sKey, tokenList.UserId, tokenList.Roles, con, c.sendBufSize)
-
-	// 无缓冲 register：成功投递即代表 Hub 已完成接管，之后必由 Hub 负责关闭 cli.Send
-	select {
-	case c.register <- cli:
-	case <-c.done:
-		cli.closeConn()
-		return
-	}
-
-	var writeWG sync.WaitGroup
-	writeWG.Add(1)
-	go func() {
-		defer writeWG.Done()
-		defer func() {
-			if r := recover(); r != nil {
-				log.Errorf("websocket 写协程异常恢复 key=%s: %v", cli.Key, r)
-				cli.closeConn()
-			}
-		}()
-		c.writePump(cli)
-	}()
-
-	defer func() {
-		select {
-		case c.unregister <- cli:
-		case <-c.done:
-		}
-		cli.closeConn()
-		writeWG.Wait()
-	}()
-
-	c.readPump(cli)
-}
-
-func (c *PnChatCenter) readPump(cli *client) {
-	cli.Conn.SetReadLimit(c.readLimit)
-	_ = cli.Conn.SetReadDeadline(time.Now().Add(c.pongWait))
-	cli.Conn.SetPongHandler(func(string) error {
-		return cli.Conn.SetReadDeadline(time.Now().Add(c.pongWait))
-	})
-
-	for {
-		messageType, message, err := cli.Conn.ReadMessage()
-		if err != nil {
-			if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseNormalClosure, websocket.CloseAbnormalClosure) {
-				log.Warnf("websocket 读取异常 key=%s: %v", cli.Key, err)
-			}
-			return
-		}
-		if messageType == websocket.TextMessage {
-			select {
-			case c.broadcast <- wsBroadcastItem{from: cli, raw: bytes.Clone(message)}:
-			case <-c.done:
-				return
-			case <-cli.closed:
-				return
-			}
-		} else {
-			log.Printf("websocket 忽略非文本帧 key=%s type=%d", cli.Key, messageType)
-		}
-	}
-}
-
-func (c *PnChatCenter) writePump(cli *client) {
-	ticker := time.NewTicker(c.pingPeriod)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case msg, ok := <-cli.Send:
-			if !ok {
-				// 发送队列已关闭：使用短超时尝试通知对端优雅断开，随即关闭底层连接
-				closeWait := min(c.writeWait, time.Second)
-				_ = cli.Conn.SetWriteDeadline(time.Now().Add(closeWait))
-				_ = cli.Conn.WriteMessage(websocket.CloseMessage, cli.closeFrame())
-				cli.closeConn()
-				return
-			}
-			_ = cli.Conn.SetWriteDeadline(time.Now().Add(c.writeWait))
-			if err := cli.Conn.WriteMessage(websocket.TextMessage, msg); err != nil {
-				log.Warnf("websocket 写入失败 key=%s: %v", cli.Key, err)
-				cli.closeConn()
-				return
-			}
-
-		case <-cli.closed:
-			// 连接已被 Hub 或 UnReg 回退路径标记关闭：若底层连接尚未关闭则尝试发送优雅断开帧，随后立即退出写协程
-			if !cli.connClosed.Load() && cli.Conn != nil {
-				closeWait := min(c.writeWait, time.Second)
-				_ = cli.Conn.SetWriteDeadline(time.Now().Add(closeWait))
-				_ = cli.Conn.WriteMessage(websocket.CloseMessage, cli.closeFrame())
-			}
-			cli.closeConn()
-			return
-
-		case <-ticker.C:
-			_ = cli.Conn.SetWriteDeadline(time.Now().Add(c.writeWait))
-			if err := cli.Conn.WriteMessage(websocket.PingMessage, nil); err != nil {
-				cli.closeConn()
-				return
-			}
-		}
-	}
-}
-
-// isLoopbackHostPort 判断 host 或 host:port 的主机部分是否为本机环回地址（localhost / 127.0.0.0/8 / ::1）。
-func isLoopbackHostPort(hostport string) bool {
-	h := strings.TrimSpace(hostport)
-	if h == "" {
-		return false
-	}
-	if parsedHost, _, err := net.SplitHostPort(h); err == nil {
-		h = parsedHost
-	} else {
-		h = strings.Trim(h, "[]")
-	}
-	if strings.EqualFold(h, "localhost") {
-		return true
-	}
-	ip := net.ParseIP(h)
-	return ip != nil && ip.IsLoopback()
-}
-
-// checkWSOrigin 校验浏览器 WebSocket 握手的 Origin 头，防止跨站 WebSocket 劫持（CSWSH）：
-//   - 无 Origin 头（原生/命令行客户端）放行；
-//   - 同源请求（Origin 的 host 与请求 Host 一致，忽略大小写）始终放行；
-//   - Origin 与 Host 同为本机环回地址时放行（兼容本地前端开发代理如 localhost:8848 -> 127.0.0.1:9001，同时仍拦截外站跨源请求本机服务）；
-//   - 其余跨源请求仅在精确命中 AllowedOrigins 白名单时放行（不接受 "*" 通配）。
-func (c *PnChatCenter) checkWSOrigin(ctx fiber.Ctx) bool {
-	origin := strings.TrimSpace(ctx.Get("Origin"))
-	if origin == "" {
-		return true
-	}
-	u, err := url.Parse(origin)
-	if err != nil || u.Host == "" {
-		return false
-	}
-	reqHost := ctx.Host()
-	if strings.EqualFold(u.Host, reqHost) {
-		return true
-	}
-	if isLoopbackHostPort(u.Host) && isLoopbackHostPort(reqHost) {
-		return true
-	}
-	for _, allowed := range c.AllowedOrigins {
-		if allowed != "*" && strings.EqualFold(strings.TrimSpace(allowed), origin) {
-			return true
-		}
-	}
-	return false
-}
-
-// UseWebSocket 精确挂载 GET /ws 鉴权中间件与升级路由（不再使用宽泛的 app.Use("/ws") 误拦截 /ws/*），
-// 并将 Hub 注册进全局任务管理器与全局会话踢出钩子。
-func (c *PnChatCenter) UseWebSocket(app *fiber.App) {
-	globalCenter.Store(c)
-	utils.SetKickUsersHook(KickGlobalUsers)
-
-	wsAuth := func(ctx fiber.Ctx) error {
-		if !c.checkWSOrigin(ctx) {
-			log.Warnf("websocket 拒绝非允许来源 Origin=%q Host=%q ip=%s", ctx.Get("Origin"), ctx.Host(), ctx.IP())
-			return ctx.Status(fiber.StatusForbidden).JSON(fiber.Map{
-				"code":    utils.Resp_code_authFail30002,
-				"message": "非法的 WebSocket 来源",
-			})
-		}
-
-		// 优先支持标准 Authorization: Bearer / Access-Token，同时兼容浏览器子协议 Sec-Websocket-Protocol。
-		// 注意：middleware.TokenFromRequest 在 WebSocket 升级请求下也会读取 Sec-Websocket-Protocol，
-		// 因此需显式判断请求头是否自带 Authorization / Access-Token，以准确决定握手响应是否回显子协议名（RFC 6455）。
-		subProtoToken := strings.Clone(ctx.Get(SecWebsocketProtocol))
-		hasHeaderToken := strings.TrimPrefix(ctx.Get(fiber.HeaderAuthorization), "Bearer ") != "" || ctx.Get("Access-Token") != ""
-		accessToken := middleware.TokenFromRequest(ctx)
-		usedSubProto := !hasHeaderToken && subProtoToken != ""
-		if accessToken == "" && subProtoToken != "" {
-			accessToken = subProtoToken
-			usedSubProto = true
-		}
-
-		payload, err := middleware.ParseJWT(accessToken, false)
-		if err != nil {
-			pageResp := fiber.Map{
-				"code":    utils.Resp_code_loginFail10010,
-				"message": utils.RespCodeEnum(utils.Resp_code_loginFail10010).CodeParse(),
-			}
-			return ctx.Status(fiber.StatusUnauthorized).JSON(pageResp)
-		}
-
-		// 读取 tokenlist，使用带超时的请求上下文
-		db, err := core.GConfig.GetMainDB()
-		if err != nil {
-			return err
-		}
-		dbCtx, cancel := context.WithTimeout(ctx.Context(), wsDBTimeout)
-		defer cancel()
-
-		tokenList := models.SysTokenList{}
-		err = db.GetContext(dbCtx, &tokenList, "select * from db_sys_tokenlist where token_id=$1", payload.ID)
-		if err != nil {
-			pageResp := fiber.Map{
-				"code":    utils.Resp_code_loginFail10009,
-				"message": utils.RespCodeEnum(utils.Resp_code_loginFail10009).CodeParse(),
-			}
-			return ctx.Status(fiber.StatusUnauthorized).JSON(pageResp)
-		}
-		// 管理员通道（/ws）仅限管理员（user_type=1）接入，普通用户（user_type=2）一律拒绝
-		if tokenList.UserType != models.UserTypeAdmin {
-			pageResp := fiber.Map{
-				"code":    utils.Resp_code_authFail30002,
-				"message": utils.RespCodeEnum(utils.Resp_code_authFail30002).CodeParse(),
-			}
-			return ctx.Status(fiber.StatusForbidden).JSON(pageResp)
-		}
-
-		// 更新 tokenList；Ip 显式深拷贝，避免 websocket.Conn.capture 浅拷贝结构体后与 fasthttp 缓冲区产生悬垂引用
-		now := time.Now()
-		tokenList.UpdatedAt = now
-		tokenList.Ip = strings.Clone(ctx.IP()) // 只记地址，不带端口；和鉴权中间件是同一个取法
-		_, err = db.ExecContext(dbCtx, "update db_sys_tokenlist set updated_at=$1,ip=$2 where token_id=$3", now, tokenList.Ip, payload.ID)
-		if err != nil {
-			pageResp := fiber.Map{
-				"code":    utils.Resp_code_loginFail10009,
-				"message": utils.RespCodeEnum(utils.Resp_code_loginFail10009).CodeParse(),
-			}
-			return ctx.Status(fiber.StatusUnauthorized).JSON(pageResp)
-		}
-
-		// ws 不需要页面权限判断
-		tokenList.UserMenuSet = []string{}
-
-		if websocket.IsWebSocketUpgrade(ctx) {
-			// 仅当客户端经由 Sec-Websocket-Protocol 传递时才按 RFC 6455 回显协议名；Bearer 方式不向响应头回显令牌
-			if usedSubProto {
-				ctx.Response().Header.Set(SecWebsocketProtocol, subProtoToken)
-			}
-			ctx.Locals("allowed", true)
-			ctx.Locals("tokenList", tokenList)
-			return ctx.Next()
-		}
-
-		return ctx.SendStatus(fiber.StatusUpgradeRequired)
-	}
-
-	if err := c.Start(core.GConfig.Tasks); err != nil {
-		log.Errorf("启动 WebSocket Hub 失败: %v", err)
-	}
-
-	app.Get("/ws", wsAuth, websocket.New(func(con *websocket.Conn) {
-		c.serveConn(con)
-	}))
 }

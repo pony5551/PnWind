@@ -100,7 +100,16 @@ func (it totpGuardItem) idle(now time.Time) bool {
 // 表满了（同时有 totpGuardMax 个账号记着，正常用不到）时新来的账号也回 -10039：记不下来就不让试
 func TotpCheck(userId, secret, code string) int {
 	now := time.Now()
-	step, ok := totpMatch(secret, code, now)
+	plainSecret, err := DecryptTotpSecret(userId, secret)
+	var (
+		step int64
+		ok   bool
+	)
+	if err != nil {
+		log.Warnf("解密管理员 %s 的 TOTP 密钥失败: %v", userId, err)
+	} else {
+		step, ok = totpMatch(plainSecret, code, now)
+	}
 	totpGuard.mu.Lock()
 	defer totpGuard.mu.Unlock()
 	// 按最小间隔节流全表过期清理；达到容量上限时强制清理一次，避免热路径每次校验持全局锁 O(N) 扫描

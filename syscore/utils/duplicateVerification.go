@@ -1,9 +1,8 @@
 package utils
 
 import (
+	"errors"
 	"strings"
-
-	"github.com/pkg/errors"
 
 	"github.com/pony5551/PnWind/core/database"
 	"github.com/pony5551/PnWind/core/pncontext"
@@ -12,7 +11,7 @@ import (
 // GetVerfication 校验是否是重复插入导致的报错
 func GetVerfication(err error) error {
 	if err != nil && strings.Contains(err.Error(), "unique") {
-		err = errors.Errorf("请勿重复提交!")
+		err = errors.New("请勿重复提交")
 	}
 	return err
 }

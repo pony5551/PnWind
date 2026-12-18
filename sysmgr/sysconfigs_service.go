@@ -3,6 +3,8 @@ package sysmgr
 import (
 	"strings"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/pony5551/PnWind/core"
 	"github.com/pony5551/PnWind/core/database"
 	"github.com/pony5551/PnWind/core/pageservice"
@@ -21,47 +23,38 @@ type SysConfigsListData struct {
 	models.PageData
 }
 
-// ReadList 查询配置列表（支持 sort 过滤、分页）；完整检查 rows.StructScan 与 rows.Err() 不丢行、不吞错。
+// ReadList 查询配置列表（支持 sort 过滤、分页）；显式列名并复用 utils.QueryPage 泛型分页（total=0 短路列表查询）。
 func (c *SysConfigsService) ReadList(pnctx *pncontext.PnContext, aParams models.SysConfigSearchParams) (data SysConfigsListData, err error) {
-	limit, offset := aParams.Normalize(100)
+	limit, _ := aParams.Normalize(100)
 	data.PageSize = aParams.PageSize
 	data.CurrentPage = aParams.CurrentPage
 	data.List = []models.SysConfigItem{}
 
-	dbParams := map[string]any{
-		"pageSize": limit,
-		"offset":   offset,
-		"sort":     aParams.Sort,
-	}
-
+	dbParams := map[string]any{}
 	where := " WHERE 1=1"
 	if aParams.Sort != "" {
-		where += " AND a.sort = :sort"
+		dbParams["sort"] = aParams.Sort
+		where += " AND a.sort = @sort"
 	}
 
 	ctx, cancel := pnctx.DBContext()
 	defer cancel()
 
 	countSQL := "SELECT count(*) FROM db_sys_config a" + where
-	total, err := utils.NamedCount(ctx, pnctx.DB, countSQL, dbParams)
+	listSQL := "SELECT a.config_id, a.sort, a.key, a.value, a.remark, a.patrn, a.expansion FROM db_sys_config a" + where +
+		" ORDER BY a.sort, a.config_id ASC LIMIT @limit OFFSET @offset"
+	page, err := utils.QueryPage[models.SysConfig](ctx, pnctx.DB, countSQL, listSQL, dbParams, utils.PageParams{
+		CurrentPage: aParams.CurrentPage,
+		PageSize:    limit,
+	})
 	if err != nil {
 		return
 	}
-	data.Total = total
-
-	listSQL := "SELECT * FROM db_sys_config a" + where +
-		" ORDER BY sort, config_id ASC LIMIT :pageSize OFFSET :offset"
-	rows, err := pnctx.DB.NamedQueryContext(ctx, listSQL, dbParams)
-	if err != nil {
-		return
-	}
-	defer rows.Close()
-
-	for rows.Next() {
-		var v models.SysConfig
-		if err = rows.StructScan(&v); err != nil {
-			return
-		}
+	data.Total = page.Total
+	data.PageSize = page.PageSize
+	data.CurrentPage = page.CurrentPage
+	data.List = make([]models.SysConfigItem, 0, len(page.List))
+	for _, v := range page.List {
 		data.List = append(data.List, models.SysConfigItem{
 			ConfigId:  v.ConfigId,
 			Sort:      v.Sort,
@@ -71,9 +64,6 @@ func (c *SysConfigsService) ReadList(pnctx *pncontext.PnContext, aParams models.
 			Patrn:     v.Patrn.String,
 			Expansion: v.Expansion.String,
 		})
-	}
-	if err = rows.Err(); err != nil {
-		return
 	}
 	return
 }
@@ -86,8 +76,8 @@ func (c *SysConfigsService) Insert(pnctx *pncontext.PnContext, form *models.SysC
 	ctx, cancel := pnctx.DBContext()
 	defer cancel()
 	sqlStr := `INSERT INTO db_sys_config (sort, key, value, remark, patrn, expansion)
-               VALUES (:sort, :key, :value, :remark, :patrn, :expansion)`
-	_, err = pnctx.DB.NamedExecContext(ctx, sqlStr, map[string]any{
+               VALUES (@sort, @key, @value, @remark, @patrn, @expansion)`
+	_, err = pnctx.DB.Exec(ctx, sqlStr, pgx.NamedArgs{
 		"sort":      form.Sort,
 		"key":       form.Key,
 		"value":     form.Value,
@@ -106,8 +96,8 @@ func (c *SysConfigsService) Insert(pnctx *pncontext.PnContext, form *models.SysC
 func (c *SysConfigsService) Update(pnctx *pncontext.PnContext, form *models.SysConfigEditForm) (err error) {
 	ctx, cancel := pnctx.DBContext()
 	defer cancel()
-	sqlStr := "UPDATE db_sys_config SET value = :value WHERE config_id = :id"
-	_, err = pnctx.DB.NamedExecContext(ctx, sqlStr, map[string]any{
+	sqlStr := "UPDATE db_sys_config SET value = @value WHERE config_id = @id"
+	_, err = pnctx.DB.Exec(ctx, sqlStr, pgx.NamedArgs{
 		"value": form.Value,
 		"id":    form.ConfigId,
 	})
@@ -124,7 +114,7 @@ func (c *SysConfigsService) Delete(pnctx *pncontext.PnContext, ids []int64) (err
 	}
 	ctx, cancel := pnctx.DBContext()
 	defer cancel()
-	_, err = pnctx.DB.ExecContext(ctx,
+	_, err = pnctx.DB.Exec(ctx,
 		"DELETE FROM db_sys_config WHERE config_id = ANY($1) AND sort <> 'sys'",
 		database.Array(ids),
 	)
@@ -134,9 +124,11 @@ func (c *SysConfigsService) Delete(pnctx *pncontext.PnContext, ids []int64) (err
 	return
 }
 
-// refreshCache 写操作完成后同步刷新全局系统参数缓存，确保 Page_getsysconfig 立即反映最新值。
+// refreshCache 写操作完成后同步刷新本机系统参数缓存，并经集群总线广播通知远端节点同步重载。
 func (c *SysConfigsService) refreshCache(pnctx *pncontext.PnContext) {
 	if pnctx != nil && pnctx.DB != nil && core.GConfig != nil && core.GConfig.SysConfigCache != nil {
-		_ = utils.LoadSysConfig(pnctx.DB, core.GConfig.SysConfigCache)
+		if err := utils.LoadSysConfig(pnctx.DB, core.GConfig.SysConfigCache); err == nil {
+			utils.BroadcastSysConfigReload(pnctx.Ctx.Context())
+		}
 	}
 }

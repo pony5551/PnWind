@@ -1,9 +1,10 @@
 package utils
 
 import (
+	"cmp"
 	"context"
-	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"reflect"
@@ -15,17 +16,17 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/pony5551/PnWind/core"
+	"github.com/pony5551/PnWind/core/clustersync"
 	"github.com/pony5551/PnWind/core/database"
 	"github.com/pony5551/PnWind/core/pnlibs"
 	log "github.com/pony5551/PnWind/core/pnlogrus"
 	"github.com/pony5551/PnWind/syscore/hooks"
-	"github.com/pony5551/PnWind/sysmgr/models"
+	"github.com/pony5551/PnWind/syscore/models"
 
-	"github.com/asaskevich/govalidator"
 	"github.com/go-playground/validator/v10"
-	"github.com/jmoiron/sqlx"
-	"github.com/pkg/errors"
-	"golang.org/x/exp/constraints"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // 预编译常用格式校验正则，避免高频调用场景重复解析编译正则表达式。
@@ -101,80 +102,44 @@ func IsPositiveNumber(v any, _ any) bool {
 		return false
 	}
 
-	switch v.(type) {
+	switch val := v.(type) {
 	case []uint:
-		for _, vv := range v.([]uint) {
+		for _, vv := range val {
 			if !IsPositiveNumber(vv, nil) {
 				return false
 			}
 		}
 		return true
 	case []int:
-		for _, vv := range v.([]int) {
+		for _, vv := range val {
 			if !IsPositiveNumber(vv, nil) {
 				return false
 			}
 		}
 		return true
 	case int:
-		break
+		return val > 0
 	case int16:
-		break
+		return val > 0
 	case int32:
-		break
+		return val > 0
 	case int64:
-		break
+		return val > 0
 	case uint:
-		break
+		return val > 0
 	case uint16:
-		break
+		return val > 0
 	case uint32:
-		break
+		return val > 0
 	case uint64:
-		break
+		return val > 0
 	case float32:
-		break
+		return val > 0
 	case float64:
-		break
+		return val > 0
 	default:
-		//logrus.Warnf("field is not type numeric: '%s'", v)
 		return false
 	}
-
-	if i, ok := v.(uint); ok {
-		return i > 0
-	}
-
-	if i, ok := v.(int); ok {
-		return i > 0
-	}
-
-	if i, ok := v.(int64); ok {
-		return i > 0
-	}
-
-	if i, ok := v.(int32); ok {
-		return i > 0
-	}
-
-	if i, ok := v.(uint32); ok {
-		return i > 0
-	}
-
-	if i, ok := v.(uint64); ok {
-		return i > 0
-	}
-
-	if i, ok := v.(float64); ok {
-		return i > 0
-	}
-
-	if i, ok := v.(float32); ok {
-		return i > 0
-	}
-
-	//logrus.Errorf("unsupported type for positive check: %+v (%s)", v, reflect.TypeOf(v).Kind().String())
-	return false
 }
 
 func IsSlice(v any) bool {
@@ -186,65 +151,48 @@ func IsSlice(v any) bool {
 
 func GetInterfaceToString(value any) string {
 	// interface 转 string
-	var key string
 	if value == nil {
-		return key
+		return ""
 	}
 
-	switch value.(type) {
+	switch v := value.(type) {
 	case float64:
-		ft := value.(float64)
-		key = strconv.FormatFloat(ft, 'f', -1, 64)
+		return strconv.FormatFloat(v, 'f', -1, 64)
 	case float32:
-		ft := value.(float32)
-		key = strconv.FormatFloat(float64(ft), 'f', -1, 64)
+		return strconv.FormatFloat(float64(v), 'f', -1, 64)
 	case int:
-		it := value.(int)
-		key = strconv.Itoa(it)
+		return strconv.Itoa(v)
 	case uint:
-		it := value.(uint)
-		key = strconv.Itoa(int(it))
+		return strconv.Itoa(int(v))
 	case int8:
-		it := value.(int8)
-		key = strconv.Itoa(int(it))
+		return strconv.Itoa(int(v))
 	case uint8:
-		it := value.(uint8)
-		key = strconv.Itoa(int(it))
+		return strconv.Itoa(int(v))
 	case int16:
-		it := value.(int16)
-		key = strconv.Itoa(int(it))
+		return strconv.Itoa(int(v))
 	case uint16:
-		it := value.(uint16)
-		key = strconv.Itoa(int(it))
+		return strconv.Itoa(int(v))
 	case int32:
-		it := value.(int32)
-		key = strconv.Itoa(int(it))
+		return strconv.Itoa(int(v))
 	case uint32:
-		it := value.(uint32)
-		key = strconv.Itoa(int(it))
+		return strconv.Itoa(int(v))
 	case int64:
-		it := value.(int64)
-		key = strconv.FormatInt(it, 10)
+		return strconv.FormatInt(v, 10)
 	case uint64:
-		it := value.(uint64)
-		key = strconv.FormatUint(it, 10)
+		return strconv.FormatUint(v, 10)
 	case string:
-		key = value.(string)
+		return v
 	case []byte:
-		key = string(value.([]byte))
+		return string(v)
 	default:
-		newValue, _ := json.Marshal(value)
-		key = string(newValue)
+		newValue, _ := json.Marshal(v)
+		return string(newValue)
 	}
-
-	return key
 }
 
-func GMin[T constraints.Ordered](x, y T) T {
-	if x < y {
-		return x
-	}
-	return y
+// GMin 返回两个可排序值中的较小者（等价于内置 min，保留函数名以兼容旧调用方）。
+func GMin[T cmp.Ordered](x, y T) T {
+	return min(x, y)
 }
 
 // email verify
@@ -341,15 +289,6 @@ func CheckIsMapArray(params any) bool {
 	return reflect.TypeOf(ids[0]).Kind() == reflect.Map
 }
 
-// GoValidatorMap 使用 govalidator 校验 map；自定义规则已在包 init() 中一次性注册，避免并发写全局表。
-func GoValidatorMap(params map[string]any, validRulesMap map[string]any) (bool, error) {
-	result, err := govalidator.ValidateMap(params, validRulesMap)
-	if err != nil {
-		return false, err
-	}
-	return result, nil
-}
-
 func IdsSliceToStr(ids any) string {
 	LIds, ok := ids.([]any)
 	if !ok || len(LIds) == 0 {
@@ -422,7 +361,7 @@ const sysConfigQueryTimeout = 15 * time.Second
 
 // LoadSysConfig 把参数表 db_sys_config 读进 objs（系统参数缓存）：键是 "分组.参数名"，值是参数值。
 // 先在无锁状态下把整张表读完再加锁刷新 objs：中途出错时 objs 保持原样；避免慢查询拖住所有并发调用方。
-func LoadSysConfig(db *sqlx.DB, objs *pnlibs.PnObjects[string, string]) error {
+func LoadSysConfig(db database.Querier, objs *pnlibs.PnObjects[string, string]) error {
 	if db == nil || objs == nil {
 		return errors.New("加载系统参数失败: 参数为空")
 	}
@@ -459,53 +398,76 @@ func LoadSysConfig(db *sqlx.DB, objs *pnlibs.PnObjects[string, string]) error {
 }
 
 // GetSysConfig 把参数表 db_sys_config 读进 confmaps：键是 "分组.参数名"，值是参数值。
-// 使用带超时的 QueryxContext 并加 LIMIT 10000 保护，避免慢查询或异常大表拖垮内存。
-func GetSysConfig(db *sqlx.DB, confmaps map[string]string) error {
+// 使用显式列名查询（杜绝 SELECT *）、带超时保护并加 LIMIT 10000 上限，避免慢查询或异常大表拖垮内存。
+func GetSysConfig(db database.Querier, confmaps map[string]string) error {
 	if db == nil {
 		return errors.New("数据库连接未初始化")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), sysConfigQueryTimeout)
 	defer cancel()
 
-	strSQL := "select * from db_sys_config order by sort, config_id asc limit 10000"
-	dbRows, err := db.QueryxContext(ctx, strSQL)
+	rows, err := database.Select[models.SysConfig](ctx, db,
+		"SELECT config_id, sort, key, value, remark, patrn, expansion FROM db_sys_config ORDER BY sort, config_id ASC LIMIT 10000")
 	if err != nil {
 		return err
 	}
-	defer dbRows.Close()
-	for dbRows.Next() {
-		v := models.SysConfig{}
-		err = dbRows.StructScan(&v) // dbRows.MapScan(mn),直接扫描到map值不受控制
-		if err != nil {
-			log.Errorln(err)
-			return err
-		}
+	for _, v := range rows {
 		sKey := fmt.Sprintf("%s.%s", v.Sort, v.Key)
 		confmaps[sKey] = v.Value.String
 	}
-	return dbRows.Err() // 读到一半断开时 Next 只是返回 false，错误在这里；不查的话半张表会被当成整张表
+	return nil
 }
 
-// NamedCount 执行命名参数的 COUNT(*) 查询并返回总行数，内部完成绑定、扫描与连接释放，
-// 替代重复手写 NamedQuery + SliceScan + 裸类型断言的脆弱写法。
-func NamedCount(ctx context.Context, db *sqlx.DB, query string, params any) (int64, error) {
+// localSysConfigReloadSeq 标记本节点刚发起的集群配置重载广播，供订阅回调跳过自身回环，避免重复查库。
+var localSysConfigReloadSeq atomic.Uint64
+
+// BroadcastSysConfigReload 通知集群内其他节点重新加载系统参数表 db_sys_config（本节点已在调用前同步 LoadSysConfig）。
+func BroadcastSysConfigReload(ctx context.Context) {
+	tag := strconv.FormatUint(localSysConfigReloadSeq.Add(1), 10)
+	_ = clustersync.PublishDefault(ctx, clustersync.Event{
+		Topic: clustersync.TopicConfigReload,
+		Keys:  []string{tag},
+	})
+}
+
+// SubscribeSysConfigReload 将指定应用容器的 SysConfigCache 接入集群同步总线：
+// 收到远端节点的配置变更广播或传输通道重连事件时，自动从主库重载最新参数到内存。
+func SubscribeSysConfigReload(app *core.App) func() {
+	if app == nil {
+		app = core.GConfig
+	}
+	return clustersync.SubscribeDefault(func(ev clustersync.Event) {
+		if ev.Topic != clustersync.TopicConfigReload && ev.Topic != clustersync.TopicReconnect {
+			return
+		}
+		if ev.Topic == clustersync.TopicConfigReload && len(ev.Keys) == 1 {
+			if ev.Keys[0] == strconv.FormatUint(localSysConfigReloadSeq.Load(), 10) {
+				return
+			}
+		}
+		db := app.MainPool()
+		if db == nil || app.SysConfigCache == nil {
+			return
+		}
+		if err := LoadSysConfig(db, app.SysConfigCache); err != nil {
+			log.Warnf("响应集群配置变更广播重载 SysConfigCache 失败: %v", err)
+		}
+	})
+}
+
+// NamedCount 执行命名参数（@name，配合 pgx.NamedArgs）的 COUNT(*) 查询并返回总行数。
+func NamedCount(ctx context.Context, db database.Querier, query string, params map[string]any) (int64, error) {
 	if db == nil {
 		return 0, errors.New("数据库连接未初始化")
 	}
-	boundSQL, args, err := sqlx.Named(query, params)
-	if err != nil {
-		return 0, err
+	if len(params) == 0 {
+		return database.GetScalar[int64](ctx, db, query)
 	}
-	boundSQL = db.Rebind(boundSQL)
-	var total int64
-	if err := db.GetContext(ctx, &total, boundSQL, args...); err != nil {
-		return 0, err
-	}
-	return total, nil
+	return database.GetScalar[int64](ctx, db, query, pgx.NamedArgs(params))
 }
 
 // JsonbParam 把一段 JSON 变成可以传给 jsonb 列的 SQL 参数：空的发 NULL，其余转成 string。
-// pgx/v5 已原生支持 []byte/json.RawMessage 写入 jsonb，保留本助手用于统一将空切片归一化为 SQL NULL 并保持与各类 sql 驱动一致。
+// pgx/v5 原生支持 []byte/json.RawMessage 写入 jsonb，保留本助手用于统一将空切片归一化为 SQL NULL。
 func JsonbParam(raw []byte) any {
 	if len(raw) == 0 {
 		return nil
@@ -513,7 +475,7 @@ func JsonbParam(raw []byte) any {
 	return string(raw)
 }
 
-// buildSafeInsertSQL 校验表名与全部列名标识符，构造确定列顺序的参数化 INSERT 语句。
+// buildSafeInsertSQL 校验表名与全部列名标识符，构造确定列顺序的原生 pgx 命名参数（@col）INSERT 语句。
 func buildSafeInsertSQL(tableName string, idField string, params map[string]any) (string, error) {
 	if len(params) == 0 {
 		return "", errors.New("插入参数不能为空")
@@ -531,7 +493,7 @@ func buildSafeInsertSQL(tableName string, idField string, params map[string]any)
 			return "", err
 		}
 		cols = append(cols, qk)
-		vals = append(vals, ":"+k)
+		vals = append(vals, "@"+k)
 	}
 	sqlStr := fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s)", quotedTable, strings.Join(cols, ", "), strings.Join(vals, ", "))
 	if idField != "" {
@@ -545,22 +507,21 @@ func buildSafeInsertSQL(tableName string, idField string, params map[string]any)
 }
 
 // DbInsert 安全执行通用 INSERT：所有表名与列名均经过 QuoteIdent 校验，拒绝非法标识符与空参数。
-func DbInsert(db *sqlx.DB, tableName string, params map[string]any) (sql.Result, error) {
+func DbInsert(db database.Querier, tableName string, params map[string]any) (pgconn.CommandTag, error) {
 	if db == nil {
-		return nil, errors.New("数据库连接未初始化")
+		return pgconn.CommandTag{}, errors.New("数据库连接未初始化")
 	}
 	strSQL, err := buildSafeInsertSQL(tableName, "", params)
 	if err != nil {
-		return nil, err
+		return pgconn.CommandTag{}, err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), sysConfigQueryTimeout)
 	defer cancel()
-	return db.NamedExecContext(ctx, strSQL, params)
+	return db.Exec(ctx, strSQL, pgx.NamedArgs(params))
 }
 
-// DbInsertReturnID 插入记录并返回原始结果集；调用方必须 defer rows.Close() 并检查 rows.Err()。
-// 注意：返回的 *sqlx.Rows 需由调用方在函数返回后继续迭代，因此此处不提前取消上下文，避免结果集被异步关闭。
-func DbInsertReturnID(db *sqlx.DB, tableName string, idField string, params map[string]any) (*sqlx.Rows, error) {
+// DbInsertReturnID 插入记录并返回结果集；调用方必须 defer rows.Close() 并检查 rows.Err()。
+func DbInsertReturnID(db database.Querier, tableName string, idField string, params map[string]any) (pgx.Rows, error) {
 	if db == nil {
 		return nil, errors.New("数据库连接未初始化")
 	}
@@ -571,25 +532,25 @@ func DbInsertReturnID(db *sqlx.DB, tableName string, idField string, params map[
 	if err != nil {
 		return nil, err
 	}
-	return db.NamedQuery(strSQL, params)
+	return db.Query(context.Background(), strSQL, pgx.NamedArgs(params))
 }
 
 // DbUpdate 安全执行通用等值条件 UPDATE：
 //   - 表名、data 键与 condition 键均为纯列名，强制经 QuoteIdent 校验，拒绝空 data 或空 condition（防全表误更新）；
 //   - 所有值走 $1..$n 位置参数，杜绝 SQL 注入。
-func DbUpdate(db *sqlx.DB, tableName string, data map[string]any, condition map[string]any) (sql.Result, error) {
+func DbUpdate(db database.Querier, tableName string, data map[string]any, condition map[string]any) (pgconn.CommandTag, error) {
 	if db == nil {
-		return nil, errors.New("数据库连接未初始化")
+		return pgconn.CommandTag{}, errors.New("数据库连接未初始化")
 	}
 	if len(data) == 0 {
-		return nil, errors.New("更新字段不能为空")
+		return pgconn.CommandTag{}, errors.New("更新字段不能为空")
 	}
 	if len(condition) == 0 {
-		return nil, errors.New("更新条件不能为空，禁止无条件全表更新")
+		return pgconn.CommandTag{}, errors.New("更新条件不能为空，禁止无条件全表更新")
 	}
 	quotedTable, err := QuoteIdent(tableName)
 	if err != nil {
-		return nil, err
+		return pgconn.CommandTag{}, err
 	}
 	binding := make([]any, 0, len(data)+len(condition))
 	p := 1
@@ -599,7 +560,7 @@ func DbUpdate(db *sqlx.DB, tableName string, data map[string]any, condition map[
 	for _, k := range dataKeys {
 		qk, err := QuoteIdent(k)
 		if err != nil {
-			return nil, err
+			return pgconn.CommandTag{}, err
 		}
 		setParts = append(setParts, fmt.Sprintf("%s=$%d", qk, p))
 		binding = append(binding, data[k])
@@ -611,7 +572,7 @@ func DbUpdate(db *sqlx.DB, tableName string, data map[string]any, condition map[
 	for _, k := range condKeys {
 		qk, err := QuoteIdent(k)
 		if err != nil {
-			return nil, err
+			return pgconn.CommandTag{}, err
 		}
 		condParts = append(condParts, fmt.Sprintf("%s=$%d", qk, p))
 		binding = append(binding, condition[k])
@@ -621,7 +582,7 @@ func DbUpdate(db *sqlx.DB, tableName string, data map[string]any, condition map[
 	strSQL := fmt.Sprintf("UPDATE %s SET %s WHERE %s", quotedTable, strings.Join(setParts, ", "), strings.Join(condParts, " AND "))
 	ctx, cancel := context.WithTimeout(context.Background(), sysConfigQueryTimeout)
 	defer cancel()
-	return db.ExecContext(ctx, strSQL, binding...)
+	return db.Exec(ctx, strSQL, binding...)
 }
 
 var ValidatorInstance = validator.New()
@@ -641,21 +602,4 @@ func ValidatorConvertErr(err error, msgMapping map[string]string) error {
 		}
 	}
 	return err
-}
-
-func init() {
-	govalidator.SetNilPtrAllowedByRequired(true)
-	govalidator.TagMap["cnmobile"] = VerifyMobileFormat
-	govalidator.CustomTypeTagMap.Set("numeric64", func(i any, _ any) bool {
-		if i == nil {
-			return false
-		}
-		return reflect.TypeOf(i).Kind() == reflect.Float64
-	})
-	govalidator.CustomTypeTagMap.Set("IsSlice", func(i any, _ any) bool {
-		if i == nil {
-			return false
-		}
-		return reflect.TypeOf(i).Kind() == reflect.Slice
-	})
 }

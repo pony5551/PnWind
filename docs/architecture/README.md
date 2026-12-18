@@ -42,23 +42,26 @@ flowchart TB
         ModExt["外部业务模块 (如 examples/ext-demo/todo · 经 go get 装配)"]
     end
 
-    subgraph SysCore["平台业务约定层 (syscore/)"]
-        Routers["syscore/routers (注册 · AllowGet · LoginOnly · WithPermPrefix · act 分发)"]
-        AuthMW["syscore/middleware (JWT · 令牌表节流 · menu_cache 30s · 通道隔离)"]
-        AuthSvc["syscore/service/authservice (LDAP · OIDC · TOTP · 受信浏览器 · 限流守卫)"]
+    subgraph SysCore["平台业务约定层 (syscore/ · 严禁反向引用 sys*)"]
+        Models["syscore/models (平台共享身份/令牌/菜单/配置契约)"]
+        Sess["syscore/session (Principal L1 TypedCache · Singleflight · 20s UNNEST 异步刷新)"]
+        Routers["syscore/routers (每 App 独立注册 · AllowGet · LoginOnly · WithPermPrefix · act 分发)"]
+        AuthMW["syscore/middleware (JWT · SessionStore 零DB热路径 · menu_cache 30s · 通道隔离)"]
+        AuthSvc["syscore/service/authservice (authservice.Module · LDAP · OIDC · TOTP · 受信浏览器 · 限流守卫)"]
         Hooks["syscore/hooks (强类型多播事件总线)"]
         Settings["syscore/settings (Schema 分组配置注册中心)"]
-        WSHub["syscore/PnWebSocket (单一 Hub · 踢线码 4001)"]
+        WSHub["syscore/PnWebSocket (单一 Hub · 订阅 hooks/ClusterSync · 踢线码 4001)"]
         LogOpt["syscore/logutils (脱敏 · 有界异步批量写审计日志)"]
         Utils["syscore/utils (ErrorHandler · 双轨口令 · RBAC · DataScope · QueryPage)"]
     end
 
     subgraph Core["纯基础设施内核层 (core/ · 零业务感知)"]
         AppBoot["core (App/SysConfig · Module · RegisterExt · Boot · 绝对无超时退出)"]
-        PnCtx["core/pncontext + validation (PnContext · Bind · RespOK/RespErr · Tx)"]
-        DBPool["core/database (PostgreSQL pgx/v5 + ClickHouse · Array/QuoteIdent)"]
+        PnCtx["core/pncontext + validation (PnContext · Bind · RespOK/RespErr · Tx · 无锁主库快照)"]
+        DBPool["core/database (Manager · 原生 pgx/v5/pgxpool + ClickHouse · Select/Get/Tx/ExecBatch)"]
         Migrate["core/pnmigrate (db_sys_migrations · 咨询锁 · SHA-256 校验)"]
-        Cache["core/cache (Store 接口 · 有界 MemoryStore · 可换 Redis)"]
+        Cache["core/cache (16 分片 MemoryStore · Singleflight · TypedCache · 可换 Redis)"]
+        CSync["core/clustersync (三模式总线: LocalBus / PG LISTEN-NOTIFY / 可插拔 Redis)"]
         Tasks["core/pntask + pnpartmgr + pnlogrus + pnlibs (任务 · 分区 · 日志 · PnObjects)"]
     end
 
@@ -134,7 +137,7 @@ flowchart LR
     MethodChk -->|"非 AllowGet 的 GET"| M405["405 Method Not Allowed (Allow: POST)"]
     MethodChk -->|"允许"| AuthChk{"需鉴权?"}
     AuthChk -->|"公开页"| Dispatch["SysRouter 分发 Page_act / PageMain"]
-    AuthChk -->|"需鉴权"| AuthMW["IsAuthenticated: JWT -> 令牌表 -> 菜单缓存 -> 通道隔离 -> RBAC -> 审计 defer"]
+    AuthChk -->|"需鉴权"| AuthMW["NewAuth(app): JWT -> SessionStore L1/L2 -> 异步 Touch -> menu_cache -> 通道隔离 -> O(1) PermMap -> 审计 defer"]
     AuthMW -->|"失败"| AuthErr["401 (-10010/-10009) 或 200 (-30001/-30002)"]
     AuthMW -->|"通过"| Dispatch
     Dispatch --> Bind["pnctx.Bind 强类型参数校验"]
@@ -151,9 +154,10 @@ flowchart LR
 | `main.go` | 独立运行装配清单（配置、模块、DB、迁移 CLI、分区、插件、中间件、路由、`app.Run`） | [01](01-内核与装配生命周期.md) |
 | `core/` | 应用容器 `App`/`SysConfig`、`Module` 生命周期、泛型 `Ext`、`Boot` 与绝对无超时退出、代理与基础中间件 | [01](01-内核与装配生命周期.md) · [`CORE.md`](../../core/CORE.md) |
 | `core/pncontext/`、`core/validation/` | 请求上下文 `PnContext`（`Bind`/`RespOK`/`RespErr`/`Tx`/`DBContext`）与结构体标签校验 | [01](01-内核与装配生命周期.md) |
-| `core/database/`、`core/pnmigrate/`、`core/cache/` | PostgreSQL（`pgx/v5/stdlib`）与 ClickHouse 连接池、命名空间 SQL 迁移器、可插拔键值缓存 | [01](01-内核与装配生命周期.md) |
-| `core/pntask/`、`core/pnpartmgr/`、`core/pnlogrus/`、`core/pnlibs/`、`core/pnamqp/` | 定时与常驻任务调度、按月分区表管理、日志、并发容器 `PnObjects`/雪花 ID/`ExitWatch`、AMQP 客户端 | [01](01-内核与装配生命周期.md) |
-| `syscore/routers/`、`syscore/middleware/` | 路由池注册、方法白名单、`LoginOnly`/`WithPermPrefix`/`RegisteredPages`、JWT 鉴权、30s 菜单权限快照缓存 | [02](02-认证鉴权与安全链路.md) |
+| `core/database/`、`core/pnmigrate/`、`core/cache/`、`core/clustersync/` | 多库 `Manager`（原生 `pgx/v5/pgxpool` 与独立 ClickHouse `*sql.DB`）、泛型查询/事务/管道批处理原语、命名空间 SQL 迁移器、16 分片有界缓存与 `TypedCache`、三模式集群同步总线 | [01](01-内核与装配生命周期.md) |
+| `core/pntask/`、`core/pnpartmgr/`、`core/pnlogrus/`、`core/pnlibs/` | 定时与常驻任务调度、按月分区表管理、日志、并发容器 `PnObjects`/雪花 ID/`ExitWatch` | [01](01-内核与装配生命周期.md) |
+| `syscore/models/`、`syscore/session/`、`arch_test.go` | 平台共享数据契约、统一只读会话缓存（L1 `TypedCache` + `Singleflight` + 20s `UNNEST` 批量刷活 + 集群吊销）与 AST 架构分层门禁 | [02](02-认证鉴权与安全链路.md) |
+| `syscore/routers/`、`syscore/middleware/` | 每 App 隔离路由注册、方法白名单、`LoginOnly`/`WithPermPrefix`/`RegisteredPages`、JWT 鉴权、30s 菜单权限快照缓存（集群联动失效） | [02](02-认证鉴权与安全链路.md) |
 | `syscore/service/authservice/`、`syscore/PnWebSocket/` | LDAP/OIDC 认证、TOTP、受信浏览器、双端独立限流守卫、`/ws` 单一 Hub 与 `4001` 实时踢线 | [02](02-认证鉴权与安全链路.md) |
 | `syscore/hooks/`、`syscore/settings/`、`syscore/logutils/`、`syscore/utils/` | 多播事件总线、Schema 分组配置中心、脱敏异步批量审计日志、双轨口令/RBAC/`DataScope`/泛型分页 `QueryPage[T]` | [02](02-认证鉴权与安全链路.md) · [03](03-系统管理模块与数据模型.md) |
 | `sysauth/`、`sysuser/`、`sysmgr/` | 三大内置业务模块（均导出标准 `Module()`，详见各分册） | [02](02-认证鉴权与安全链路.md) · [03](03-系统管理模块与数据模型.md) |

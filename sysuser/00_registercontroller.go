@@ -11,6 +11,8 @@ type userModule struct {
 	poolName string
 }
 
+var _ core.Initializer = (*userModule)(nil)
+
 // Module 返回普通用户端模块（默认注册到 "web" 路由池）。
 func Module(poolName ...string) core.Module {
 	pool := "web"

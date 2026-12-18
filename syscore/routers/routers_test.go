@@ -6,12 +6,11 @@ import (
 
 	"github.com/pony5551/PnWind/core"
 	"github.com/pony5551/PnWind/core/controller"
-	"github.com/pony5551/PnWind/core/database"
 	"github.com/pony5551/PnWind/core/pncontext"
 	"github.com/pony5551/PnWind/core/router"
 
 	"github.com/gofiber/fiber/v3"
-	"github.com/jmoiron/sqlx"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type testSampleCont struct {
@@ -47,11 +46,11 @@ func TestRegisterControllerBaseNameCollisionPanics(t *testing.T) {
 // 以及 GET /web/ 路由索引页在 Debug=false 时隐藏、Debug=true 时开放。
 func TestSysRouterPostOnlyAndAllowGetAndDebugIndex(t *testing.T) {
 	prevDebug := core.GConfig.Debug
-	// WithPnContext 需要从 GConfig.DbPool 取出 db1 句柄；注入占位连接并在结束时清理，不触发真实连库
-	core.GConfig.DbPool.Store("db1", &database.DBConn{DB: &sqlx.DB{}})
+	// WithPnContext 需要从 GConfig.DB 取出 db1 连接池；注入占位池并在结束时清理，不触发真实连库
+	core.GConfig.DB.RegisterPG("db1", &pgxpool.Pool{})
 	t.Cleanup(func() {
 		core.GConfig.Debug = prevDebug
-		core.GConfig.DbPool.Delete("db1")
+		core.GConfig.DB.UnregisterPG("db1")
 	})
 
 	cfg := core.NewSysConfig()
@@ -128,7 +127,8 @@ func TestWithPermPrefixResolvesCollisionAndMetadata(t *testing.T) {
 		WithMeta("业务模块", "明细页"),
 	)
 
-	if p1.PermKey("del") != "m_item:del" || !p1.IsLoginOnly("getinfo") || p1.IsLoginOnly("del") || !p1.IsAuditAct("del") {
+	if p1.PermKey("del") != "m_item:del" || p1.PermKey("DEL") != "m_item:DEL" ||
+		!p1.IsLoginOnly("getinfo") || p1.IsLoginOnly("GETINFO") || p1.IsLoginOnly("del") || !p1.IsAuditAct("del") {
 		t.Fatalf("p1 元数据不符合预期: prefix=%s", p1.EffectivePermPrefix())
 	}
 	if p2.PermKey("del") != "m_modb_item:del" || p2.MenuClass != 1 || p2.Title != "明细页" {

@@ -1,6 +1,14 @@
-<!-- PnAuthBtn：按钮级权限守卫与可选二次确认原语（兼容 KeepAlive，初始化期捕获权限状态） -->
+<!-- PnAuthBtn：按钮级权限守卫与可选二次确认原语（兼容 KeepAlive，支持从 PnCrudPage 注入页面级权限快照或初始化期独立捕获） -->
+<script lang="ts">
+import type { InjectionKey } from "vue";
+
+/** 页面级按钮权限快照注入键：由 PnCrudPage 在 setup 阶段捕获并提供，避免 KeepAlive 切页后异步渲染的表格行读错当前路由权限 */
+export const PN_PAGE_AUTHS_KEY: InjectionKey<readonly string[]> =
+  Symbol("pn-page-auths");
+</script>
+
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, inject } from "vue";
 import { hasAuth } from "@/router/utils";
 import { useUserStoreHook } from "@/store/modules/user";
 
@@ -32,9 +40,16 @@ const emit = defineEmits<{
   (e: "confirm"): void;
 }>();
 
-// 在 setup 阶段一次性捕获菜单按钮权限，防止 KeepAlive 切页时读取到其他路由的 meta.auths
+// 优先读取父级 PnCrudPage 在页面 setup 阶段固化的按钮权限快照；独立使用时在当前 setup 阶段一次性捕获
+const injectedPageAuths = inject(PN_PAGE_AUTHS_KEY, null);
 const initialPermAllowed = (() => {
   if (!props.perm) return true;
+  if (injectedPageAuths !== null) {
+    if (Array.isArray(props.perm)) {
+      return props.perm.some(p => injectedPageAuths.includes(p));
+    }
+    return injectedPageAuths.includes(props.perm);
+  }
   if (Array.isArray(props.perm)) {
     return props.perm.some(p => hasAuth(p));
   }

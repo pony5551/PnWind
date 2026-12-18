@@ -1,13 +1,14 @@
 package sysauth
 
 import (
+	"context"
 	"crypto/subtle"
-	"database/sql"
+	"encoding/json"
 	"errors"
 	"strings"
-	"sync"
 	"time"
 
+	"github.com/pony5551/PnWind/core/cache"
 	"github.com/pony5551/PnWind/core/controller"
 	"github.com/pony5551/PnWind/core/database"
 	"github.com/pony5551/PnWind/core/pncontext"
@@ -17,6 +18,7 @@ import (
 	"github.com/pony5551/PnWind/syscore/logutils"
 	"github.com/pony5551/PnWind/syscore/middleware"
 	"github.com/pony5551/PnWind/syscore/service/authservice"
+	"github.com/pony5551/PnWind/syscore/session"
 	"github.com/pony5551/PnWind/syscore/utils"
 	sysmodels "github.com/pony5551/PnWind/sysmgr/models"
 
@@ -144,8 +146,7 @@ func (c *UserAuthCont) Page_Login(pnctx *pncontext.PnContext) error {
 	// 2. 查本地账号：已删除用户(deleted_at不为空)与外部账号(auth_src<>'')不允许本地口令登录；
 	// 严格排除空串 phone/email 匹配，并 LIMIT 2 拒绝多本地账号共享同一手机号/邮箱产生的身份歧义；
 	// 过滤 auth_src = '' 同时避免外部账号同名/同邮箱挤占本地账号登录，也不暴露该标识是否为外部账号。
-	var users []SysAdmin
-	err := db.SelectContext(ctx, &users, "select "+adminCols+` from db_sys_admin
+	users, err := database.Select[SysAdmin](ctx, db, "select "+adminCols+` from db_sys_admin
 		where deleted_at is null
 		  and auth_src = ''
 		  and (
@@ -206,7 +207,7 @@ func (c *UserAuthCont) Page_Login(pnctx *pncontext.PnContext) error {
 	// 存量摘要在登录核对通过后立即原地升级（plain 模式升级为 Argon2id，兼容模式升级为 bcrypt）
 	if needUpgrade {
 		if upgraded, herr := utils.HashPasswordForMode(uLogindata.Password, pwdMode); herr == nil {
-			if _, uerr := db.ExecContext(ctx, "UPDATE db_sys_admin SET password=$1 WHERE user_id=$2", upgraded, user.UserId); uerr != nil {
+			if _, uerr := db.Exec(ctx, "UPDATE db_sys_admin SET password=$1 WHERE user_id=$2", upgraded, user.UserId); uerr != nil {
 				log.Warnf("原地升级管理员登录密码摘要失败 user_id=%s: %v", user.UserId, uerr)
 			} else {
 				user.Password = upgraded
@@ -235,7 +236,7 @@ func (c *UserAuthCont) Page_Login(pnctx *pncontext.PnContext) error {
 		}
 		if needUpgrade2 && separatePwd2 {
 			if upgraded2, herr := utils.HashPasswordForMode(uLogindata.Password2, pwdMode); herr == nil {
-				if _, uerr := db.ExecContext(ctx, "UPDATE db_sys_admin SET password2=$1 WHERE user_id=$2", upgraded2, user.UserId); uerr != nil {
+				if _, uerr := db.Exec(ctx, "UPDATE db_sys_admin SET password2=$1 WHERE user_id=$2", upgraded2, user.UserId); uerr != nil {
 					log.Warnf("原地升级管理员二次密码摘要失败 user_id=%s: %v", user.UserId, uerr)
 				}
 			}
@@ -304,9 +305,8 @@ func (c *UserAuthCont) signIn(pnctx *pncontext.PnContext, ip string, user *SysAd
 		writeAuthAudit(pnctx, sysmodels.UserTypeAdmin, user.UserId, "login", "管理员登录[无有效角色]", ip)
 		return nil, utils.Resp_code_loginFail10005
 	}
-	var roleMenuSets []database.StringArray
 	// 停用的角色(status不是1)不给权限
-	err := db.SelectContext(ctx, &roleMenuSets, "select menuset from db_sys_role where code = any($1) and status = 1 order by id", user.Roles)
+	roleMenuSets, err := database.SelectScalar[database.StringArray](ctx, db, "select menuset from db_sys_role where code = any($1) and status = 1 order by id", user.Roles)
 	if err != nil {
 		log.Errorln("登录查询角色权限失败:", err)
 		return nil, utils.Resp_code_loginFail10005
@@ -356,7 +356,7 @@ func (c *UserAuthCont) signIn(pnctx *pncontext.PnContext, ip string, user *SysAd
 	// 更新登录:令牌这时已经登记好了(别处的登录也可能已经被换掉),这一步只是给页面看的,出错只记日志,不让这次登录失败。
 	// 不然会出现"原来的人被踢了、新的人也没登上",或者留下一行谁都没拿到的令牌、下次登录平白要二次密码
 	strSQL := "update db_sys_admin set last_login_ip=$1,last_login_at=$2 where user_id=$3"
-	if _, err = db.ExecContext(ctx, strSQL, ip, time.Now(), user.UserId); err != nil {
+	if _, err = db.Exec(ctx, strSQL, ip, time.Now(), user.UserId); err != nil {
 		log.Println(err)
 	}
 
@@ -479,7 +479,7 @@ func (c *UserAuthCont) Page_OidcCallback(pnctx *pncontext.PnContext) error {
 		return oidcBack(pnctx, "oidc_error", "login_failed")
 	}
 	ticket := authservice.RandToken(32)
-	if !oidcTickets.put(ticket, data, oidcTicketLife) {
+	if !putOidcTicket(pnctx.Ctx.Context(), ticket, data, oidcTicketLife) {
 		return oidcBack(pnctx, "oidc_error", "busy")
 	}
 	oidcCookie(pnctx, oidcTicketCookie, authservice.TrustedHash(ticket), oidcTicketLife)
@@ -497,7 +497,7 @@ func (c *UserAuthCont) Page_OidcTicket(pnctx *pncontext.PnContext) error {
 	if err := pnctx.Bind(&form); err != nil {
 		return err
 	}
-	data, ok := oidcTickets.take(form.Ticket) // 对不上 cookie 的票也取走作废：带票的地址落到别的浏览器里，这张票就不能再用
+	data, ok := takeOidcTicket(pnctx.Ctx.Context(), form.Ticket) // 对不上 cookie 的票也取走作废：带票的地址落到别的浏览器里，这张票就不能再用
 	bound := boundHash != "" && subtle.ConstantTimeCompare([]byte(boundHash), []byte(authservice.TrustedHash(form.Ticket))) == 1
 	if !authservice.OidcConf.Enabled || form.Ticket == "" || !ok || !bound {
 		return pnctx.RespErr(utils.Resp_code_loginFail10038, utils.RespCodeEnum(utils.Resp_code_loginFail10038).CodeParse())
@@ -517,18 +517,20 @@ func (c *UserAuthCont) Page_Logout(pnctx *pncontext.PnContext) error {
 	if payload, err := middleware.ParseJWT(middleware.TokenFromRequest(pnctx.Ctx), true); err == nil && payload.ID != "" && pnctx.DB != nil {
 		ctx, cancel := pnctx.DBContext()
 		defer cancel()
-		var userType int16
-		delErr := pnctx.DB.GetContext(ctx, &userType, "delete from db_sys_tokenlist where token_id=$1 returning user_type", payload.ID)
-		if delErr != nil && !errors.Is(delErr, sql.ErrNoRows) {
+		userType, delErr := database.GetScalar[int16](ctx, pnctx.DB, "delete from db_sys_tokenlist where token_id=$1 returning user_type", payload.ID)
+		if delErr != nil && !database.IsNoRows(delErr) {
 			log.Println(delErr)
 		}
+		// 无论库中行是否已被删，立即从 L1/L2 与集群缓存摘除该 token_id，杜绝退出后窗口期残留放行
+		session.Default().InvalidateTokens(ctx, payload.ID)
 		if payload.UserId != "" {
 			if delErr == nil && userType == sysmodels.UserTypeAdmin {
 				utils.NotifyKickUsers([]string{payload.UserId})
 				writeAuthAudit(pnctx, sysmodels.UserTypeAdmin, payload.UserId, "logout", "管理员退出登录[成功]", strings.Clone(pnctx.IP()))
 			} else if delErr == nil && userType == sysmodels.UserTypeUser {
+				hooks.Default.EmitSessionRevoked(hooks.SessionRevokedEvent{UserIDs: []string{payload.UserId}, Reason: "user_logout"})
 				writeAuthAudit(pnctx, sysmodels.UserTypeUser, payload.UserId, "logout", "用户退出登录[成功]", strings.Clone(pnctx.IP()))
-			} else if errors.Is(delErr, sql.ErrNoRows) {
+			} else if database.IsNoRows(delErr) {
 				// 令牌行已过期或已删，仅记录退出审计日志
 				writeAuthAudit(pnctx, sysmodels.UserTypeAdmin, payload.UserId, "logout", "退出登录[令牌已失效]", strings.Clone(pnctx.IP()))
 			}
@@ -544,12 +546,55 @@ func (c *UserAuthCont) Page_Logout(pnctx *pncontext.PnContext) error {
 // -------------------------------------------------------------------------
 
 const (
-	oidcTicketLife   = 60 * time.Second // 回到登录页、前端拿票换登录结果，最多这么久
-	oidcStateCookie  = "oidc_state"     // 签过名的 state、nonce、过期时刻（authservice.OidcStart 给的），服务端不存
-	oidcTicketCookie = "oidc_ticket"    // 票的 sha256：把票绑在走完这次登录的浏览器上
+	oidcTicketLife        = 60 * time.Second      // 回到登录页、前端拿票换登录结果，最多这么久
+	oidcStateCookie       = "oidc_state"          // 签过名的 state、nonce、过期时刻（authservice.OidcStart 给的），服务端不存
+	oidcTicketCookie      = "oidc_ticket"         // 票的 sha256：把票绑在走完这次登录的浏览器上
+	oidcTicketCachePrefix = "pnwind:oidc:ticket:" // 统一落入 core/cache，外接 Redis 后天然支持多节点无粘性 OIDC 登录
 )
 
-var oidcTickets onceStore[fiber.Map] // 票 → 回给前端的登录结果（和 login 的 data 一样）
+// putOidcTicket 将 OIDC 一次性换取票据写入平台缓存（单机为有界分片 MemoryStore，多活为 Redis Store）。
+func putOidcTicket(ctx context.Context, ticket string, data fiber.Map, ttl time.Duration) bool {
+	if ticket == "" {
+		return false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return cache.SetJSON(ctx, cache.Default(), oidcTicketCachePrefix+ticket, data, ttl) == nil
+}
+
+// takeOidcTicket 原子消费 OIDC 一次性票据：优先调用 cache.AtomicPopStore.GetAndDelete 杜绝并发重放，
+// 非原子存储回退为 Get + Delete；票据不存在、已过期或解码失败均返回 false。
+func takeOidcTicket(ctx context.Context, ticket string) (fiber.Map, bool) {
+	if ticket == "" {
+		return nil, false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	key := oidcTicketCachePrefix + ticket
+	store := cache.Default()
+	var (
+		raw []byte
+		ok  bool
+	)
+	if pop, supportsPop := store.(cache.AtomicPopStore); supportsPop {
+		raw, ok = pop.GetAndDelete(ctx, key)
+	} else {
+		raw, ok = store.Get(ctx, key)
+		if ok {
+			store.Delete(ctx, key)
+		}
+	}
+	if !ok || len(raw) == 0 {
+		return nil, false
+	}
+	var out fiber.Map
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, false
+	}
+	return out, true
+}
 
 // oidcCookie 种 OIDC 登录用的 cookie（oidc_state、oidc_ticket），life 之后过期。
 // 只在登录页的路径下带、页面的脚本读不到、走 HTTPS 时只在 HTTPS 上传；
@@ -569,69 +614,6 @@ func oidcCookie(pnctx *pncontext.PnContext, name, value string, life time.Durati
 // oidcCookieClear 删掉 oidcCookie 种的 cookie
 func oidcCookieClear(pnctx *pncontext.PnContext, name string) {
 	pnctx.Cookie(&fiber.Cookie{Name: name, Path: authCookiePath, Expires: time.Unix(0, 0), HTTPOnly: true, Secure: secureCookie(pnctx)})
-}
-
-// onceStore 进程内存里的一次性小表（OIDC 的票）：放进去的值过了期限、或者被取走一次就没了。
-// 按最小间隔节流全表过期清扫并在达到容量上限时强制清扫，避免高并发下每次读写都在全局锁内 O(N) 扫描。
-type onceStore[V any] struct {
-	mu        sync.Mutex
-	m         map[string]onceItem[V]
-	lastSweep time.Time
-}
-
-type onceItem[V any] struct {
-	v       V
-	expires time.Time
-}
-
-const (
-	onceStoreMax          = 10000
-	onceStoreSweepMinWait = time.Minute
-)
-
-// put 放进去，life 之后过期；表满了返回 false
-func (s *onceStore[V]) put(key string, v V, life time.Duration) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := time.Now()
-	s.maybeSweep(now, len(s.m) >= onceStoreMax)
-	if len(s.m) >= onceStoreMax {
-		return false
-	}
-	if s.m == nil {
-		s.m = map[string]onceItem[V]{}
-	}
-	s.m[key] = onceItem[V]{v: v, expires: now.Add(life)}
-	return true
-}
-
-// take 取走：有、而且没过期才返回 true；取过就没了。显式核对过期时刻，配合节流清扫保证过期票绝不放行。
-func (s *onceStore[V]) take(key string) (V, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := time.Now()
-	s.maybeSweep(now, false)
-	it, ok := s.m[key]
-	if ok {
-		delete(s.m, key)
-		if !now.Before(it.expires) {
-			var zero V
-			return zero, false
-		}
-	}
-	return it.v, ok
-}
-
-func (s *onceStore[V]) maybeSweep(now time.Time, force bool) {
-	if len(s.m) == 0 || (!force && now.Sub(s.lastSweep) < onceStoreSweepMinWait) {
-		return
-	}
-	for k, it := range s.m {
-		if !now.Before(it.expires) {
-			delete(s.m, k)
-		}
-	}
-	s.lastSweep = now
 }
 
 // -------------------------------------------------------------------------

@@ -40,7 +40,7 @@ func (m *Mapper) DbStructToMap(out map[string]interface{}, v interface{}, tag st
 		return
 	}
 	rv := reflect.ValueOf(v)
-	if rv.Kind() == reflect.Ptr {
+	if rv.Kind() == reflect.Pointer {
 		if rv.IsNil() {
 			return
 		}

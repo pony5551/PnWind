@@ -66,7 +66,7 @@ func ErrorHandler(ctx fiber.Ctx, err error) error {
 // 用法：
 //
 //	dbParams["name"] = escapeLikeParam(params.Name)
-//	strWhere += " AND name LIKE :name ESCAPE '\\'"
+//	strWhere += " AND name LIKE @name ESCAPE '\\'"
 func EscapeLikeParam(s string) string {
 	s = strings.ReplaceAll(s, `\`, `\\`)
 	s = strings.ReplaceAll(s, `%`, `\%`)

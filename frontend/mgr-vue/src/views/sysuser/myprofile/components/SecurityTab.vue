@@ -1,4 +1,4 @@
-<!-- 普通用户个人中心-安全设置：登录密码修改、绑定邮箱（UI）、业务安全项扩展插槽与最近登录安全概览 -->
+<!-- 普通用户个人中心-安全设置：登录密码修改、业务安全项扩展插槽与最近登录安全概览 -->
 <script setup lang="ts">
 import dayjs from "dayjs";
 import { zxcvbn } from "@zxcvbn-ts/core";
@@ -6,7 +6,7 @@ import { ref, reactive, computed } from "vue";
 import { message } from "@/utils/message";
 import type { FormInstance, FormRules } from "element-plus";
 import { deviceDetection, isAllEmpty } from "@pureadmin/utils";
-import EmailChangeDialog from "./EmailChangeDialog.vue";
+import { getSecurityActions } from "@/core/registry";
 import {
   type MyProfileInfo,
   actMyProfilePassword
@@ -21,13 +21,13 @@ const props = defineProps<{
   canPassword: boolean;
 }>();
 
-defineEmits<{
+const emit = defineEmits<{
   (e: "updated"): void;
 }>();
 
 const boundEmail = computed(() => props.profile?.email?.trim() ?? "");
 const boundPhone = computed(() => props.profile?.phone?.trim() ?? "");
-const emailDialogVisible = ref(false);
+const extraSecurityActions = computed(() => getSecurityActions("user"));
 
 /** 基于普通用户真实账户信息计算的动态安全评分（满分 100） */
 const securityScore = computed(() => {
@@ -209,10 +209,19 @@ function onSavePassword() {
     </div>
     <el-divider />
 
-    <!-- 业务安全项扩展插槽（供下游业务模块按需注入资金密码、硬件密钥等） -->
+    <!-- 业务安全项扩展插槽（支持模板 slot 与 registerSecurityAction 动态注册） -->
     <slot name="extra-security" :profile="profile" />
+    <template v-for="item in extraSecurityActions" :key="item.id">
+      <component
+        :is="item.component"
+        :profile="profile"
+        channel="user"
+        @updated="emit('updated')"
+      />
+      <el-divider />
+    </template>
 
-    <!-- 绑定邮箱 -->
+    <!-- 绑定邮箱（底座仅展示已登记状态；换绑等邮件交互由业务模块通过 registerSecurityAction 扩展注入） -->
     <div class="flex items-center flex-wrap gap-3 py-1">
       <div class="flex-1 min-w-50">
         <p class="font-medium text-(--el-text-color-primary)">
@@ -229,19 +238,11 @@ function onSavePassword() {
         <el-text type="info" size="small">
           {{
             boundEmail
-              ? "修改绑定邮箱需先通过旧邮箱验证码校验，再点击新邮箱验证链接完成确认"
-              : "尚未绑定邮箱；绑定需校验当前登录密码并点击新邮箱验证链接完成确认"
+              ? "当前已登记安全邮箱，如需修改请联系管理员维护"
+              : "尚未登记安全邮箱，如需绑定请联系管理员维护"
           }}
         </el-text>
       </div>
-      <el-button
-        v-if="profile"
-        type="primary"
-        plain
-        @click="emailDialogVisible = true"
-      >
-        {{ boundEmail ? "修改" : "绑定" }}
-      </el-button>
     </div>
     <el-divider />
 
@@ -337,12 +338,6 @@ function onSavePassword() {
         </el-button>
       </template>
     </el-dialog>
-
-    <!-- 绑定/修改邮箱分步弹窗 -->
-    <EmailChangeDialog
-      v-model="emailDialogVisible"
-      :current-email="boundEmail"
-    />
   </div>
 </template>
 

@@ -51,7 +51,7 @@ func listClass(pnctx *pncontext.PnContext) (int16, error) {
 // 仅当登录主体满足 token.IsSuperAdmin()（管理员通道且 user_id=superadmin）时，检查 must_change_pwd 并经 message 返回安全提示，
 // 普通管理员与普通用户通道一律不查库且恒返回空串。
 func (c *SysMenusCont) Page_getmainmenu(pnctx *pncontext.PnContext) error {
-	token, _ := pnctx.TokenList.(*models.SysTokenList) // 取主菜单要登录，登录校验放进来的就是它
+	token := models.TokenOf(pnctx.TokenList) // 兼容 *session.Principal 与 *models.SysTokenList
 	if token == nil {
 		return pnctx.RespOK([]SysMenusListItem{}, "")
 	}
@@ -75,7 +75,7 @@ func (c *SysMenusCont) Page_getmainmenu(pnctx *pncontext.PnContext) error {
 // menuAllow 主菜单按它过滤：这个账号的权限键（登录时由这个账号的各个角色的权限合起来，记在令牌表里）。
 // 超级管理员回 nil，表示不过滤：和登录校验一样，不查个人权限。
 func menuAllow(pnctx *pncontext.PnContext) map[string]bool {
-	token, _ := pnctx.TokenList.(*models.SysTokenList) // 取主菜单要登录，登录校验放进来的就是它
+	token := models.TokenOf(pnctx.TokenList) // 兼容 *session.Principal 与 *models.SysTokenList
 	if token == nil {
 		return map[string]bool{}
 	}

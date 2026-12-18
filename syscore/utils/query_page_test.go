@@ -2,14 +2,12 @@ package utils
 
 import (
 	"context"
-	"database/sql"
-	"database/sql/driver"
-	"errors"
-	"io"
 	"strings"
 	"testing"
 
-	"github.com/jmoiron/sqlx"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 type qpRow struct {
@@ -19,48 +17,62 @@ type qpRow struct {
 
 type qpMockState struct {
 	total   int64
-	rows    [][]driver.Value
+	rows    []qpRow
 	queries []string
 }
 
-type qpConnector struct{ st *qpMockState }
+type qpMockQuerier struct{ st *qpMockState }
 
-func (c *qpConnector) Connect(context.Context) (driver.Conn, error) { return &qpConn{st: c.st}, nil }
-func (c *qpConnector) Driver() driver.Driver                        { return qpDriver{} }
+func (q *qpMockQuerier) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
+	return pgconn.CommandTag{}, nil
+}
 
-type qpDriver struct{}
-
-func (qpDriver) Open(string) (driver.Conn, error) { return nil, errors.New("unused") }
-
-type qpConn struct{ st *qpMockState }
-
-func (c *qpConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unused") }
-func (c *qpConn) Close() error                        { return nil }
-func (c *qpConn) Begin() (driver.Tx, error)           { return nil, errors.New("unused") }
-
-func (c *qpConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
-	c.st.queries = append(c.st.queries, query)
-	if strings.Contains(strings.ToUpper(query), "COUNT(") {
-		return &qpMockRows{cols: []string{"count"}, data: [][]driver.Value{{c.st.total}}}, nil
+func (q *qpMockQuerier) Query(_ context.Context, sql string, _ ...any) (pgx.Rows, error) {
+	q.st.queries = append(q.st.queries, sql)
+	if strings.Contains(strings.ToUpper(sql), "COUNT(") {
+		return &scopeMockInt64Rows{col: "count", vals: []int64{q.st.total}, idx: -1}, nil
 	}
-	return &qpMockRows{cols: []string{"id", "name"}, data: c.st.rows}, nil
+	return &qpMockRows{rows: q.st.rows, idx: -1}, nil
+}
+
+func (q *qpMockQuerier) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	rows, err := q.Query(ctx, sql, args...)
+	if err != nil {
+		return scopeMockErrRow{err: err}
+	}
+	return &scopeMockSingleRow{rows: rows}
 }
 
 type qpMockRows struct {
-	cols []string
-	data [][]driver.Value
+	rows []qpRow
 	idx  int
 }
 
-func (r *qpMockRows) Columns() []string { return r.cols }
-func (r *qpMockRows) Close() error      { return nil }
-func (r *qpMockRows) Next(dest []driver.Value) error {
-	if r.idx >= len(r.data) {
-		return io.EOF
+func (r *qpMockRows) Close()                        {}
+func (r *qpMockRows) Err() error                    { return nil }
+func (r *qpMockRows) CommandTag() pgconn.CommandTag { return pgconn.CommandTag{} }
+func (r *qpMockRows) Conn() *pgx.Conn               { return nil }
+func (r *qpMockRows) TypeMap() *pgtype.Map          { return nil }
+func (r *qpMockRows) RawValues() [][]byte           { return nil }
+func (r *qpMockRows) FieldDescriptions() []pgconn.FieldDescription {
+	return []pgconn.FieldDescription{
+		{Name: "id"},
+		{Name: "name"},
 	}
-	copy(dest, r.data[r.idx])
+}
+func (r *qpMockRows) Next() bool {
 	r.idx++
+	return r.idx < len(r.rows)
+}
+func (r *qpMockRows) Scan(dest ...any) error {
+	row := r.rows[r.idx]
+	*(dest[0].(*int64)) = row.ID
+	*(dest[1].(*string)) = row.Name
 	return nil
+}
+func (r *qpMockRows) Values() ([]any, error) {
+	row := r.rows[r.idx]
+	return []any{row.ID, row.Name}, nil
 }
 
 func TestPageParamsNormalize(t *testing.T) {
@@ -77,15 +89,13 @@ func TestPageParamsNormalize(t *testing.T) {
 func TestQueryPageEmptyShortCircuitAndNonEmpty(t *testing.T) {
 	// 1. total == 0 时跳过列表查询且返回非 nil 空切片
 	stEmpty := &qpMockState{total: 0}
-	rawEmpty := sql.OpenDB(&qpConnector{st: stEmpty})
-	t.Cleanup(func() { _ = rawEmpty.Close() })
-	dbEmpty := sqlx.NewDb(rawEmpty, "postgres")
+	dbEmpty := &qpMockQuerier{st: stEmpty}
 
 	inParams := map[string]any{"status": 1}
 	resEmpty, err := QueryPage[qpRow](
 		context.Background(), dbEmpty,
-		"SELECT COUNT(*) FROM demo WHERE status = :status",
-		"SELECT id, name FROM demo WHERE status = :status LIMIT :limit OFFSET :offset",
+		"SELECT COUNT(*) FROM demo WHERE status = @status",
+		"SELECT id, name FROM demo WHERE status = @status LIMIT @limit OFFSET @offset",
 		inParams,
 		PageParams{CurrentPage: 1, PageSize: 10},
 	)
@@ -105,19 +115,17 @@ func TestQueryPageEmptyShortCircuitAndNonEmpty(t *testing.T) {
 	// 2. total > 0 时正确扫描数据
 	stFull := &qpMockState{
 		total: 2,
-		rows: [][]driver.Value{
-			{int64(1), "alice"},
-			{int64(2), "bob"},
+		rows: []qpRow{
+			{ID: 1, Name: "alice"},
+			{ID: 2, Name: "bob"},
 		},
 	}
-	rawFull := sql.OpenDB(&qpConnector{st: stFull})
-	t.Cleanup(func() { _ = rawFull.Close() })
-	dbFull := sqlx.NewDb(rawFull, "postgres")
+	dbFull := &qpMockQuerier{st: stFull}
 
 	resFull, err := QueryPage[qpRow](
 		context.Background(), dbFull,
-		"SELECT COUNT(*) FROM demo WHERE status = :status",
-		"SELECT id, name FROM demo WHERE status = :status LIMIT :limit OFFSET :offset",
+		"SELECT COUNT(*) FROM demo WHERE status = @status",
+		"SELECT id, name FROM demo WHERE status = @status LIMIT @limit OFFSET @offset",
 		inParams,
 		PageParams{CurrentPage: 1, PageSize: 10},
 	)

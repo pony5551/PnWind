@@ -1,7 +1,7 @@
 package models
 
 import (
-	"github.com/pony5551/PnWind/core/database"
+	coremodels "github.com/pony5551/PnWind/syscore/models"
 )
 
 // 用户登录用的结构：「用户管理」里的用户（db_sys_users）。管理员登录的在 mod_auth_types.go
@@ -13,12 +13,5 @@ type LoginForm struct {
 	PwdMode  string `json:"pwd_mode" validate:"omitempty,oneof=plain md5x3" label:"口令协议"`
 }
 
-// SysUser 登录用到的用户信息（db_sys_users 表的一部分列）
-type SysUser struct {
-	UserId   string               `db:"user_id"`
-	Name     string               `db:"name"`
-	Avatar   string               `db:"avatar"`
-	Password string               `db:"password"` // bcrypt 慢哈希或升级前的 32 位 MD5；空串表示未设密码，登不上
-	Roles    database.StringArray `db:"roles"`
-	Status   int16                `db:"status"` // 0 待审核，1 正常，2 冻结，3 注销
-}
+// SysUser 登录用到的用户信息（类型别名指向 syscore/models.SysUser，保持完全兼容）。
+type SysUser = coremodels.SysUser

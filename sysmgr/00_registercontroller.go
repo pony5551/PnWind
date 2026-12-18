@@ -12,6 +12,11 @@ type mgrModule struct {
 	poolName string
 }
 
+var (
+	_ core.Initializer       = (*mgrModule)(nil)
+	_ core.MigrationProvider = (*mgrModule)(nil)
+)
+
 // Module 返回 PnWind 内置系统管理模块（8 个管理页 + 底座 SQL 迁移源）。
 func Module(poolName ...string) core.Module {
 	pool := "web"

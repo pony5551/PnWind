@@ -26,7 +26,6 @@ const (
 )
 
 type adminFailBucket struct {
-	key         string
 	count       int       // 本窗口已确认失败次数
 	inFlight    int       // 当前正在执行口令/LDAP 校验的在途并发数（防 TOCTOU 并发爆破）
 	windowStart time.Time // 当前窗口开始时刻
@@ -34,86 +33,26 @@ type adminFailBucket struct {
 	lastSeen    time.Time // 最近活跃时刻
 	auditLogged bool      // 本锁定周期是否已写过 1 条 db_sys_logopt 审计日志（防写爆表）
 	lastWarnAt  time.Time // 本锁定周期最近一次输出应用告警日志的时刻
-
-	prev      *adminFailBucket
-	next      *adminFailBucket
-	inProtect bool // false=普通未锁且无在途链表（满表优先淘汰），true=锁定或在途保护链表
-	linked    bool // 是否已挂入链表
 }
 
-// adminBucketTable 单维度有界失败桶表，内含哈希索引与双侵入式双向链表，所有操作均为 O(1)。
+// adminBucketTable 单维度有界失败桶表，底层复用 dualLRU[adminFailBucket] 实现严格 O(1) 双链表淘汰。
 // 调用方必须持有外层 AdminLoginGuard.mu。
 type adminBucketTable struct {
-	entries     map[string]*adminFailBucket
-	regularHead *adminFailBucket
-	regularTail *adminFailBucket
-	protectHead *adminFailBucket
-	protectTail *adminFailBucket
-	maxEntries  int
-	window      time.Duration
-	limit       int
-	lockDur     time.Duration
+	lru        dualLRU[adminFailBucket]
+	maxEntries int
+	window     time.Duration
+	limit      int
+	lockDur    time.Duration
 }
 
 func newAdminBucketTable(maxEntries int, window time.Duration, limit int, lockDur time.Duration) adminBucketTable {
 	return adminBucketTable{
-		entries:    make(map[string]*adminFailBucket),
+		lru:        dualLRU[adminFailBucket]{m: make(map[string]*dualNode[adminFailBucket])},
 		maxEntries: maxEntries,
 		window:     window,
 		limit:      limit,
 		lockDur:    lockDur,
 	}
-}
-
-func (tb *adminBucketTable) unlink(b *adminFailBucket) {
-	if !b.linked {
-		return
-	}
-	var head, tail **adminFailBucket
-	if b.inProtect {
-		head, tail = &tb.protectHead, &tb.protectTail
-	} else {
-		head, tail = &tb.regularHead, &tb.regularTail
-	}
-	if b.prev != nil {
-		b.prev.next = b.next
-	} else {
-		*head = b.next
-	}
-	if b.next != nil {
-		b.next.prev = b.prev
-	} else {
-		*tail = b.prev
-	}
-	b.prev, b.next = nil, nil
-	b.linked = false
-}
-
-func (tb *adminBucketTable) pushTail(b *adminFailBucket, protect bool) {
-	if b.linked {
-		tb.unlink(b)
-	}
-	var head, tail **adminFailBucket
-	if protect {
-		head, tail = &tb.protectHead, &tb.protectTail
-	} else {
-		head, tail = &tb.regularHead, &tb.regularTail
-	}
-	b.inProtect = protect
-	b.prev = *tail
-	b.next = nil
-	if *tail != nil {
-		(*tail).next = b
-	} else {
-		*head = b
-	}
-	*tail = b
-	b.linked = true
-}
-
-func (tb *adminBucketTable) remove(b *adminFailBucket) {
-	tb.unlink(b)
-	delete(tb.entries, b.key)
 }
 
 func (tb *adminBucketTable) isProtected(b *adminFailBucket, now time.Time) bool {
@@ -126,59 +65,47 @@ func (tb *adminBucketTable) isExpired(b *adminFailBucket, now time.Time) bool {
 
 // reapHeads 按固定小步长清理两条链表头部已过期的条目，并在 protectHead 锁到期时顺手回收或降级。
 func (tb *adminBucketTable) reapHeads(now time.Time, maxSteps int) {
-	for steps := 0; steps < maxSteps && tb.regularHead != nil; steps++ {
-		if !tb.isExpired(tb.regularHead, now) {
-			break
+	tb.lru.reapRegularHead(maxSteps, func(b *adminFailBucket) bool {
+		return tb.isExpired(b, now)
+	})
+	tb.lru.reapProtectHead(maxSteps, func(n *dualNode[adminFailBucket]) bool {
+		b := &n.val
+		if b.inFlight > 0 || now.Before(b.lockedUntil) {
+			return false
 		}
-		tb.remove(tb.regularHead)
-	}
-	for steps := 0; steps < maxSteps && tb.protectHead != nil; steps++ {
-		h := tb.protectHead
-		if h.inFlight > 0 || now.Before(h.lockedUntil) {
-			break
-		}
-		if h.count == 0 || now.Sub(h.lastSeen) >= tb.window {
-			tb.remove(h)
+		if b.count == 0 || now.Sub(b.lastSeen) >= tb.window {
+			tb.lru.remove(n)
 		} else {
-			tb.pushTail(h, false)
+			tb.lru.pushTail(n, false)
 		}
-	}
+		return true
+	})
 }
 
 // evictOne 在满表时 O(1) 腾出 1 个槽位：先清头部过期项，再淘汰 regularHead（最久未活跃且未锁定/无在途），
 // 仅当全表均为保护项时才从 protectHead 中淘汰最早且无在途请求的锁定项。
 func (tb *adminBucketTable) evictOne(now time.Time) {
 	tb.reapHeads(now, adminReapSteps)
-	if len(tb.entries) < tb.maxEntries {
+	if tb.lru.len() < tb.maxEntries {
 		return
 	}
-	if tb.regularHead != nil {
-		tb.remove(tb.regularHead)
-		return
-	}
-	for cur := tb.protectHead; cur != nil; cur = cur.next {
-		if cur.inFlight == 0 {
-			tb.remove(cur)
-			return
-		}
-	}
+	tb.lru.evictOldest(func(b *adminFailBucket) bool {
+		return b.inFlight == 0
+	})
 }
 
 // getOrCreate 获取或创建桶；新桶触发满表判断时走 O(1) 淘汰。
-func (tb *adminBucketTable) getOrCreate(key string, now time.Time) *adminFailBucket {
-	if b, ok := tb.entries[key]; ok {
-		return b
+func (tb *adminBucketTable) getOrCreate(key string, now time.Time) *dualNode[adminFailBucket] {
+	if n, ok := tb.lru.get(key); ok {
+		return n
 	}
-	if tb.maxEntries > 0 && len(tb.entries) >= tb.maxEntries {
+	if tb.maxEntries > 0 && tb.lru.len() >= tb.maxEntries {
 		tb.evictOne(now)
 	}
-	b := &adminFailBucket{
-		key:         key,
+	return tb.lru.putNew(key, adminFailBucket{
 		windowStart: now,
 		lastSeen:    now,
-	}
-	tb.entries[key] = b
-	return b
+	})
 }
 
 // refreshWindow 若窗口已过且未锁定且无在途请求，则重置本轮窗口计数与周期审计标记。
@@ -197,10 +124,11 @@ func (tb *adminBucketTable) refreshWindow(b *adminFailBucket, now time.Time) {
 // checkBlocked 检查桶当前是否被锁定或已被在途并发请求占满全部可用额度；
 // 若消费限频标记（consumeAudit=true），在锁内原子判定本次拦截是否需要写审计表与输出文本日志。
 func (tb *adminBucketTable) checkBlocked(key string, now time.Time, reason string, consumeAudit bool) AdminLockStatus {
-	b, ok := tb.entries[key]
+	n, ok := tb.lru.get(key)
 	if !ok {
 		return AdminLockStatus{}
 	}
+	b := &n.val
 	// 1. 处于正式锁定期
 	if now.Before(b.lockedUntil) {
 		st := AdminLockStatus{
@@ -216,7 +144,7 @@ func (tb *adminBucketTable) checkBlocked(key string, now time.Time, reason strin
 	// 2. 锁已到期或窗口已过期且无在途请求：顺手清理过期桶
 	if b.inFlight == 0 && (!b.lockedUntil.IsZero() || now.Sub(b.windowStart) >= tb.window) {
 		if now.Sub(b.windowStart) >= tb.window || b.count == 0 {
-			tb.remove(b)
+			tb.lru.remove(n)
 			return AdminLockStatus{}
 		}
 		b.lockedUntil = time.Time{}
@@ -252,39 +180,42 @@ func markBlockThrottle(b *adminFailBucket, now time.Time) (shouldAudit, shouldLo
 
 // reserve 为通过预检的请求原子预占 1 个在途并发额度。
 func (tb *adminBucketTable) reserve(key string, now time.Time) {
-	b := tb.getOrCreate(key, now)
+	n := tb.getOrCreate(key, now)
+	b := &n.val
 	tb.refreshWindow(b, now)
 	b.inFlight++
 	b.lastSeen = now
-	tb.pushTail(b, true)
+	tb.lru.pushTail(n, true)
 }
 
 // release 在未计为口令失败时归还 1 个在途并发额度；若桶已空载则立即清理不占槽位。
 func (tb *adminBucketTable) release(key string, now time.Time) {
-	b, ok := tb.entries[key]
+	n, ok := tb.lru.get(key)
 	if !ok {
 		return
 	}
+	b := &n.val
 	if b.inFlight > 0 {
 		b.inFlight--
 	}
 	if b.inFlight == 0 && b.count == 0 && !now.Before(b.lockedUntil) {
-		tb.remove(b)
+		tb.lru.remove(n)
 		return
 	}
-	tb.pushTail(b, tb.isProtected(b, now))
+	tb.lru.pushTail(n, tb.isProtected(b, now))
 }
 
 // recordFailure 记录一次失败；fromInFlight 为 true 时先扣减 1 个在途额度再计入正式失败。
 func (tb *adminBucketTable) recordFailure(key string, now time.Time, fromInFlight bool) {
-	b := tb.getOrCreate(key, now)
+	n := tb.getOrCreate(key, now)
+	b := &n.val
 	if fromInFlight && b.inFlight > 0 {
 		b.inFlight--
 	}
 	b.lastSeen = now
 	// 已经处于正式锁定期时保持锁定保护态，不重复覆盖锁定期限
 	if now.Before(b.lockedUntil) {
-		tb.pushTail(b, true)
+		tb.lru.pushTail(n, true)
 		return
 	}
 	// 上一轮窗口已过且无其他在途请求时重置窗口
@@ -300,18 +231,19 @@ func (tb *adminBucketTable) recordFailure(key string, now time.Time, fromInFligh
 		b.lockedUntil = now.Add(tb.lockDur)
 		b.count = 0
 		b.windowStart = now
-		tb.pushTail(b, true)
+		tb.lru.pushTail(n, true)
 		return
 	}
-	tb.pushTail(b, tb.isProtected(b, now))
+	tb.lru.pushTail(n, tb.isProtected(b, now))
 }
 
 // clearOnSuccess 登录成功后清空 (IP, 账号) 失败计数；若有其他并发在途请求仍持有该桶则保留桶结构并清零计数。
 func (tb *adminBucketTable) clearOnSuccess(key string, fromInFlight bool) {
-	b, ok := tb.entries[key]
+	n, ok := tb.lru.get(key)
 	if !ok {
 		return
 	}
+	b := &n.val
 	if fromInFlight && b.inFlight > 0 {
 		b.inFlight--
 	}
@@ -320,10 +252,10 @@ func (tb *adminBucketTable) clearOnSuccess(key string, fromInFlight bool) {
 	b.auditLogged = false
 	b.lastWarnAt = time.Time{}
 	if b.inFlight == 0 {
-		tb.remove(b)
+		tb.lru.remove(n)
 		return
 	}
-	tb.pushTail(b, true)
+	tb.lru.pushTail(n, true)
 }
 
 // AdminLockStatus 描述一次限流检查或额度预占的拦截结果。
@@ -591,5 +523,5 @@ func (g *AdminLoginGuard) ResetAccount(ip string, accounts ...string) {
 func (g *AdminLoginGuard) Size() (ipCount, pairCount int) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return len(g.ipBuckets.entries), len(g.pairBuckets.entries)
+	return g.ipBuckets.lru.len(), g.pairBuckets.lru.len()
 }

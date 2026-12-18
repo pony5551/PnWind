@@ -10,8 +10,8 @@ import (
 	log "github.com/pony5551/PnWind/core/pnlogrus"
 	"github.com/pony5551/PnWind/examples/ext-demo/todo"
 	"github.com/pony5551/PnWind/sysauth"
-	authmodels "github.com/pony5551/PnWind/sysauth/models"
 	sys_middleware "github.com/pony5551/PnWind/syscore/middleware"
+	authmodels "github.com/pony5551/PnWind/syscore/models"
 	sys_routers "github.com/pony5551/PnWind/syscore/routers"
 	"github.com/pony5551/PnWind/syscore/service/authservice"
 	"github.com/pony5551/PnWind/syscore/utils"
@@ -45,8 +45,9 @@ func main() {
 		return
 	}
 
-	// 1. 组合装配底座模块 + 自定义业务模块
+	// 1. 组合装配底座模块 + 自定义业务模块（含 authservice 统一 Module）
 	app.Use(
+		authservice.Module(),
 		sysauth.Module(),
 		sysmgr.Module(),
 		sysuser.Module(),
@@ -75,14 +76,14 @@ func main() {
 		return
 	}
 
-	// 3. 挂载服务插件与路由分组
-	app.Services = append(app.Services, authservice.Plugin{})
+	// 3. 挂载路由分组（绑定当前 app 实例的鉴权中间件）
 	items, _ := app.RouterConfigs()
+	authMW := sys_middleware.NewAuth(app)
 	for _, v := range items {
 		item := v
 		app.Routers = append(app.Routers, &sys_routers.SysRouter{
 			Item: &item,
-			Auth: sys_middleware.IsAuthenticated,
+			Auth: authMW,
 			App:  app,
 		})
 	}

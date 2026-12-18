@@ -10,12 +10,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pony5551/PnWind/core"
+	"github.com/pony5551/PnWind/core/database"
 	"github.com/pony5551/PnWind/core/pncontext"
-	authmodels "github.com/pony5551/PnWind/sysauth/models"
+	"github.com/pony5551/PnWind/core/pnlibs"
+	authmodels "github.com/pony5551/PnWind/syscore/models"
 	"github.com/pony5551/PnWind/syscore/utils"
 
 	"github.com/gofiber/fiber/v3"
-	"github.com/jmoiron/sqlx"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // TestTokenLifeDefault72Hours 验证默认令牌有效期保持 72 小时兼容既有前端。
@@ -151,7 +154,7 @@ func TestMenuAuthCacheHitAndInvalidation(t *testing.T) {
 
 	var dbCalls atomic.Int32
 	var logedFlag atomic.Bool
-	menuAuthLoader = func(_ context.Context, _ *sqlx.DB) (map[string]authmodels.SysMenuAuth, error) {
+	menuAuthLoader = func(_ context.Context, _ database.Querier) (map[string]authmodels.SysMenuAuth, error) {
 		dbCalls.Add(1)
 		time.Sleep(10 * time.Millisecond) // 放大并发竞争窗口验证单飞加载
 		return map[string]authmodels.SysMenuAuth{
@@ -166,8 +169,8 @@ func TestMenuAuthCacheHitAndInvalidation(t *testing.T) {
 		}, nil
 	}
 
-	db1 := &sqlx.DB{}
-	db2 := &sqlx.DB{}
+	db1 := &pgxpool.Pool{}
+	db2 := &pgxpool.Pool{}
 
 	// 1. 100 路并发读取命中单飞缓存，仅查库 1 次
 	var wg sync.WaitGroup
@@ -216,11 +219,68 @@ func TestMenuAuthCacheHitAndInvalidation(t *testing.T) {
 		t.Fatalf("TTL 到期后应回源 1 次（累计 3 次），实际 %d 次", got)
 	}
 
-	// 5. 切换不同 *sqlx.DB 实例不串用缓存
+	// 5. 切换不同 *pgxpool.Pool 实例不串用缓存
 	if _, ok, err := lookupMenuAuth(context.Background(), db2, "m_sysdept:add"); err != nil || !ok {
 		t.Fatalf("新 DB 实例查询失败: ok=%v err=%v", ok, err)
 	}
 	if got := dbCalls.Load(); got != 4 {
 		t.Fatalf("不同 DB 实例应独立回源（累计 4 次），实际 %d 次", got)
+	}
+}
+
+// TestParseJWTDualKeyRotation 验证双钥零停机轮换：旧密钥签发的令牌在切换主密钥并保留 PreviousSecretKey 期间可无感验签，
+// 新签发恒使用新主密钥，移除旧密钥后旧令牌立即失效。
+func TestParseJWTDualKeyRotation(t *testing.T) {
+	oldMain := authmodels.SecretKey
+	oldPrev := authmodels.PreviousSecretKey
+	oldGen := core.GConfig.IdGen
+	if core.GConfig.IdGen == nil {
+		gen, err := pnlibs.NewPnIDGenerator(pnlibs.DefaultConfig())
+		if err != nil {
+			t.Fatalf("初始化雪花 ID 生成器失败: %v", err)
+		}
+		core.GConfig.IdGen = gen
+		t.Cleanup(func() {
+			gen.Stop()
+			core.GConfig.IdGen = oldGen
+		})
+	}
+	t.Cleanup(func() {
+		authmodels.SecretKey = oldMain
+		authmodels.PreviousSecretKey = oldPrev
+	})
+
+	keyV1 := "old-jwt-secret-key-at-least-32-bytes-0001"
+	keyV2 := "new-jwt-secret-key-at-least-32-bytes-0002"
+
+	// 1. v1 阶段签发旧令牌
+	authmodels.SecretKey = keyV1
+	authmodels.PreviousSecretKey = ""
+	_, tokV1, err := GenerateJWT("u1", []string{"r_Admin"}, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("v1 签发 JWT 失败: %v", err)
+	}
+
+	// 2. 切换至 v2 主密钥并配置 v1 为 PreviousSecretKey：新旧令牌均可验签，新签发用 v2
+	authmodels.SecretKey = keyV2
+	authmodels.PreviousSecretKey = keyV1
+	if claims, err := ParseJWT(tokV1, false); err != nil || claims.UserId != "u1" {
+		t.Fatalf("轮换过渡期旧密钥令牌应验签通过: claims=%+v err=%v", claims, err)
+	}
+	_, tokV2, err := GenerateJWT("u2", []string{"r_Admin"}, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("v2 签发 JWT 失败: %v", err)
+	}
+	if claims, err := ParseJWT(tokV2, false); err != nil || claims.UserId != "u2" {
+		t.Fatalf("轮换过渡期新密钥令牌应验签通过: claims=%+v err=%v", claims, err)
+	}
+
+	// 3. 过渡期结束撤掉 PreviousSecretKey：仅 v2 令牌有效，v1 令牌拒签
+	authmodels.PreviousSecretKey = ""
+	if _, err := ParseJWT(tokV1, false); err == nil {
+		t.Fatal("移除旧密钥后，v1 令牌应当验签失败")
+	}
+	if claims, err := ParseJWT(tokV2, false); err != nil || claims.UserId != "u2" {
+		t.Fatalf("移除旧密钥后，v2 令牌仍应验签通过: claims=%+v err=%v", claims, err)
 	}
 }

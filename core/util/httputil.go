@@ -3,6 +3,7 @@ package util
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -12,7 +13,6 @@ import (
 
 	log "github.com/pony5551/PnWind/core/pnlogrus"
 
-	"github.com/pkg/errors"
 	"github.com/valyala/fasthttp"
 )
 
@@ -244,7 +244,7 @@ func copyFastHTTPResp(resp *fasthttp.Response, respData *PnHttpRespData) error {
 	case "gzip":
 		unGZData, err := UnGZipBytes(resp.Body())
 		if err != nil {
-			return errors.Wrap(err, "gzip 解压响应体失败")
+			return fmt.Errorf("gzip 解压响应体失败: %w", err)
 		}
 		respData.RespBody = unGZData
 	default:
@@ -264,7 +264,7 @@ func HttpPost(url string, requestBody []byte) ([]byte, error) {
 	}
 
 	if respData.StatusCode != 200 {
-		err = errors.Errorf("响应失败,%d", respData.StatusCode)
+		err = fmt.Errorf("响应失败,%d", respData.StatusCode)
 		log.Errorln("HttpPost Error2:", url, err)
 		return nil, err
 	}
@@ -282,7 +282,7 @@ func HttpPostEx(url string, ContentType string, ReqHeads map[string]string, requ
 	}
 
 	if respData.StatusCode != 200 {
-		err = errors.Errorf("响应失败,%d", respData.StatusCode)
+		err = fmt.Errorf("响应失败,%d", respData.StatusCode)
 		log.Errorln("HttpPost Error2:", url, err)
 		return nil, err
 	}

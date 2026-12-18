@@ -1,6 +1,6 @@
 // 文件职责：普通用户（db_sys_users）登录核对核心逻辑，供网页用户登录（sysauth/login_controller.go）
 // 与其他需要按用户账号口令认证的业务服务共用，确保全平台用户口令校验与限流规则唯一。
-// 并发安全：依赖内存限流表（login_guard.go，内部互斥锁保护）与线程安全的 *sqlx.DB；口令校验支持 bcrypt 与存量 MD5 自动原地升级。
+// 并发安全：依赖内存限流表（login_guard.go，内部互斥锁保护）与线程安全的 *pgxpool.Pool；口令校验支持 Argon2id/bcrypt 与存量 MD5 自动原地升级。
 package authservice
 
 import (
@@ -8,13 +8,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jmoiron/sqlx"
-
 	"github.com/pony5551/PnWind/core/database"
 	log "github.com/pony5551/PnWind/core/pnlogrus"
-	"github.com/pony5551/PnWind/sysauth/models"
+	"github.com/pony5551/PnWind/syscore/models"
 	"github.com/pony5551/PnWind/syscore/utils"
-	sysmodels "github.com/pony5551/PnWind/sysmgr/models"
 )
 
 const userLoginDBTimeout = 15 * time.Second
@@ -32,12 +29,12 @@ const userLoginDBTimeout = 15 * time.Second
 // user 是 nil。err 是查库出错。
 // CheckLogin 核对一次用户登录（兼容入口：默认按 3×MD5 协议校验）。
 // 新客户端或支持双轨口令协议的入口请使用 CheckLoginWithMode。
-func CheckLogin(db *sqlx.DB, account, password, ip string) (user *models.SysUser, menuSet []string, code int, err error) {
+func CheckLogin(db database.Querier, account, password, ip string) (user *models.SysUser, menuSet []string, code int, err error) {
 	return CheckLoginWithMode(db, account, password, ip, utils.PwdModeLegacyMD5)
 }
 
 // CheckLoginWithMode 按指定口令协议（plain / md5x3）核对一次用户登录，并在账号正常时自动原地升级存量摘要。
-func CheckLoginWithMode(db *sqlx.DB, account, password, ip, pwdMode string) (user *models.SysUser, menuSet []string, code int, err error) {
+func CheckLoginWithMode(db database.Querier, account, password, ip, pwdMode string) (user *models.SysUser, menuSet []string, code int, err error) {
 	now := time.Now()
 	acct := strings.ToLower(account)
 	limitIP := publicIP(ip)
@@ -90,7 +87,7 @@ func CheckLoginWithMode(db *sqlx.DB, account, password, ip, pwdMode string) (use
 	// 存量摘要核对通过且账号正常，按协议原地升级（plain 升级为 Argon2id，兼容模式升级为 bcrypt；失败只记日志，不阻断本次登录）
 	if needUpgrade {
 		if upgraded, herr := utils.HashPasswordForMode(password, pwdMode); herr == nil {
-			if _, uerr := db.ExecContext(ctx, "UPDATE db_sys_users SET password=$1 WHERE user_id=$2 AND deleted_at IS NULL", upgraded, user.UserId); uerr != nil {
+			if _, uerr := db.Exec(ctx, "UPDATE db_sys_users SET password=$1 WHERE user_id=$2 AND deleted_at IS NULL", upgraded, user.UserId); uerr != nil {
 				log.Warnf("原地升级用户登录密码摘要失败 user_id=%s: %v", user.UserId, uerr)
 			} else {
 				user.Password = upgraded
@@ -113,7 +110,7 @@ func CheckLoginWithMode(db *sqlx.DB, account, password, ip, pwdMode string) (use
 // 用户编号不在里面：它是 1、2、3 这样的顺序号，拿来登录等于让人挨个试。
 // 找不到返回 nil。对上不止一个人时（两个人同名，两个人的邮箱只差大小写，一个人的手机号填成了另一个人的邮箱）也返回 nil、
 // 记一条日志：分不清是谁就不让登，这几个人改用别的方式登录。
-func findUser(ctx context.Context, db *sqlx.DB, account string) (*models.SysUser, error) {
+func findUser(ctx context.Context, db database.Querier, account string) (*models.SysUser, error) {
 	by := "手机号或邮箱"
 	list, err := findUsers(ctx, db, "(phone <> '' and phone=$1) or (email <> '' and (email=$1 or email=$2))", account, strings.ToLower(account))
 	if err == nil && len(list) == 0 {
@@ -135,19 +132,19 @@ func findUser(ctx context.Context, db *sqlx.DB, account string) (*models.SysUser
 }
 
 // findUsers 按条件 cond 找没删除的用户，最多取两个（够分清是不是只有一个）。cond 只是上面写死的两种，值一律走参数
-func findUsers(ctx context.Context, db *sqlx.DB, cond string, args ...any) ([]models.SysUser, error) {
-	var list []models.SysUser
-	err := db.SelectContext(ctx, &list, "select user_id, name, avatar, password, roles, status from db_sys_users where ("+cond+
+func findUsers(ctx context.Context, db database.Querier, cond string, args ...any) ([]models.SysUser, error) {
+	return database.Select[models.SysUser](ctx, db, "select user_id, name, avatar, password, roles, status from db_sys_users where ("+cond+
 		") and deleted_at is null limit 2", args...)
-	return list, err
 }
 
 // userMenuSet 这几个角色合起来的用户菜单权限：只认启用的角色（和管理员登录一样），只留用户菜单（menu_class 1）里有的权限键。
 // 角色里勾了管理菜单的权限键不带进令牌：用户的令牌里只有用户菜单的东西。一个都没有返回空的
-func userMenuSet(ctx context.Context, db *sqlx.DB, roles database.StringArray) ([]string, error) {
-	menuSet := database.StringArray{}
-	err := db.GetContext(ctx, &menuSet, `select coalesce(array_agg(distinct k order by k), '{}') from db_sys_role r, unnest(r.menuset) as k
+func userMenuSet(ctx context.Context, db database.Querier, roles database.StringArray) ([]string, error) {
+	menuSet, err := database.GetScalar[[]string](ctx, db, `select coalesce(array_agg(distinct k order by k), '{}') from db_sys_role r, unnest(r.menuset) as k
 		where r.code = any($1) and r.status = 1 and k in (select name from db_sys_menus where menu_class = $2)`,
-		roles, sysmodels.MenuClassUser)
+		database.Array(roles), models.MenuClassUser)
+	if menuSet == nil {
+		menuSet = []string{}
+	}
 	return menuSet, err
 }

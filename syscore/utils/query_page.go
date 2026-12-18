@@ -5,12 +5,15 @@ import (
 	"errors"
 	"maps"
 
-	"github.com/jmoiron/sqlx"
+	"github.com/pony5551/PnWind/core/database"
+
+	"github.com/jackc/pgx/v5"
 )
 
 const (
 	defaultPageSize int64 = 20
 	maxPageSize     int64 = 1000
+	maxCurrentPage  int64 = 100000 // 页码上限，与 sysmgr/models.MaxCurrentPage 对齐，杜绝 OFFSET 乘法溢出
 )
 
 // PageParams 是通用分页入参（与前端 currentPage / pageSize 约定对齐）。
@@ -24,6 +27,8 @@ func (p PageParams) Normalize() (page, size, offset int64) {
 	page = p.CurrentPage
 	if page < 1 {
 		page = 1
+	} else if page > maxCurrentPage {
+		page = maxCurrentPage
 	}
 	size = p.PageSize
 	if size <= 0 {
@@ -43,14 +48,14 @@ type PageResult[T any] struct {
 	PageSize    int64 `json:"pageSize"`
 }
 
-// QueryPage 执行标准两段式命名参数分页查询（先 COUNT，非零时再按 :limit / :offset 查页数据）：
-//   - countSQL 示例："SELECT COUNT(*) FROM db_demo WHERE status = :status"
-//   - listSQL  示例："SELECT id, name FROM db_demo WHERE status = :status ORDER BY id DESC LIMIT :limit OFFSET :offset"
+// QueryPage 执行标准两段式命名参数分页查询（先 COUNT，非零时再按 @limit / @offset 查页数据）：
+//   - countSQL 示例："SELECT COUNT(*) FROM db_demo WHERE status = @status"
+//   - listSQL  示例："SELECT id, name FROM db_demo WHERE status = @status ORDER BY id DESC LIMIT @limit OFFSET @offset"
 //   - 内部复制 params 后注入 limit / offset，不修改调用方传入的 map；
 //   - total == 0 时跳过列表查询直接返回空切片 []T{}，减少一次数据库往返。
 func QueryPage[T any](
 	ctx context.Context,
-	db *sqlx.DB,
+	db database.Querier,
 	countSQL string,
 	listSQL string,
 	params map[string]any,
@@ -81,21 +86,10 @@ func QueryPage[T any](
 
 	argsMap["limit"] = pageSize
 	argsMap["offset"] = offset
-	rows, err := db.NamedQueryContext(ctx, listSQL, argsMap)
+	items, err := database.Select[T](ctx, db, listSQL, pgx.NamedArgs(argsMap))
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = rows.Close() }()
-
-	for rows.Next() {
-		var item T
-		if err := rows.StructScan(&item); err != nil {
-			return nil, err
-		}
-		res.List = append(res.List, item)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
+	res.List = items
 	return res, nil
 }

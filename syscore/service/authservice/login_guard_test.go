@@ -53,7 +53,9 @@ func TestFailGuard(t *testing.T) {
 	g2.take("c", now)
 	g2.take("c", now)
 	next := now.Add(time.Minute)
-	if !g2.take("c", next) || !g2.take("c", next) {
+	first := g2.take("c", next)
+	second := g2.take("c", next)
+	if !first || !second {
 		t.Fatal("上一轮的窗口过了，应当从头算")
 	}
 	if g2.blocked("c", next) {

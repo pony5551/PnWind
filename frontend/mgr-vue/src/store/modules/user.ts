@@ -18,14 +18,10 @@ import { useMultiTagsStoreHook } from "./multiTags";
 import { type DataInfo, setToken, removeToken, userKey } from "@/utils/auth";
 import { message } from "@/utils/message";
 import { stopWsSession } from "@/utils/wsSession";
+import { isPublicRoute } from "@/core/registry";
 
 /** 全局会话失效跳转防抖锁：避免并发多接口同时 401 弹出多条重复提示 */
 let expiringSession = false;
-const PUBLIC_NO_REDIRECT_PATHS = [
-  "/login",
-  "/sysauth/verify-email",
-  "/sysuser/verify-email"
-];
 
 export const useUserStore = defineStore("pure-user", {
   state: (): userType => ({
@@ -162,9 +158,8 @@ export const useUserStore = defineStore("pure-user", {
       expiringSession = true;
       stopWsSession();
       const curPath = router.currentRoute.value?.fullPath || "";
-      const onPublic = PUBLIC_NO_REDIRECT_PATHS.some(p =>
-        curPath.startsWith(p)
-      );
+      const routePath = router.currentRoute.value?.path || "";
+      const onPublic = routePath === "/login" || isPublicRoute(routePath);
       this.username = "";
       this.userid = "";
       this.roles = [];

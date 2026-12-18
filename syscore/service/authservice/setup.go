@@ -20,7 +20,7 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3"
-	"github.com/jmoiron/sqlx"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/pony5551/PnWind/core"
 	"github.com/pony5551/PnWind/core/database"
@@ -28,6 +28,7 @@ import (
 	"github.com/pony5551/PnWind/core/pntask"
 	"github.com/pony5551/PnWind/syscore/logutils"
 	"github.com/pony5551/PnWind/syscore/middleware"
+	"github.com/pony5551/PnWind/syscore/session"
 )
 
 // 两种外部登录的配置：Setup 从配置文件读入，之后只读。登录页据此决定显示哪些入口、给外部账号什么角色
@@ -46,23 +47,46 @@ type ExtUser struct {
 	Admin    bool // 按配置算出来是不是管理员：第一次登录时据此取 AdminRoles 或 UserRoles，之后角色不动
 }
 
-// Plugin 登录的核心这个服务插件，放在 main.go 的服务清单里：Boot 在开始接收连接之前调它的 Setup（见 core/service）
+// authServiceModule 将登录增强核心与会话/审计后台运维任务统一收口为标准 core.Module。
+type authServiceModule struct{}
+
+// 编译期契约守护：确保 authServiceModule 严格满足 core.Starter 签名，防止方法签名漂移导致启动期静默跳过。
+var _ core.Starter = authServiceModule{}
+
+// Module 返回登录增强与后台运维核心模块（经 app.Use(authservice.Module()) 统一装配，取代旧 app.Services 插件注册）。
+func Module() core.Module { return authServiceModule{} }
+
+func (authServiceModule) Name() string { return "authservice" }
+
+func (authServiceModule) Start(_ context.Context, app *core.App) error {
+	return setupWithApp(app)
+}
+
+// Plugin 登录核心旧版服务插件入口（保留兼容，内部委托至统一模块实现）。
+// Deprecated: 请改用 app.Use(authservice.Module()) 统一走 core.Module 生命周期装配。
 type Plugin struct{}
 
-// Setup 读配置文件里的 Ldap、Oidc 两节，装上两种外部登录（默认都不启用）。
-// 启用了而配置不全、角色编码在角色表里没有、OIDC 取不到身份提供方的信息，都记日志、返回错误，Boot 据此不启动。app 用不到
-func (Plugin) Setup(_ *fiber.App, args ...interface{}) error {
-	db, err := core.GConfig.GetMainDB()
+// Setup 读配置文件里的 Ldap、Oidc 两节，装上两种外部登录（默认都不启用），并登记基础运维任务。
+func (Plugin) Setup(_ *fiber.App, _ ...interface{}) error {
+	return setupWithApp(core.GConfig)
+}
+
+func setupWithApp(app *core.App) error {
+	if app == nil {
+		app = core.GConfig
+	}
+	db, err := app.GetMainDB()
 	if err != nil {
 		log.Errorln("登录的核心取主库出错:", err)
 		return err
 	}
 	var l LdapConfig
 	var o OidcConfig
-	config := core.GConfig.Conf
-	if err = errors.Join(config.UnmarshalKey("Ldap", &l), config.UnmarshalKey("Oidc", &o)); err != nil {
-		log.Errorln("配置文件里的 Ldap、Oidc 两节出错:", err)
-		return err
+	if app.Conf != nil {
+		if err = errors.Join(app.Conf.UnmarshalKey("Ldap", &l), app.Conf.UnmarshalKey("Oidc", &o)); err != nil {
+			log.Errorln("配置文件里的 Ldap、Oidc 两节出错:", err)
+			return err
+		}
 	}
 	if err = load(db, l, o); err != nil {
 		log.Errorln("外部登录配置出错:", err)
@@ -71,9 +95,10 @@ func (Plugin) Setup(_ *fiber.App, args ...interface{}) error {
 	// 登记后台基础运维任务：
 	//   1. 每日清理过期受信浏览器记录，防止 db_sys_trusted 过期行无限累积；
 	//   2. 每 5 分钟按 idx_sys_tokenlist_created_at 索引清理过期登录令牌，避免登录热路径全表删行；
-	//   3. 启动有界异步操作日志批量写入协程（优雅停机自动排空），降低常规请求写盘 P99 延迟。
-	if core.GConfig.Tasks != nil {
-		if err = core.GConfig.Tasks.AddTask(pntask.NewTask("清理过期受信浏览器", "0 15 3 * * *", func(ctx context.Context) error {
+	//   3. 启动有界异步操作日志批量写入协程（优雅停机自动排空），降低常规请求写盘 P99 延迟；
+	//   4. 启动令牌活跃时间异步合并刷盘协程（20s UNNEST 批量更新 + 停机排空），消除高并发同行锁竞争。
+	if app.Tasks != nil {
+		if err = app.Tasks.AddTask(pntask.NewTask("清理过期受信浏览器", "0 15 3 * * *", func(ctx context.Context) error {
 			n, perr := PurgeExpiredTrusted(ctx, db)
 			if perr != nil {
 				log.Errorln("清理过期受信浏览器出错:", perr)
@@ -87,7 +112,7 @@ func (Plugin) Setup(_ *fiber.App, args ...interface{}) error {
 			log.Errorln("登记清理过期受信浏览器任务出错:", err)
 			return err
 		}
-		if err = core.GConfig.Tasks.AddTask(pntask.NewTask("清理过期登录令牌", "0 */5 * * * *", func(ctx context.Context) error {
+		if err = app.Tasks.AddTask(pntask.NewTask("清理过期登录令牌", "0 */5 * * * *", func(ctx context.Context) error {
 			n, perr := middleware.PurgeExpiredTokens(ctx, db)
 			if perr != nil {
 				log.Errorln("清理过期登录令牌出错:", perr)
@@ -101,8 +126,12 @@ func (Plugin) Setup(_ *fiber.App, args ...interface{}) error {
 			log.Errorln("登记清理过期登录令牌任务出错:", err)
 			return err
 		}
-		if err = logutils.StartAsyncWriter(core.GConfig.Tasks); err != nil {
+		if err = logutils.StartAsyncWriter(app.Tasks); err != nil {
 			log.Errorln("启动异步操作日志写入协程出错:", err)
+			return err
+		}
+		if err = session.Default().StartTouchFlusher(app.Tasks); err != nil {
+			log.Errorln("启动令牌活跃时间异步刷盘协程出错:", err)
 			return err
 		}
 	}
@@ -110,7 +139,7 @@ func (Plugin) Setup(_ *fiber.App, args ...interface{}) error {
 }
 
 // load 核对两种外部登录的配置，都对了才装上
-func load(db *sqlx.DB, l LdapConfig, o OidcConfig) error {
+func load(db *pgxpool.Pool, l LdapConfig, o OidcConfig) error {
 	if l.Enabled {
 		if err := l.check(); err != nil {
 			return err
@@ -135,15 +164,15 @@ func load(db *sqlx.DB, l LdapConfig, o OidcConfig) error {
 }
 
 // checkRoles 外部账号第一次登录时给的角色：两组都不能是空的（没有角色的账号登录不了），编码都要在角色表里
-func checkRoles(db *sqlx.DB, section string, adminRoles, userRoles []string) error {
+func checkRoles(db *pgxpool.Pool, section string, adminRoles, userRoles []string) error {
 	if len(adminRoles) == 0 || len(userRoles) == 0 {
 		return fmt.Errorf("配置文件里的 %s.AdminRoles、%s.UserRoles 不能是空的：外部账号第一次登录时按它们给角色", section, section)
 	}
 	all := slices.Concat(adminRoles, userRoles)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	var found []string
-	if err := db.SelectContext(ctx, &found, "select code from db_sys_role where code = any($1)", database.Array(all)); err != nil {
+	found, err := database.SelectScalar[string](ctx, db, "select code from db_sys_role where code = any($1)", database.Array(all))
+	if err != nil {
 		return fmt.Errorf("查 %s 配置里的角色: %w", section, err)
 	}
 	for _, code := range all {

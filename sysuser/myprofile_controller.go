@@ -3,10 +3,8 @@
 package sysuser
 
 import (
-	"database/sql"
-	"errors"
-
 	"github.com/pony5551/PnWind/core/controller"
+	"github.com/pony5551/PnWind/core/database"
 	"github.com/pony5551/PnWind/core/pncontext"
 	"github.com/pony5551/PnWind/syscore/service/authservice"
 	"github.com/pony5551/PnWind/syscore/utils"
@@ -31,7 +29,7 @@ func (c *MyProfileCont) Page_get(pnctx *pncontext.PnContext) error {
 		return respCode(pnctx, utils.Resp_code_authFail30002)
 	}
 	p, err := c.SVC.Get(pnctx, userId)
-	if errors.Is(err, sql.ErrNoRows) {
+	if database.IsNoRows(err) {
 		return respCode(pnctx, utils.Resp_code_loginFail10002)
 	}
 	if err != nil {
@@ -123,7 +121,7 @@ func (c *MyProfileCont) Page_password(pnctx *pncontext.PnContext) error {
 		return respCode(pnctx, utils.Resp_code_loginFail10041)
 	}
 	cur, err := c.SVC.Password(pnctx, userId)
-	if errors.Is(err, sql.ErrNoRows) {
+	if database.IsNoRows(err) {
 		return respCode(pnctx, utils.Resp_code_loginFail10002)
 	}
 	if err != nil {

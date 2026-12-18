@@ -76,7 +76,7 @@ func BuildUpsertSQL(
 			return "", err
 		}
 		fieldNames = append(fieldNames, qField)
-		placeholders = append(placeholders, ":"+field)
+		placeholders = append(placeholders, "@"+field)
 
 		if slices.Contains(primaryKeys, field) || slices.Contains(excludeFromUpdate, field) {
 			continue

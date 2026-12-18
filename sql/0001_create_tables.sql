@@ -24,17 +24,22 @@ CREATE TABLE db_sys_admin (
     created_ip    varchar(100) NOT NULL,
     created_at    timestamptz  NOT NULL DEFAULT CURRENT_TIMESTAMP,
     deleted_at    timestamptz,                         -- NULL 表示没有删除
-    totp_secret   varchar(64)  NOT NULL DEFAULT '',    -- 两步验证的密钥（base32）；空串表示没有开
+    totp_secret   varchar(255) NOT NULL DEFAULT '',    -- 两步验证的密钥（base32 或 enc:v1: AES-256-GCM 密文）；空串表示没有开
     auth_src      varchar(16)  NOT NULL DEFAULT '',    -- 账号的来源：空串本地，ldap、oidc 是第一次外部登录时建的
     ext_id        varchar(255) NOT NULL DEFAULT '',    -- 外部账号的标识：LDAP 的 DN、OIDC 的 sub；本地账号是空串
     remark        text         NOT NULL DEFAULT '',    -- 备注
     CONSTRAINT db_sys_admin_pkey PRIMARY KEY (id),
-    CONSTRAINT db_sys_admin_user_id_key UNIQUE (user_id),
-    CONSTRAINT db_sys_admin_username_key UNIQUE (username)
+    CONSTRAINT db_sys_admin_user_id_key UNIQUE (user_id)
 );
 ALTER SEQUENCE db_sys_admin_id_seq OWNED BY db_sys_admin.id;
+-- 仅约束未软删除管理员的登录名唯一（保持索引名 db_sys_admin_username_key 与业务 DupErr 映射一致）
+CREATE UNIQUE INDEX db_sys_admin_username_key ON db_sys_admin USING btree (username) WHERE deleted_at IS NULL;
 -- 一个外部账号只对应一行：外部登录按 (auth_src, ext_id) 找到它
 CREATE UNIQUE INDEX idx_db_sys_admin__auth_src_ext_id ON db_sys_admin USING btree (auth_src, ext_id) WHERE ext_id <> '';
+-- 高频部门数据范围过滤与手机号/邮箱检索的部分索引（跳过软删除行与空串）
+CREATE INDEX idx_db_sys_admin__dept_id ON db_sys_admin USING btree (dept_id) WHERE deleted_at IS NULL;
+CREATE INDEX idx_db_sys_admin__phone ON db_sys_admin USING btree (phone) WHERE deleted_at IS NULL AND phone <> '';
+CREATE INDEX idx_db_sys_admin__email ON db_sys_admin USING btree (email) WHERE deleted_at IS NULL AND email <> '';
 COMMENT ON TABLE db_sys_admin IS '管理员';
 COMMENT ON COLUMN db_sys_admin.user_id IS '用户id';
 COMMENT ON COLUMN db_sys_admin.username IS '登录名';
@@ -54,7 +59,7 @@ COMMENT ON COLUMN db_sys_admin.last_login_at IS '最近一次登录的时间';
 COMMENT ON COLUMN db_sys_admin.created_ip IS '创建时的ip';
 COMMENT ON COLUMN db_sys_admin.created_at IS '创建时间';
 COMMENT ON COLUMN db_sys_admin.deleted_at IS '删除时间，NULL 表示没有删除';
-COMMENT ON COLUMN db_sys_admin.totp_secret IS '两步验证的密钥（base32），空串表示没有开';
+COMMENT ON COLUMN db_sys_admin.totp_secret IS '两步验证的密钥（base32 或 enc:v1: 密文），空串表示没有开';
 COMMENT ON COLUMN db_sys_admin.auth_src IS '账号的来源：空串本地，ldap，oidc';
 COMMENT ON COLUMN db_sys_admin.ext_id IS '外部账号的标识：LDAP 的 DN、OIDC 的 sub';
 COMMENT ON COLUMN db_sys_admin.remark IS '备注';
@@ -102,6 +107,7 @@ CREATE TABLE db_sys_role (
     CONSTRAINT db_sys_role_code_key UNIQUE (code)
 );
 ALTER SEQUENCE db_sys_role_id_seq OWNED BY db_sys_role.id;
+CREATE INDEX idx_db_sys_role__parent_id ON db_sys_role USING btree (parent_id);
 COMMENT ON TABLE db_sys_role IS '角色';
 COMMENT ON COLUMN db_sys_role.parent_id IS '上级角色的id，0 表示顶级';
 COMMENT ON COLUMN db_sys_role.name IS '角色名称';
@@ -123,26 +129,26 @@ CREATE TABLE db_sys_menus (
     parent_id bigint NOT NULL DEFAULT 0,
     title character varying(255) NOT NULL,
     name character varying(100) NOT NULL,
-    path character varying(500),
-    component character varying(500),
+    path character varying(500) NOT NULL DEFAULT '',
+    component character varying(500) NOT NULL DEFAULT '',
     rank integer NOT NULL DEFAULT 1,
-    redirect character varying(500),
-    icon character varying(100),
-    extra_icon character varying(100),
-    enter_transition character varying(100),
-    leave_transition character varying(100),
-    active_path character varying(500),
+    redirect character varying(500) NOT NULL DEFAULT '',
+    icon character varying(100) NOT NULL DEFAULT '',
+    extra_icon character varying(100) NOT NULL DEFAULT '',
+    enter_transition character varying(100) NOT NULL DEFAULT '',
+    leave_transition character varying(100) NOT NULL DEFAULT '',
+    active_path character varying(500) NOT NULL DEFAULT '',
     auths jsonb,
-    frame_src character varying(1000),
-    frame_loading boolean DEFAULT true,
-    keep_alive boolean DEFAULT false,
-    hidden_tag boolean DEFAULT false,
-    fixed_tag boolean DEFAULT false,
-    show_link boolean DEFAULT true,
-    show_parent boolean DEFAULT false,
+    frame_src character varying(1000) NOT NULL DEFAULT '',
+    frame_loading boolean NOT NULL DEFAULT true,
+    keep_alive boolean NOT NULL DEFAULT false,
+    hidden_tag boolean NOT NULL DEFAULT false,
+    fixed_tag boolean NOT NULL DEFAULT false,
+    show_link boolean NOT NULL DEFAULT true,
+    show_parent boolean NOT NULL DEFAULT false,
     loged boolean NOT NULL DEFAULT false,
-    created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP,
-    updated_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP,
+    created_at timestamp with time zone NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at timestamp with time zone NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT db_sys_menus_pkey PRIMARY KEY (id)
 );
 ALTER SEQUENCE db_sys_menus_id_seq OWNED BY db_sys_menus.id;
@@ -182,17 +188,18 @@ CREATE TABLE db_sys_dept (
     id bigint NOT NULL DEFAULT nextval('db_sys_dept_id_seq'::regclass),
     parent_id bigint NOT NULL DEFAULT 0,
     name character varying(50) NOT NULL,
-    principal character varying(50),
-    phone character varying(50),
-    email character varying(100),
+    principal character varying(50) NOT NULL DEFAULT '',
+    phone character varying(50) NOT NULL DEFAULT '',
+    email character varying(100) NOT NULL DEFAULT '',
     sort integer NOT NULL DEFAULT 0,
     status smallint NOT NULL DEFAULT 0,
-    remark text,
+    remark text NOT NULL DEFAULT '',
     created_at timestamp with time zone NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT db_sys_dept_pkey PRIMARY KEY (id),
     CONSTRAINT db_sys_dept_name_key UNIQUE (name)
 );
 ALTER SEQUENCE db_sys_dept_id_seq OWNED BY db_sys_dept.id;
+CREATE INDEX idx_db_sys_dept__parent_id ON db_sys_dept USING btree (parent_id);
 COMMENT ON COLUMN db_sys_dept.parent_id IS '上级部门';
 COMMENT ON COLUMN db_sys_dept.name IS '部门名称';
 COMMENT ON COLUMN db_sys_dept.principal IS '部门负责人';
@@ -264,6 +271,7 @@ CREATE TABLE db_sys_logopt (
 );
 ALTER SEQUENCE db_sys_logopt_id_seq OWNED BY db_sys_logopt.id;
 CREATE INDEX idx_db_sys_logopt__created_at ON db_sys_logopt USING btree (created_at);
+CREATE INDEX idx_db_sys_logopt__user_id ON db_sys_logopt USING btree (user_type, user_id, id DESC);
 COMMENT ON TABLE db_sys_logopt IS '操作日志';
 COMMENT ON COLUMN db_sys_logopt.device_id IS '节点号';
 COMMENT ON COLUMN db_sys_logopt.user_type IS '用户类型：1 管理员，2 用户';
@@ -302,12 +310,13 @@ CREATE TABLE db_sys_users (
     deleted_at     timestamptz,                           -- NULL 表示没有删除
     avatar         text          NOT NULL DEFAULT '',     -- 头像
     CONSTRAINT db_sys_users_pkey PRIMARY KEY (id),
-    CONSTRAINT db_sys_users_user_id_key UNIQUE (user_id),
-    CONSTRAINT db_sys_users_email_key UNIQUE (email),
-    CONSTRAINT db_sys_users_phone_key UNIQUE (phone)
+    CONSTRAINT db_sys_users_user_id_key UNIQUE (user_id)
 );
 ALTER SEQUENCE db_sys_users_id_seq OWNED BY db_sys_users.id;
 ALTER SEQUENCE db_sys_users_user_id_seq OWNED BY db_sys_users.user_id;
+-- 仅约束未软删除用户的邮箱与手机号唯一（保持索引名与业务 DupErr 映射一致）
+CREATE UNIQUE INDEX db_sys_users_email_key ON db_sys_users USING btree (email) WHERE deleted_at IS NULL;
+CREATE UNIQUE INDEX db_sys_users_phone_key ON db_sys_users USING btree (phone) WHERE deleted_at IS NULL;
 COMMENT ON TABLE db_sys_users IS '用户';
 COMMENT ON COLUMN db_sys_users.user_id IS '用户编号';
 COMMENT ON COLUMN db_sys_users.name IS '名称：个人填姓名，企业填全称';

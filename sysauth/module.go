@@ -12,6 +12,8 @@ type authModule struct {
 	poolName string
 }
 
+var _ core.Initializer = (*authModule)(nil)
+
 // Module 返回认证与管理员个人中心模块（默认注册到 "web" 路由池）。
 // 包含：管理员登录退出（/sysauth/auth）、普通用户登录（/sysuser/auth）、管理员个人中心（/sysauth/profile）。
 func Module(poolName ...string) core.Module {

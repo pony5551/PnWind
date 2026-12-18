@@ -15,18 +15,32 @@ import (
 	"github.com/gofiber/fiber/v3"
 )
 
-// basePathRegistry 按 (SysConfig 实例, 路由组名) 记录需鉴权页面的权限前缀（默认 m_<path.Base>，可经 WithPermPrefix 自定义）到完整路径的映射。
-// 启动期拦截同一路由组内相同权限前缀碰撞，杜绝跨模块权限键混淆，
-// 同时不干扰公开页面（如登录页）及彼此独立的路由组（如 web 与 api）。
-type baseRegistryKey struct {
-	conf     *core.SysConfig
-	poolName string
+// permIndexKey 是挂在 core.App.SysExtension 上的路由权限前缀防碰撞索引键，
+// 避免包级全局 map 长期持有短生命周期测试 App 引用导致内存泄漏。
+const permIndexExtKey = "pnwind.routers.perm_index"
+
+type permIndexStore struct {
+	mu     sync.Mutex
+	byPool map[string]map[string]string
 }
 
-var (
-	basePathMu       sync.Mutex
-	basePathRegistry = make(map[baseRegistryKey]map[string]string)
-)
+func appPermIndex(conf *core.SysConfig) *permIndexStore {
+	if conf == nil {
+		conf = core.GConfig
+	}
+	if existing, ok := core.GetExt[*permIndexStore](conf, permIndexExtKey); ok && existing != nil {
+		return existing
+	}
+	fresh := &permIndexStore{byPool: make(map[string]map[string]string)}
+	if conf.SysExtension != nil {
+		if prev, loaded := conf.SysExtension.LoadOrStore(permIndexExtKey, fresh); loaded {
+			if s, ok := prev.(*permIndexStore); ok && s != nil {
+				return s
+			}
+		}
+	}
+	return fresh
+}
 
 // RegisterOption 是注册控制器时的可选声明项。
 type RegisterOption func(*Page)
@@ -92,19 +106,19 @@ func registerPage[T any](Conf *core.SysConfig, poolName string, pagePath string,
 
 	// 仅对需要鉴权的页面检查同一路由组内的权限前缀碰撞（防止权限键 <prefix>:<act> 混淆）
 	if !public {
-		basePathMu.Lock()
-		regKey := baseRegistryKey{conf: Conf, poolName: poolName}
-		idx := basePathRegistry[regKey]
+		store := appPermIndex(Conf)
+		store.mu.Lock()
+		idx := store.byPool[poolName]
 		if idx == nil {
 			idx = make(map[string]string)
-			basePathRegistry[regKey] = idx
+			store.byPool[poolName] = idx
 		}
 		if existing, exists := idx[permKey]; exists && existing != normPath {
-			basePathMu.Unlock()
+			store.mu.Unlock()
 			log.Panicf("RegisterController: 路由组 %s 内页面权限前缀 %q 碰撞（已注册 %s，新注册 %s），请通过 routers.WithPermPrefix 指定独立前缀，启动终止", poolName, permKey, existing, normPath)
 		}
 		idx[permKey] = normPath
-		basePathMu.Unlock()
+		store.mu.Unlock()
 	}
 
 	if loaded := Conf.GetPagePool(poolName).Store(normPath, page); loaded {

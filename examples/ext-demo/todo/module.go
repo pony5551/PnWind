@@ -61,7 +61,7 @@ func (c *TodoCont) Page_list(pnctx *pncontext.PnContext) error {
 	where := " WHERE 1=1"
 	args := map[string]any{}
 	if params.Keyword != "" {
-		where += ` AND title LIKE :kw ESCAPE '\'`
+		where += ` AND title LIKE @kw ESCAPE '\'`
 		args["kw"] = utils.EscapeLikeParam(params.Keyword)
 	}
 	ctx, cancel := pnctx.DBContext()
@@ -71,7 +71,7 @@ func (c *TodoCont) Page_list(pnctx *pncontext.PnContext) error {
 		ctx,
 		pnctx.DB,
 		"SELECT COUNT(*) FROM db_demo_todo"+where,
-		"SELECT id, title, done, owner_id, created_at FROM db_demo_todo"+where+" ORDER BY id DESC LIMIT :limit OFFSET :offset",
+		"SELECT id, title, done, owner_id, created_at FROM db_demo_todo"+where+" ORDER BY id DESC LIMIT @limit OFFSET @offset",
 		args,
 		utils.PageParams{CurrentPage: params.CurrentPage, PageSize: params.PageSize},
 	)

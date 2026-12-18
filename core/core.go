@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/pony5551/PnWind/core/cache"
+	"github.com/pony5551/PnWind/core/clustersync"
 	"github.com/pony5551/PnWind/core/database"
 	"github.com/pony5551/PnWind/core/pnlibs"
 	log "github.com/pony5551/PnWind/core/pnlogrus"
@@ -16,8 +17,10 @@ import (
 	"github.com/pony5551/PnWind/core/service"
 
 	"github.com/gofiber/fiber/v3"
-	"github.com/gofiber/template/html/v2"
 )
+
+// BuildVersion 是构建版本号，默认 "2.0.0"，可在编译期通过 -ldflags "-X github.com/pony5551/PnWind/core.BuildVersion=..." 覆盖。
+var BuildVersion = "2.0.0"
 
 // Fiber HTTP 连接层的安全默认值：
 //   - BodyLimit 限制单次请求的整包内存缓冲上限，避免未鉴权大请求导致 OOM
@@ -39,7 +42,7 @@ func NewSysConfig() *SysConfig {
 		Conf:           nil,
 		DeviceId:       0,
 		ServerAddr:     ":3000",
-		ServerVersion:  "1.0.0",
+		ServerVersion:  BuildVersion,
 		SysApiEnabled:  true,
 		OpenDataDelete: false,
 		Debug:          false,
@@ -55,17 +58,18 @@ func NewSysConfig() *SysConfig {
 			IdleTimeout:   defaultIdleTimeout,
 			Concurrency:   defaultConcurrency,
 			ServerHeader:  "",
-			AppName:       "PnWind v1.0.0",
+			AppName:       "PnWind v" + BuildVersion,
 		},
 		IdGen:          nil,
 		Tasks:          pntask.NewManager(),
-		DbPool:         pnlibs.NewPnObjects[string, *database.DBConn](pnlibs.NewStringHash()),
+		DB:             database.NewManager(),
 		PagePool:       pnlibs.NewPnObjects[string, *pnlibs.PnObjects[string, any]](pnlibs.NewStringHash()),
 		Routers:        []router.Router{},
 		Services:       []service.Service{},
 		Modules:        []Module{},
 		SysConfigCache: pnlibs.NewPnObjects[string, string](pnlibs.NewStringHash()),
 		Cache:          cache.Default(),
+		ClusterSync:    clustersync.Default(),
 		SysExtension:   pnlibs.NewPnObjects[string, any](pnlibs.NewStringHash()),
 	}
 	// 雪花 ID 生成器不在这里建，也不用在这里读配置：这个函数在包初始化时就执行，比 main 早。
@@ -83,18 +87,16 @@ var GConfig = NewSysConfig()
 // Boot 服务启动入口
 //
 // 执行顺序：
-//   1. 雪花ID生成器初始化
-//   2. 视图引擎初始化（Views 为空时使用默认 html 引擎）
-//   3. Fiber 实例创建，注册健康检查，挂基础中间件（请求编号、访问日志、panic 兜底），见 middleware.go
-//   4. PreSetup 执行（全局中间件：压缩等）
-//   5. 业务路由注册（web / api）
-//   6. Setup 执行（静态文件兜底路由；走到这一步的请求不记访问日志）
-//   7. 安装服务插件（Services，见 core/service）：按顺序调各个插件的 Setup，插件在里面建好、启动自己。
-//      放在开始接收连接之前：页面收到请求时各模块都已经建好；哪个插件出错就不往下走、不监听
-//   8. 启动监听（配置里开了 ProxyProtocol 时解析 PROXY 协议头）和性能剖析（配置了 PprofAddr 才开），见 listen.go
-//   9. 等服务开始接收连接后，开始任务调度（见 pntask），
+//   1. 雪花ID生成器初始化与业务模块 Init
+//   2. Fiber 实例创建（若调用方显式配置了 Fiber.Views 则保留使用，不再默认挂载模板引擎），注册健康检查，挂基础中间件（请求编号、访问日志、panic 兜底），见 middleware.go
+//   3. PreSetup 执行（全局中间件：压缩、限流等）
+//   4. 业务路由注册（web / api）与模块自定义路由挂载
+//   5. Setup 执行（静态文件兜底路由；走到这一步的请求不记访问日志）
+//   6. 安装服务插件（Services，见 core/service）并启动模块 Starter
+//   7. 启动监听（配置里开了 ProxyProtocol 时解析 PROXY 协议头）和性能剖析（配置了 PprofAddr 才开），见 listen.go
+//   8. 等服务开始接收连接后，开始任务调度（见 pntask），
 //      等退出信号，优雅关闭（每一步都等到做完，不设超时）：
-//      等定时任务、常驻协程（服务插件常驻的部分也是常驻协程）全部结束 → exitFn → 停 HTTP、断开数据库 → 停性能剖析
+//      等定时任务、常驻协程（服务插件常驻的部分也是常驻协程）全部结束 → 模块 Stop → exitFn → 停 HTTP、断开数据库 → 停性能剖析
 //
 // 退出信号到第 9 步才登记：在这之前（服务还在启动）收到退出信号，进程按系统默认立刻结束。
 //
@@ -121,6 +123,16 @@ func Boot(c *SysConfig, exitFn func() error) error {
 		return err
 	}
 
+	// 若配置启用 PostgreSQL 原生 LISTEN/NOTIFY 且尚未手动注入自定义总线，则在模块 Init 前完成初始化
+	if c.ClusterSyncMode == "pg" && c.ClusterSyncBus().Mode() == "local" {
+		pgBus, bErr := clustersync.NewPGNotifyBus(c.MainPool(), "")
+		if bErr != nil {
+			log.Errorf("Boot Error: 初始化 PostgreSQL 集群同步总线失败: %v", bErr)
+			return bErr
+		}
+		c.SetClusterSync(pgBus)
+	}
+
 	// 按注册顺序初始化业务模块（可在 Init 中注册页面、扩展、事件钩子与定时任务）
 	for _, m := range c.Modules {
 		if initer, ok := m.(Initializer); ok {
@@ -131,15 +143,6 @@ func Boot(c *SysConfig, exitFn func() error) error {
 		}
 	}
 
-	if c.Fiber.Views == nil {
-		log.Println("Setting up default view engine")
-		engine := html.New("./views", ".tpl")
-		engine.Reload(c.Debug)
-		if c.SetupViewEngine != nil {
-			c.SetupViewEngine(engine)
-		}
-		c.Fiber.Views = engine
-	}
 	// 请求体上限：调用方未显式设置时补默认值，不再硬编码覆盖调用方已设定的值
 	if c.Fiber.BodyLimit <= 0 {
 		c.Fiber.BodyLimit = defaultBodyLimit
@@ -154,7 +157,7 @@ func Boot(c *SysConfig, exitFn func() error) error {
 	// 开启服务器
 	// 健康检查：注册在基础中间件的前面，不经过鉴权，不记访问日志
 	app.Get("/livez", livez)
-	app.Get("/readyz", readyz)
+	app.Get("/readyz", c.readyzHandler())
 	// 基础中间件：panic 兜底 → 安全响应头 → 请求编号 → 访问日志 → panic 兜底，顺序不能换（见 middleware.go）
 	app.Use(recoverPanic, securityHeaders, requestID, accessLog, recoverPanic)
 	if c.PreSetup != nil {
@@ -179,6 +182,12 @@ func Boot(c *SysConfig, exitFn func() error) error {
 		app.Use(noAccessLog) // 走到这一步的请求没有被任何一组路由接走，是冲着静态文件来的，不记访问日志
 		c.Setup(app)
 	}
+	// 启动集群缓存失效同步总线（单机 LocalBus 为空操作，PG/Redis 模式在 Tasks.Go 中托管常驻监听协程）
+	if err = c.ClusterSyncBus().Start(c.Tasks); err != nil {
+		log.Errorf("Boot Error: 启动集群同步总线 [%s] 失败: %v", c.ClusterSyncBus().Mode(), err)
+		return err
+	}
+
 	// 安装服务插件：按 Services 的顺序调各个插件的 Setup，插件在里面建好、启动自己（见 core/service）。
 	// 放在开始接收连接之前：页面收到请求时各模块都已经建好。哪个出错就不往下走、不监听，
 	// 已经登记的常驻协程由上面的 defer 等它们收尾
@@ -275,18 +284,16 @@ func Boot(c *SysConfig, exitFn func() error) error {
 		func() error {
 			// 先停 HTTP：不再接收新连接，一直等进行中的请求全部完成（无超时）
 			err := app.Shutdown()
-			// 再释放本次配置实例 c 的对象池和数据库（不硬编码全局 GConfig，避免测试或多实例串清）
+			// 再释放本次配置实例 c 的对象池和全部数据库连接池（不硬编码全局 GConfig，避免测试或多实例串清）
 			c.PagePool.Range(func(_ string, pool *pnlibs.PnObjects[string, any]) bool {
 				pool.Clear(nil)
 				return true
 			})
-			c.DbPool.Clear(func(value *database.DBConn) error {
-				if value != nil {
-					log.Printf("断开数据库: [%s],[%s],[%s]", value.DBConf.DBTag, value.DBConf.DBDriver, value.DBConf.DBName)
-					return value.DBClose()
+			if c.DB != nil {
+				if dbErr := c.DB.Close(); dbErr != nil {
+					log.Errorf("关闭数据库连接池出错: %v", dbErr)
 				}
-				return nil
-			})
+			}
 			return err
 		},
 		// 最后停性能剖析：等正在进行的剖析做完（无超时）。留到最后，退出等得久的时候还能用它看卡在哪里

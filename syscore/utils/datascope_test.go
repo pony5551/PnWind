@@ -2,20 +2,19 @@ package utils
 
 import (
 	"context"
-	"database/sql"
-	"database/sql/driver"
 	"errors"
-	"io"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
+
 	"github.com/pony5551/PnWind/core/cache"
 	"github.com/pony5551/PnWind/core/pncontext"
-	"github.com/pony5551/PnWind/sysmgr/models"
-
-	"github.com/jmoiron/sqlx"
+	"github.com/pony5551/PnWind/syscore/models"
 )
 
 type scopeMockState struct {
@@ -25,61 +24,90 @@ type scopeMockState struct {
 	cteCalls atomic.Int32
 }
 
-type scopeMockDriver struct{ state *scopeMockState }
+type scopeMockQuerier struct{ state *scopeMockState }
 
-func (d *scopeMockDriver) Open(string) (driver.Conn, error) {
-	return &scopeMockConn{state: d.state}, nil
+func (q *scopeMockQuerier) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
+	return pgconn.CommandTag{}, nil
 }
 
-type scopeMockConn struct{ state *scopeMockState }
-
-func (c *scopeMockConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unused") }
-func (c *scopeMockConn) Close() error                        { return nil }
-func (c *scopeMockConn) Begin() (driver.Tx, error)           { return &scopeMockTx{}, nil }
-func (c *scopeMockConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
-	return &scopeMockTx{}, nil
-}
-
-func (c *scopeMockConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
-	c.state.mu.Lock()
-	defer c.state.mu.Unlock()
-	if strings.Contains(query, "SELECT dept_id FROM db_sys_admin") {
-		return &scopeMockRows{cols: []string{"dept_id"}, rows: [][]driver.Value{{c.state.deptID}}}, nil
+func (q *scopeMockQuerier) Query(_ context.Context, sql string, _ ...any) (pgx.Rows, error) {
+	q.state.mu.Lock()
+	defer q.state.mu.Unlock()
+	if strings.Contains(sql, "SELECT dept_id FROM db_sys_admin") {
+		return &scopeMockInt64Rows{col: "dept_id", vals: []int64{q.state.deptID}, idx: -1}, nil
 	}
-	if strings.Contains(query, "WITH RECURSIVE sub") {
-		c.state.cteCalls.Add(1)
-		rows := make([][]driver.Value, len(c.state.subtree))
-		for i, id := range c.state.subtree {
-			rows[i] = []driver.Value{id}
-		}
-		return &scopeMockRows{cols: []string{"id"}, rows: rows}, nil
+	if strings.Contains(sql, "WITH RECURSIVE sub") {
+		q.state.cteCalls.Add(1)
+		cp := append([]int64(nil), q.state.subtree...)
+		return &scopeMockInt64Rows{col: "id", vals: cp, idx: -1}, nil
 	}
-	return &scopeMockRows{cols: []string{"id"}}, nil
+	return &scopeMockInt64Rows{col: "id", idx: -1}, nil
 }
 
-type scopeMockTx struct{}
+func (q *scopeMockQuerier) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	rows, err := q.Query(ctx, sql, args...)
+	if err != nil {
+		return scopeMockErrRow{err: err}
+	}
+	return &scopeMockSingleRow{rows: rows}
+}
 
-func (t *scopeMockTx) Commit() error   { return nil }
-func (t *scopeMockTx) Rollback() error { return nil }
+// scopeMockTx 显式实现 pgx.Tx，验证事务内调用 ResolveAdminScope 自动绕过缓存实时查库。
+type scopeMockTx struct{ *scopeMockQuerier }
 
-type scopeMockRows struct {
-	cols []string
-	rows [][]driver.Value
+func (t *scopeMockTx) Begin(context.Context) (pgx.Tx, error)                  { return t, nil }
+func (t *scopeMockTx) Commit(context.Context) error                           { return nil }
+func (t *scopeMockTx) Rollback(context.Context) error                         { return nil }
+func (t *scopeMockTx) SendBatch(context.Context, *pgx.Batch) pgx.BatchResults { return nil }
+func (t *scopeMockTx) LargeObjects() pgx.LargeObjects                         { return pgx.LargeObjects{} }
+func (t *scopeMockTx) Conn() *pgx.Conn                                        { return nil }
+func (t *scopeMockTx) CopyFrom(context.Context, pgx.Identifier, []string, pgx.CopyFromSource) (int64, error) {
+	return 0, errors.New("unused")
+}
+func (t *scopeMockTx) Prepare(context.Context, string, string) (*pgconn.StatementDescription, error) {
+	return nil, errors.New("unused")
+}
+
+type scopeMockErrRow struct{ err error }
+
+func (r scopeMockErrRow) Scan(...any) error { return r.err }
+
+type scopeMockSingleRow struct{ rows pgx.Rows }
+
+func (r *scopeMockSingleRow) Scan(dest ...any) error {
+	defer r.rows.Close()
+	if !r.rows.Next() {
+		return pgx.ErrNoRows
+	}
+	return r.rows.Scan(dest...)
+}
+
+type scopeMockInt64Rows struct {
+	col  string
+	vals []int64
 	idx  int
 }
 
-func (r *scopeMockRows) Columns() []string { return r.cols }
-func (r *scopeMockRows) Close() error      { return nil }
-func (r *scopeMockRows) Next(dest []driver.Value) error {
-	if r.idx >= len(r.rows) {
-		return io.EOF
-	}
-	copy(dest, r.rows[r.idx])
+func (r *scopeMockInt64Rows) Close()                        {}
+func (r *scopeMockInt64Rows) Err() error                    { return nil }
+func (r *scopeMockInt64Rows) CommandTag() pgconn.CommandTag { return pgconn.CommandTag{} }
+func (r *scopeMockInt64Rows) Conn() *pgx.Conn               { return nil }
+func (r *scopeMockInt64Rows) TypeMap() *pgtype.Map          { return nil }
+func (r *scopeMockInt64Rows) RawValues() [][]byte           { return nil }
+func (r *scopeMockInt64Rows) FieldDescriptions() []pgconn.FieldDescription {
+	return []pgconn.FieldDescription{{Name: r.col}}
+}
+func (r *scopeMockInt64Rows) Next() bool {
 	r.idx++
+	return r.idx < len(r.vals)
+}
+func (r *scopeMockInt64Rows) Scan(dest ...any) error {
+	*(dest[0].(*int64)) = r.vals[r.idx]
 	return nil
 }
-
-var scopeMockDriverSeq atomic.Int64
+func (r *scopeMockInt64Rows) Values() ([]any, error) {
+	return []any{r.vals[r.idx]}, nil
+}
 
 func TestResolveAdminScopeSubtreeCache(t *testing.T) {
 	prev := cache.Default()
@@ -87,14 +115,7 @@ func TestResolveAdminScopeSubtreeCache(t *testing.T) {
 	t.Cleanup(func() { cache.SetDefault(prev) })
 
 	st := &scopeMockState{deptID: 10, subtree: []int64{10, 11, 12}}
-	drvName := "pnwind_scope_mock_" + string(rune('a'+scopeMockDriverSeq.Add(1)))
-	sql.Register(drvName, &scopeMockDriver{state: st})
-	rawDB, err := sql.Open(drvName, "")
-	if err != nil {
-		t.Fatalf("打开 mock db 失败: %v", err)
-	}
-	defer rawDB.Close()
-	db := sqlx.NewDb(rawDB, "pgx")
+	db := &scopeMockQuerier{state: st}
 
 	pnctx := &pncontext.PnContext{
 		TokenList: &models.SysTokenList{
@@ -117,12 +138,8 @@ func TestResolveAdminScopeSubtreeCache(t *testing.T) {
 	}
 
 	// 3. 事务内查询：绕过读缓存实时查库，确保事务快照一致
-	tx, err := db.BeginTxx(ctx, nil)
-	if err != nil {
-		t.Fatalf("BeginTxx 失败: %v", err)
-	}
+	tx := &scopeMockTx{scopeMockQuerier: db}
 	sTx, err := ResolveAdminScope(ctx, tx, pnctx)
-	_ = tx.Rollback()
 	if err != nil || len(sTx.AllowedDeptIDs) != 3 || st.cteCalls.Load() != 2 {
 		t.Fatalf("事务内应实时查库: sTx=%+v err=%v cte=%d", sTx, err, st.cteCalls.Load())
 	}
