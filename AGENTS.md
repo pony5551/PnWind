@@ -48,13 +48,13 @@ PnWind：Go 中后台用户管理框架（Fiber v3 · pgx/v5/pgxpool · PostgreS
 | `core/pnmigrate/` | 命名空间 SQL 迁移引擎（`db_sys_migrations`、PG 咨询锁、SHA-256 校验和、`Status`/`Up`/`Baseline`） |
 | `core/pnlibs/` | 通用库：并发 map `PnObjects`、雪花 ID、`ExitWatch` 等 |
 | `syscore/models/` | 平台级共享身份、令牌、菜单与配置数据契约（彻底阻断 `syscore -> sys*` 反向依赖，配合根级 `arch_test.go` AST 门禁） |
-| `syscore/session/` | 统一会话认证存储（`Principal` 只读缓存 + 16 分片 `TypedCache` L1 + `Singleflight` + 可选外部 L2 + 20s 批量 `UNNEST` 异步活跃时间刷新器 + 集群即时吊销广播） |
+| `syscore/session/` | 统一会话认证存储（`Principal` 只读缓存 + 16 分片有界 `TypedCache` L1 + `Singleflight` + `revokeGen` 代际防旧会话复活 + 可选外部 L2 + 20s 批量 `UNNEST` 异步活跃时间刷新器 + 集群即时吊销广播） |
 | `syscore/routers/` | 页面注册（`RegisterController`、`WithPermPrefix`、`LoginOnly`、`AuditActs`、`RegisteredPages`、按 `core.App` 隔离路由索引）、路由安装、act 分发 |
 | `syscore/hooks/` | 平台级强类型多播事件总线（登录前后、会话吊销、用户/角色/配置变更） |
 | `syscore/settings/` | Schema 化分组系统配置注册中心（`Registry`/`Default`/`GroupSpec`/`FieldSpec`，支持业务模块动态注册配置分组） |
 | `syscore/middleware/` | 登录校验（`NewAuth(app)` 接入 `syscore/session` 零 DB 热路径鉴权，支持 `JwtPreviousSecret` 双密钥无感轮换）、30s 菜单权限快照与集群同步、操作日志审计入口（`auth_jwt.go`） |
 | `syscore/logutils/` | 操作日志入库（脱敏 + 有界异步 `pgx.Batch` 批写 + `Stats()` 运行期队列指标快照） |
-| `syscore/utils/` | 响应码（`mgr_define.go`）、统一的错误出口（`ErrorHandler`）、双轨 Argon2id/bcrypt 口令引擎（`password.go`）、部门数据权限与子树缓存（`datascope.go`，命中内联 `DeptID` 免查库）、泛型分页助手 `QueryPage[T]`、页面常用的助手函数 |
+| `syscore/utils/` | 响应码（`mgr_define.go`）、统一的错误出口（`ErrorHandler`）、双轨 Argon2id/bcrypt 口令引擎（`password.go`，内置全局 `[2, 8]` 有界并发信号量防高并发 OOM）、部门数据权限与子树缓存（`datascope.go`，命中内联 `DeptID` 免查库）、泛型分页助手 `QueryPage[T]`、页面常用的助手函数 |
 | `syscore/PnWebSocket/` | WebSocket（`/ws`，拆分为 `hub.go`/`client.go`/`handler.go`，`UseWebSocketForApp` 仅限管理员 `user_type=1` 接入，登录广播至多 2 次序列化，经 `hooks.OnSessionRevoked` 与集群总线同步踢线，关闭码 `4001`） |
 | `syscore/service/authservice/` | 登录增强核心与 `authservice.Module()`：LDAP/OIDC 外部认证、TOTP 两步验证（支持 `DataEncKey` AES-256-GCM 静态信封加密）、受信浏览器登记与过期清理、基于泛型 `dualLRU[V]` 的管理员与用户登录/改密独立限流、异步日志与会话活跃刷写托管及普通用户登录核对（`CheckLogin` / `CheckLoginWithMode`） |
 | `sysauth/` | 管理员登录/退出（本地/LDAP/OIDC/TOTP/受信浏览器）、管理员个人中心（`/sysauth/profile`）、普通用户登录（`/sysuser/auth`），导出 `Module()` |

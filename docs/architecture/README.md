@@ -156,10 +156,10 @@ flowchart LR
 | `core/pncontext/`、`core/validation/` | 请求上下文 `PnContext`（`Bind`/`RespOK`/`RespErr`/`Tx`/`DBContext`）与结构体标签校验 | [01](01-内核与装配生命周期.md) |
 | `core/database/`、`core/pnmigrate/`、`core/cache/`、`core/clustersync/` | 多库 `Manager`（原生 `pgx/v5/pgxpool` 与独立 ClickHouse `*sql.DB`）、泛型查询/事务/管道批处理原语、命名空间 SQL 迁移器、16 分片有界缓存与 `TypedCache`、三模式集群同步总线 | [01](01-内核与装配生命周期.md) |
 | `core/pntask/`、`core/pnpartmgr/`、`core/pnlogrus/`、`core/pnlibs/` | 定时与常驻任务调度、按月分区表管理、日志、并发容器 `PnObjects`/雪花 ID/`ExitWatch` | [01](01-内核与装配生命周期.md) |
-| `syscore/models/`、`syscore/session/`、`arch_test.go` | 平台共享数据契约、统一只读会话缓存（L1 `TypedCache` + `Singleflight` + 20s `UNNEST` 批量刷活 + 集群吊销）与 AST 架构分层门禁 | [02](02-认证鉴权与安全链路.md) |
+| `syscore/models/`、`syscore/session/`、`arch_test.go` | 平台共享数据契约、统一只读会话缓存（有界 L1 `TypedCache` + `Singleflight` + `revokeGen` 防旧会话复活 + 20s `UNNEST` 批量刷活 + 集群吊销）与 AST 架构分层门禁 | [02](02-认证鉴权与安全链路.md) |
 | `syscore/routers/`、`syscore/middleware/` | 每 App 隔离路由注册、方法白名单、`LoginOnly`/`WithPermPrefix`/`RegisteredPages`、JWT 鉴权、30s 菜单权限快照缓存（集群联动失效） | [02](02-认证鉴权与安全链路.md) |
 | `syscore/service/authservice/`、`syscore/PnWebSocket/` | LDAP/OIDC 认证、TOTP、受信浏览器、双端独立限流守卫、`/ws` 单一 Hub 与 `4001` 实时踢线 | [02](02-认证鉴权与安全链路.md) |
-| `syscore/hooks/`、`syscore/settings/`、`syscore/logutils/`、`syscore/utils/` | 多播事件总线、Schema 分组配置中心、脱敏异步批量审计日志、双轨口令/RBAC/`DataScope`/泛型分页 `QueryPage[T]` | [02](02-认证鉴权与安全链路.md) · [03](03-系统管理模块与数据模型.md) |
+| `syscore/hooks/`、`syscore/settings/`、`syscore/logutils/`、`syscore/utils/` | 多播事件总线、Schema 分组配置中心、单遍扫描脱敏异步批量审计日志、双轨口令（含 Argon2id 并发信号量护栏）/RBAC/`DataScope`/泛型分页 `QueryPage[T]` | [02](02-认证鉴权与安全链路.md) · [03](03-系统管理模块与数据模型.md) |
 | `sysauth/`、`sysuser/`、`sysmgr/` | 三大内置业务模块（均导出标准 `Module()`，详见各分册） | [02](02-认证鉴权与安全链路.md) · [03](03-系统管理模块与数据模型.md) |
 | `sql/` | `0001_create_tables.sql`、`0002_seed_data.sql`、`embed.go` 嵌入迁移源与历史存量升级脚本 `upgrade_*.sql` | [03](03-系统管理模块与数据模型.md) |
 | `frontend/mgr-vue/` | 基于 Vue 3 + Element Plus 的 `PnWind Vue Core` 管理与用户双端前端 | [04](04-前端架构与二次开发扩展指南.md) |
