@@ -125,6 +125,7 @@ _bin/
 
 ## 开发
 
+- 系统整体架构、模块链路导图与 ER 数据模型：[docs/architecture/README.md](docs/architecture/README.md)。
 - 怎么写一个页面、数据库的约定、日志和后台任务的用法、不能碰的红线：[AGENTS.md](AGENTS.md)。
 - 内核的结构、启动和退出的流程、每个配置项、缓存与迁移引擎：[core/CORE.md](core/CORE.md)。
 - 外部业务项目作为 Go 底座二次开发示例：[examples/ext-demo/README.md](examples/ext-demo/README.md)。

@@ -26,7 +26,7 @@ PnWind：Go 中后台用户管理框架（Fiber v3 · sqlx · PostgreSQL），�
 
 1. **L0–L4 风险分级执行**：动手前按风险定级（**风险优先于行数**，涉及鉴权、RBAC、口令、并发、退出或表结构迁移一律提级至 L3–L4），按级走最小必要流程；不以省 token 牺牲正确性。
 2. **代码修后只读复核（L0 外零豁免）**：交付前必须针对最终 `git diff` 逐项复核改动边界、逐句需求对齐、反向调用链零破坏、零静默吞错、资源与锁序安全、三平台与跨版本兼容、规范注释完整性及文档实时同步。
-3. **结构与契约变更同提交同步文档**：凡增删改包/模块/路由/扩展契约/数据表/升级脚本/配置项或前端公共原语，必须在同一提交内同步更新 `AGENTS.md`、`core/CORE.md`、`README.md` 与 `project-memory/`。
+3. **结构与契约变更同提交同步文档**：凡增删改包/模块/路由/扩展契约/数据表/升级脚本/配置项或前端公共原语，必须在同一提交内同步更新 `docs/architecture/`、`AGENTS.md`、`core/CORE.md`、`README.md` 与 `project-memory/`。
 4. **模块单向边界**：根目录 Go 文件仅保留 `main.go`；`core/` 严禁反向依赖 `syscore/`，`syscore/` 严禁反向依赖页面业务包，独立业务模块间严禁互相 `import`（跨模块解耦统一经 `core.RegisterExt` / `syscore/hooks` / `syscore/settings`）。
 5. **叫停无条件立即停一切**：维护者发出“停 / 停止”指令时，立即中止当前动作并逐个终止确认全部后台子代理、工作流与测试进程，此后不再执行任何编译、改文件或提交，仅汇报现状。
 6. **常态化质量审查口令**：收到 **`全仓代码质量审查`**、**`代码质量审查 <模块>`** 或 **`提交前增量快检`** 时，先只读六维审查并全仓反查调用链去误报，按 `Batch 1 零风险止血 / Batch 2 拍板清理 / Batch 3 渐进模块化` 交维护者拍板后再分批落地。
@@ -58,6 +58,7 @@ PnWind：Go 中后台用户管理框架（Fiber v3 · sqlx · PostgreSQL），�
 | `sysuser/` | 普通用户端页面（用户个人中心 `/sysuser/myprofile`，`menu_class = 1`），导出 `Module()` |
 | `sysmgr/` | 八个系统页面（含角色仅超管删除、菜单权限扫描同步 `syncpreview`/`syncapply`、基础设置 Schema 分组接口 `schemaget`/`schemasave`）与通道隔离工作台概览（`/sysmgr/dashboard/overview`），导出 `Module()`（附带底座 SQL 迁移源） |
 | `sql/` | `0001_create_tables.sql` 建表，`0002_seed_data.sql` 初始数据，`embed.go` 嵌入迁移源，`upgrade_<日期>_<表名>.sql` 升级脚本 |
+| `docs/architecture/` | 系统整体架构实现文档与 Mermaid 链路/时序/ER 导图（`README.md` 及 `01`–`04` 分册）；**改结构与契约同提交同步更新** |
 | `examples/ext-demo/` | 外部业务项目直接 `go get` 引入 PnWind 挂载自定义 `Module()` 的完整示例 |
 | `conf/` | 配置文件 `dbconfig.json`。运行时用的那一份里有数据库口令和签名密钥：内容不要输出，不要复制到别处 |
 | `views/` | 模板目录 |
