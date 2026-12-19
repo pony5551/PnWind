@@ -87,7 +87,7 @@ PnWind：Go 中后台用户管理框架（Fiber v3 · pgx/v5/pgxpool · PostgreS
 
 需要 Go 1.26.12 及以上。
 
-静态检查另有 golangci-lint，配置是仓库根目录的 `.golangci.yml`。不用安装，直接从源码运行（第一次要下载、构建，之后走缓存）：`go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run ./...`。不在检查范围里的仅有一处：项目自带的通用库 `core/pnlibs/`（`core/util/` 与 `syscore/utils/` 均已纳入全仓门禁）。
+静态检查另有 golangci-lint，配置是仓库根目录的 `.golangci.yml`。不用安装，直接从源码运行（第一次要下载、构建，之后走缓存）：`go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0 run ./...`。不在检查范围里的仅有一处：项目自带的通用库 `core/pnlibs/`（`core/util/` 与 `syscore/utils/` 均已纳入全仓门禁）。
 
 要起服务做测试时，用自己的端口和运行目录，不占 9001；收尾只结束自己启动的那个进程，不按名字结束。
 

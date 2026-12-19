@@ -11,7 +11,11 @@ export default defineComponent({
     }
   },
   render() {
-    if (typeof this.icon === "object") addIcon(this.icon, this.icon);
+    // Vue 3.5.48 将未声明 type 的 prop 在 typeof === "object" 分支收窄为 object，
+    // 保持既有离线图标对象注册逻辑不变，显式断言以匹配 addIcon 类型签名。
+    if (typeof this.icon === "object") {
+      addIcon(this.icon as any, this.icon as any);
+    }
     const attrs = this.$attrs;
     if (typeof this.icon === "string") {
       return h(
