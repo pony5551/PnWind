@@ -73,7 +73,7 @@ type SysConfig struct { ... }
 | `PprofAddr` | `string` | 性能剖析的监听地址，空着不开，见"性能剖析（pprof）说明" |
 | `SysApiEnabled` | `bool` | 是否启用系统内置 API（现在没有代码读它）|
 | `OpenDataDelete` | `bool` | 是否对非超级管理员开放数据删除操作（默认 `false`；超级管理员 `user_type=1` 且 `user_id="superadmin"` 不受该开关限制）|
-| `Debug` | `bool` | 调试模式（默认 `false`），影响模板热重载、调试入口页并自动将 `core/pnlogrus` 切至 `Debug` 级别 |
+| `Debug` | `bool` | 调试模式（默认 `false`），开启 `/web/` 路由清单调试入口页并自动将 `core/pnlogrus` 切至 `Debug` 级别 |
 | `AutoMigrate` | `bool` | 是否在启动期自动执行已注册模块的 SQL 迁移（默认 `false`，生产环境建议通过 `PnWind migrate up` 显式执行）|
 | `LogDir` / `LogFileOnly` / `LogKeepDays` / `LogLevel` | `string` / `bool` / `int` / `string` | 日志目录、仅写文件开关、保留天数与运行日志级别（`debug`/`info`/`warn`/`error`，由 `ApplyConfig()` 统一应用并支持 `PNWIND_LOG_*` 环境变量覆盖）|
 | `Fiber` | `fiber.Config` | Fiber 框架配置 |
@@ -498,7 +498,7 @@ log.Errorf("请求 %s 出错: %v", path, err) // 带 f：按格式串
 
 ## 注意事项
 
-- `GConfig.Debug` 默认为 `false`（由配置文件 `Debug` 控制），生产环境应保持 `false`；仅本地开发需要模板热重载或查看 `/web/` 路由清单时设为 `true`
+- `GConfig.Debug` 默认为 `false`（由配置文件 `Debug` 控制），生产环境应保持 `false`；仅本地开发需要查看 `/web/` 路由清单或开启 `Debug` 级别日志时设为 `true`
 - `OpenDataDelete` 控制是否对非超级管理员开放数据删除接口，生产环境应保持 `false`；超级管理员（`user_type=1` 且 `user_id="superadmin"`）不受该开关限制
 - `core/util` 的 `PnHttpGet` / `PnHttpPost` / `HttpPost` / `HttpPostEx` 保持默认兼容（支持可信内网地址调用，带超时与 10MB 响应体上限）；凡涉及外部回调、Webhook 或用户可控 URL，请显式使用 `PnHttpGetSafe` / `PnHttpPostSafe`（经 `SafeDial` 拦截环回、私网、云元数据 `169.254.169.254`、`0.0.0.0/8` 与 CGNAT 地址并防 DNS Rebinding）
 - `GConfig.IdGen` 由 `Boot` 第 1 步创建，在这之前是 nil；`Boot()` 返回时会调用 `Stop()`，业务代码不应在 `Boot()` 返回后继续使用

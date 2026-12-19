@@ -64,7 +64,6 @@ PnWind：Go 中后台用户管理框架（Fiber v3 · pgx/v5/pgxpool · PostgreS
 | `docs/architecture/` | 系统整体架构实现文档与 Mermaid 链路/时序/ER 导图（`README.md` 及 `01`–`04` 分册）；**改结构与契约同提交同步更新** |
 | `examples/ext-demo/` | 外部业务项目直接 `go get` 引入 PnWind 挂载自定义 `Module()` 的完整示例 |
 | `conf/` | 配置文件 `dbconfig.json`。运行时用的那一份里有数据库口令和签名密钥：内容不要输出，不要复制到别处 |
-| `views/` | 模板目录 |
 | `frontend/mgr-vue/` | 管理前端（基于 vue-pure-admin，沉淀 `PnWind Vue Core` 原语：`src/core/registry.ts` 插槽注册中心、`PnAuthBtn`、`PnFilterBar`、`PnCrudPage`、`PnCommandPalette` `Ctrl+K`，以及 `menu_type=4` Tab 菜单标准嵌套子路径路由 `/<container>/<slug>`） |
 | `project-memory/` | 开发规范和 agent 工作规范，入口 `project-memory/README.md` |
 | `_bin/` | 编译产物和运行目录，不进仓库。服务进到这里启动 |

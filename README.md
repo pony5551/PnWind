@@ -40,7 +40,6 @@ PnWind 是一个 Go 后端框架，用来快速搭建企业中后台的用户管
 | `sql/` | 建表（`0001_create_tables.sql`）、初始数据（`0002_seed_data.sql`）与 `embed.go` 迁移源 |
 | `examples/ext-demo/` | 外部业务项目直接导入 PnWind 并扩展自定义模块的参考工程 |
 | `conf/` | 配置文件 `dbconfig.json` |
-| `views/` | 模板目录：服务启动时加载当前目录下 `views/` 里的 `.tpl` 模板（现在的页面都不渲染模板） |
 | `frontend/mgr-vue/` | 管理前端（含 `PnWind Vue Core` 原语、`src/core/registry.ts` 扩展注册中心与 `Ctrl+K` 命令面板） |
 | `docs/` | 文档里用的图片 |
 | `build_win.cmd`、`build_linux.cmd` | 编译脚本，产物放进 `_bin/` |
@@ -61,7 +60,6 @@ cd PnWind
 _bin/
 ├── PnWind.exe        后端的可执行文件（Linux、macOS 上是 PnWind）
 ├── conf/             它自己的一份配置文件 dbconfig.json
-├── views/            模板目录
 ├── public/mgr/       管理前端的构建产物
 ├── logs/             运行时的日志（程序自己建）
 └── uploads/          上传的文件（用到时才有）
@@ -87,7 +85,7 @@ _bin/
 
    其余的（`ProxyProtocol`、`ProxyTrusted`、`PprofAddr`、`LogDir`、`LogFileOnly`、`LogKeepDays` 等）见 [core/CORE.md](core/CORE.md)。
 
-3. **编译后端。** Windows 上在仓库根目录执行 `build_win.cmd`，产物是 `_bin\PnWind.exe`；`build_linux.cmd` 在 Windows 上交叉编译出 Linux 用的 `_bin\PnWind`。在 Linux、macOS 上直接执行 `go build -o _bin/PnWind .`。重新编译之前要先停掉正在跑的服务。第一次把仓库里的 `views/` 也复制成 `_bin/views/`（没有它服务照样启动，只是多一条加载模板失败的警告）。
+3. **编译后端。** Windows 上在仓库根目录执行 `build_win.cmd`，产物是 `_bin\PnWind.exe`；`build_linux.cmd` 在 Windows 上交叉编译出 Linux 用的 `_bin\PnWind`。在 Linux、macOS 上直接执行 `go build -o _bin/PnWind .`。重新编译之前要先停掉正在跑的服务。
 
 4. **构建前端。** 产物在 `frontend/mgr-vue/dist/mgr`，复制成 `_bin/public/mgr`：
 
@@ -104,7 +102,7 @@ _bin/
    ./PnWind.exe
    ```
 
-   一定要先进到 `_bin/` 里再启动：服务按当前目录找 `conf/`、`views/`、`public/` 和 `uploads/`。日志写在可执行文件旁边的 `logs/[日期]/` 里。
+   一定要先进到 `_bin/` 里再启动：服务按当前目录找 `conf/`、`public/` 和 `uploads/`。日志写在可执行文件旁边的 `logs/[日期]/` 里。
 
    启动之后，控制台里大致是这样：先是日志保留几天、时区、分区检查的结果，接着列出装了哪几组路由、每个页面有哪些操作，然后是 Fiber 的启动信息（监听地址、进程号）；之后每个请求一行访问日志：方法、地址、状态码、耗时、来源地址、请求编号。
 
